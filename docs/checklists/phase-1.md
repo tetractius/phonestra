@@ -16,11 +16,11 @@ macOS and Linux, and closing removes the phone's virtual display cleanly (ROADMA
 ## B. Use
 | # | Do | Expected |
 |---|---|---|
-| 1 | Device ▸ Connect (⌘K) | Within ~3 s the window shows the DeX desktop; the title shows your phone's name and 1920×1200 |
+| 1 | Open Phonestra (it connects by itself; otherwise Device ▸ Connect, ⌘K) | Within ~3 s the window shows the DeX desktop; the title shows your phone's model, 1920×1200 and the fps |
 | 2 | Phase 1 has no Mac input yet, so open things from Terminal: `scripts/dex-open.sh https://www.testufo.com` (a motion test), then `scripts/dex-open.sh com.android.settings/.Settings` | Both open as windows in DeX; the UFOs move smoothly; the subtitle shows ~60 fps or more |
 | 3 | Resize the window | The aspect ratio stays locked; the picture is never stretched |
-| 4 | View ▸ Actual Size | The window becomes 960×600 points (1 phone pixel = 1 screen pixel on Retina) |
-| 5 | Preset ▸ 1920×1080, then back to 1920×1200 | The picture changes size within ~1 s without reconnecting; open DeX windows stay |
+| 4 | View ▸ Actual Size (⌘0), then View ▸ Fit to Screen (⌘9) | Actual Size: 1 phone pixel = 1 screen pixel (960×600 points on a Retina screen). Fit: the largest window that fits |
+| 5 | Preset ▸ 1920×1080 (⌘2), then back to 1920×1200 (⌘1) | Within ~1 s the picture changes size without reconnecting: full desktop and taskbar, no black band; open DeX windows stay |
 | 6 | Close the window | It disconnects within ~2 s |
 | 7 | After closing: `adb shell dumpsys display \| grep -c 'virtual:com.android.shell,2000,scrcpy'` | `0` |
 | 8 | After closing: `adb shell settings get secure mirror_built_in_display` | Your original value (normally `1`) |

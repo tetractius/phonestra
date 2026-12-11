@@ -29,7 +29,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                               backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.backgroundColor = .black
-        window.collectionBehavior.insert(.fullScreenPrimary)
+        // Windowed only (plan, "Display model"): the green button zooms instead of entering full screen.
+        window.collectionBehavior.insert(.fullScreenNone)
         window.title = WindowTitle.make(deviceName: nil, width: nil, height: nil)
 
         let content = NSView(frame: window.contentLayoutRect)
