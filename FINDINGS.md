@@ -1,0 +1,329 @@
+# Phase 0 findings
+
+Status: **complete for Phase 0** (2026-12-11). The verdict and the open items, each with the phase that
+settles it, are in §10. The Linux check is deferred (§7, D-014).
+Raw data: `phase0/out/<step>/` (gitignored; recordings can contain notifications, don't commit them).
+Device: SM-S928B, Android 17 / One UI 9.0 (not 8.5 as planned), scrcpy 5.0.1, USB unless stated, Mac M4 Max / macOS 26.7.3.
+
+## 1. Name
+"phonestra" is free on GitHub (repos, users/orgs), crates.io (all four crate names) and
+Homebrew (formulae + casks). Near-misses only: `phonestrap`, `phonestrations`.
+
+## 2. Virtual display and DeX
+
+Measured 2026-12-11 over USB (`phase0/10-presets.sh`; 25 s per run; fps = scrcpy `--print-fps`
+over the ~11 s the spike animation ran fullscreen, `--max-fps=120`, no input, so 60 fps is the
+idle rate; see the frame-rate note below). Every run: home activity = DeX `SecondaryLauncher`,
+Settings opened maximized, display torn down on exit.
+
+| Preset | dpi | smallest width | Look (Settings, launcher) | HEVC fps (min/median) | H.264 fps |
+|---|---|---|---|---|---|
+| 1920x1200 | 160 | 1200 dp | tiny text in a window that fits the 14" screen | 59 / 60 | – |
+| 1920x1200 | **200** | 960 dp | **≈ macOS point sizes when the window fills the screen** | 58 / 60 | 58 / 60 |
+| 1920x1200 | 240 | 800 dp | large, roomy two-pane | 60 / 60 | – |
+| 1920x1080 | 160 | 1080 dp | tiny | 59 / 60 | – |
+| 1920x1080 | **200** | 864 dp | ≈ macOS sizes | 59 / 60 | – |
+| 1920x1080 | 240 | 720 dp | large | 59 / 60 | – |
+| 1280x720 | **160** | 720 dp | cramped but tablet (two-pane) layouts | 60 / 60 | – |
+| 1280x720 | 213 | 541 dp | **below 600 dp: apps switch to phone (single-pane) layouts** | 59 / 60 | – |
+| 3840x2160 | 320 | 1080 dp | same geometry as 1080p/160, unreadably small in a laptop window | 60 / 60 | – |
+| 3840x2160 | **400** | 864 dp | same geometry as 1080p/200 at 2× sharpness | 59 / 60 | 59 / 60 |
+| 3840x2160 | 480 | 720 dp | same geometry as 720p/160 | 59 / 60 | – |
+
+**Recommended densities**: 1920x1200/**200** (default), 1920x1080/**200**, 1280x720/**160**,
+3840x2160/**400**. Reasoning: a 16:10 window filling the 14" MacBook screen (1512x982 pt) is
+≈ 1470 pt wide, i.e. 0.76 pt per video pixel; at 200 dpi one Android dp = 1.25 px ≈ 0.95 pt, so
+DeX text matches macOS text. Keep smallest width ≥ 600 dp (tablet layouts), which rules out
+720p above ~190 dpi. Confirmed by eye: you rated 1920x1200/200 "fine" (`25-windows.sh`).
+
+Caveats: the test animation is visually simple (black, one moving bar, text), so these fps say
+the encoder keeps up at every resolution, not that 4K stays sharp at the default 8 Mbps bitrate.
+Resolution, not content, bounds a hardware encoder's frame rate; bitrate needs a feel check
+with real content (video, scrolling).
+
+What a scrcpy virtual display gets on One UI 9.0:
+- **DeX launcher + taskbar: yes.** The display's home activity is
+  `com.sec.android.app.launcher/com.honeyspace.dexservice.SecondaryLauncher`; the frame shows
+  desktop icons and a DeX taskbar (navigation, search, app drawer, status icons, clock).
+- **Windows: not with the stock 5.0.1 server; yes with upstream PR #7055 + mirroring off.**
+  - Stock server: the display gets the DeX launcher/taskbar, but every app opens maximized,
+    recents is empty, the taskbar shows no running apps (confirmed by you in `20-input.sh`).
+    Forcing `--windowingMode 5` gives a frameless window. Cause (upstream PR #7055, merged
+    2026-12-10, after 5.0.1): Android 17 only creates desktop "desks" on displays flagged
+    `ALLOWS_CONTENT_MODE_SWITCH`; scrcpy sets `SHOULD_SHOW_SYSTEM_DECORATIONS` + `OWN_CONTENT_ONLY`
+    (`NewDisplayCapture.java:213-222`), which exclude it.
+  - Dead ends: DeX quick-settings tile ("Wireless DeX: No compatible display found"),
+    `force_desktop_mode_on_external_displays=1` (no effect without reboot), overlay display
+    (`overlay_display_devices`): mirrors the phone, shell may not start apps on it.
+  - **Works**: server 5.0.1 + PR #7055 (`phase0/spike/build-server-pr7055.sh`) **and**
+    `settings put secure mirror_built_in_display 0` (Android's "Mirror built-in display" for
+    external displays; this phone had 1). The display then hosts DeX `SecondaryLauncher`, Notes
+    and My Files open as `freeform` windows with title bars (minimize/maximize/fullscreen/close),
+    overlapping, and the taskbar shows them as running. With the patch but mirroring on, the
+    display just mirrors the phone.
+  - **Confirmed by you** (`25-windows.sh`, 1920x1200/200, both `--mouse=sdk` and `--mouse=uhid`):
+    apps open as windows with title bars; drag, resize, minimize, maximize and close all work; the
+    taskbar shows running apps; 200 dpi reads "fine". Android counted 4 and 8 `freeform` tasks
+    in the two runs. Alt+Tab and right-click: see §4.
+  - **Injected mouse events drive title bars** (`26-auto-windows.sh`): `input mouse draganddrop`
+    on the Notes caption moved the window by exactly the commanded (−300, +150) px (bounds
+    441,131–1479,911 → 141,281–1179,1061). A touch swipe did not. So scrcpy-style sdk (absolute)
+    mouse injection is enough for window management; a UHID mouse with pointer capture is not required.
+- **Live preset switching without restart works** (`26-auto-windows.sh`, PR #7055 server, no flex):
+  `wm size 1920x1080 -d <id>` switched the recorded stream to 1920x1080 at t=24.2 s and
+  `wm size reset` back to 1920x1200 at t=28.6 s (the server re-configures its encoder by itself);
+  `wm density 160 -d <id>` re-laid out DeX smaller and `reset` restored it. The open Notes
+  window stayed a freeform window throughout.
+- **Frame rate: 60 fps when nobody is using it, up to 120 fps while you use it** (corrects an
+  earlier "fixed at 60 Hz"). `dumpsys display` lists one mode for the virtual display,
+  `fps=60.0`, but that is not a cap.
+  - The unattended runs had no input and stayed at 60 fps: the table above and §5.
+  - The sessions where you were using mouse and keyboard ran at 110–120 fps for long
+    stretches: `25-windows` (≈ 50 s at 117–122 fps) and `60-wireless` (median 111–117 fps).
+  - Likely cause: virtual displays are composed in step with the phone's own panel, and One UI
+    raises the panel to 120 Hz on input. That is not yet proven; Phase 1 repeats the test with
+    a recording, with and without injected input.
+  - Consequence: the core, the decoders and the bitrate must budget for 120 fps. `max_fps`
+    becomes a per-transport setting.
+- Samsung's own external-display density is `screen_zoom_on_external_desktop_display=160`.
+- Teardown is clean: scrcpy's display (`uniqueId virtual:com.android.shell,2000,scrcpy,…`) is
+  present during the session and gone 1 s after exit, every run.
+
+## 3. Encoders (phone)
+Hardware: `c2.qti.avc.encoder` (H.264), `c2.qti.hevc.encoder` (+ `.cq`, `.hdr` variants).
+Software only: AV1, VP8, VP9. Audio: Opus, AAC, FLAC (all software).
+scrcpy 5.0.1 on the Mac decodes with VideoToolbox + Metal by default.
+
+## 4. Input (20-input.sh, your answers + logs)
+| Keyboard / mouse | Typing | Shortcuts | Pointer | On-screen kbd |
+|---|---|---|---|---|
+| sdk / sdk | ok for the test string; **`∞` rejected** ("Could not inject char u+221e") | ok | fine | no |
+| sdk / uhid | **`£` rejected** ("Could not inject char u+00a3", 15×) | ok | fine | no |
+| uhid / sdk | all keys arrive, but **phone layout is US**: Shift+3 gives `#` not `£` | ok | all fine | no |
+| uhid / uhid | as above | ok | fine (pointer captured) | no |
+- sdk keyboard = scrcpy injects characters via Android's virtual key map: layout-independent
+  but cannot produce characters missing from that map (£, ∞, …).
+- uhid keyboard = physical keyboard to Android; characters come from the layout chosen *on the
+  phone* for that device. Needs English (UK) set there; Mac UK vs PC UK differences (`@`/`"`,
+  `#`) still to check (`25-windows.sh` step 6). Our client names the UHID device itself
+  (scrcpy's UHID_CREATE carries name/vendor/product from the client), so a stable name lets the
+  phone remember the layout.
+- Pointer feel: no complaints in any mode; no double cursor reported.
+- **UK layout: not solved yet.** In `25-windows.sh` the uhid keyboard still produced only US
+  characters. The layout setting for scrcpy's UHID keyboard was not set or not found on the
+  phone. The Mac-UK vs PC-UK differences (`@`/`"`, `#`, `§`/`` ` ``) are therefore still
+  unmeasured. Phase 2 work: find where One UI 9 lists the layout for a UHID keyboard (it may
+  only appear while the device exists, i.e. during a session), and decide between
+  - uhid plus a phone-side layout, or
+  - sdk text injection with a fallback for characters missing from the virtual key map.
+- **Right-click with the sdk mouse is BACK, by scrcpy's default, not a bug in DeX.** For the
+  SDK mouse, scrcpy's client maps right/middle/4th/5th click to BACK/HOME/APP_SWITCH/
+  notifications and forwards clicks only with Shift held (`app/src/cli.c:3185-3206`; documented
+  as "'bhsn:++++' for SDK mouse", `cli.c:599-600`). The uhid mouse forwards all clicks, which is
+  why right-click worked there. Phonestra's client forwards real buttons in both modes.
+- **Alt+Tab (Option+Tab on the Mac) did nothing** with the uhid keyboard, with either mouse;
+  Ctrl+Tab didn't either. Cmd+Tab never reaches the app: macOS takes it before scrcpy
+  (Phonestra's CGEventTap can pass it through). The taskbar does list running apps. You didn't
+  say whether Recents (`|||`) listed the windows this time. Two possible causes:
+  - DeX may bind its switcher only for the default display.
+  - The UHID keyboard may not be associated with the virtual display.
+  Phase 2: compare `input -d <id> keycombination KEYCODE_ALT_LEFT KEYCODE_TAB` with the UHID
+  keyboard. Fallback: a Phonestra shortcut that injects `KEYCODE_APP_SWITCH` on the display.
+
+
+## 5. Power and audio
+Setup (S2–S4 re-run windowless, fps from the recording): phone woken first, then `stay_on_while_plugged_in=0` and a 30 s screen timeout so USB power
+alone doesn't keep it awake (as on Wi-Fi/battery); both restored afterwards.
+| Case | scrcpy options | Phone over 90 s | DeX stream |
+|---|---|---|---|
+| S1 | `--turn-screen-off --stay-awake --keep-active` | Awake throughout (5/5 probes) | 60 fps median, min 45 |
+| S2 | `--turn-screen-off` only | Awake, then **Dozing** | 60 fps for ~9 s, then **0 fps** (frozen) until woken |
+| S3 | `--turn-screen-off --keep-active` | Awake throughout | **60 fps steady for 100 s** |
+| S4 | `cmd display power-off 0` + `--keep-active` | Awake throughout | 60 fps steady |
+| audio | opus, `--audio-source=output` and `=playback` | heard on the Mac with both, **no lag vs video** noticed (you) | – |
+
+Hard facts from the source and the runs:
+- **scrcpy never wakes the phone for a `--new-display` session**: power-on at start only applies
+  to display 0 (`Controller.java:231`). `--keep-active` only calls `userActivity` every 4 s
+  (`Controller.java:78`, `:251-257`; `Device.java:90-92`), which keeps an awake phone awake but
+  does not wake a sleeping one. When the phone dozes, the virtual display stops producing frames
+  (0 fps) until it is woken. **Phonestra must send a wake-up itself at session start** (and on
+  reconnect), then turn the main screen off.
+- **`--keep-active` alone is the Wi-Fi/battery answer**: with stay-awake off and a 30 s timeout,
+  screen-off + keep-active kept DeX at 60 fps. Without it the phone dozes within ~10 s of screen-off.
+  The Wi-Fi run confirmed it for real (§8):
+  - You unplugged the phone at 14:19:46 and it went to sleep at 14:20:16, exactly the 30 s
+    timeout (phone event log). The stream froze, and every run after that showed 0 fps until
+    you replugged it.
+  - scrcpy's `--stay-awake` cannot help on battery: it only sets `stay_on_while_plugged_in`
+    (`CleanUp.java:65-68`).
+  - In the TLS runs the phone stayed awake on battery for 2+ minutes while you were typing in
+    DeX. That is consistent with input on the virtual display counting as user activity. Video
+    playing in DeX with no input does not count.
+- Android's display state stays `ON` under scrcpy's screen-off (it cuts panel power below the
+  power manager), so "is the panel dark" is not observable via dumpsys; confirm by eye once.
+- One UI 9 has `cmd display power-off <id>` and `power-reset <id>` (no `power-on`).
+- The phone's own setting `stay_on_while_plugged_in=15` already keeps it awake on any power source;
+  on Wi-Fi/battery, keep-awake is entirely up to us.
+- When the client dies (even SIGKILL), the server still removes the virtual display (0 left after).
+
+## 6. Clipboard
+1. **scrcpy's clipboard is text-only (confirmed in source).** `server/.../wrappers/ClipboardManager.java:26-31`
+   reads only `getItemAt(0).getText()`; `:34-37` writes only `ClipData.newPlainText`.
+   An image clip therefore reads as `null` text and is ignored.
+2. **Shell-user process reads clips, including image URIs and their bytes** (automated, phone
+   unlocked): the `app_process` dumper (scrcpy's `FakeContext`) sees text clips and image clips
+   (`mimes=[image/png]`, `uri=content://…`, `text=null`, which is why scrcpy ignores them);
+   `content read --uri` as shell then gets the bytes through the clipboard's URI grant
+   (42,801 bytes, identical to the PNG sent from the Mac).
+   - **Gallery "Copy" works the same way** (`40-clipboard.sh`, 2 images). The clip is `image/jpeg`
+     with an empty label and a MediaStore URI (`content://media/external/images/media/<id>`).
+     `content read` returned the **original file**: a 4000x3000 camera JPEG of 3.1 MB / 1.9 MB.
+     **It includes full EXIF, GPS location included.** Phone→Mac image sync would carry the
+     location to anything you paste into on the Mac. Phase 3 decides whether to strip metadata
+     or downscale, with a setting.
+   - Not covered:
+     - Chrome "Copy image": no new clip appeared, so it is unknown whether it reached the
+       clipboard.
+     - A screenshot (PNG): the "screenshot" step copied a second Gallery photo instead.
+     Both move to Phase 3.
+   - **While the phone is locked, the clipboard returns no clip at all** (text or image, no log
+     line): sync pauses while locked.
+   - Samsung exposes a second clipboard service, `semclipboard`; scrcpy already patches its context
+     for it (`FakeContext.java:111-115`, issues #6224/#6523). `dumpsys clipboard` prints nothing as shell.
+3. **Computer→phone mechanics work without any Activity or service**: shell `content write` into
+   the spike APK's provider + `content call … setClip` sets an `image/png` clip with our own URI
+   (writes and calls restricted to the shell uid in code). Echo detection can key on our provider's
+   authority.
+4. **Pasting that image into apps: failed in all three, but the test was confounded, so the
+   question is still open.** You saw nothing in the Samsung Keyboard clipboard panel, Gmail or
+   Samsung Notes.
+   - The clipboard watcher shows our `image/png` clip being **replaced 29 s later by an empty
+     text clip**, and again later. The scrcpy log shows "Device clipboard set" twice.
+   - The cause is scrcpy's client: on Ctrl+V it first copies the computer's clipboard *text* to
+     the phone, then injects Ctrl+V (`app/src/input_manager.c:681-695`). The Mac's clipboard had
+     no text, so the phone received empty text, and Notes/Gmail pasted that.
+   - The Samsung Keyboard panel result is unexplained. It may show only items Samsung's own
+     `semclipboard` history recorded.
+   - Re-test (≈ 1 min, needs you): set the clip, then paste **on the phone's own screen**
+     (long-press > Paste) with no scrcpy session running.
+   - Phonestra's client owns Ctrl/Cmd+V, so it will push text *or* images before injecting the
+     paste. This scrcpy behaviour does not carry over.
+
+## 7. Linux — deferred (no Ubuntu machine at hand, 2026-12-11)
+Not verified in Phase 0: stock scrcpy showing DeX on Linux, VA-API HEVC/H.264 decode (`vainfo`),
+GStreamer `va`/`gtk4paintablesink` elements, Wayland shortcut inhibition and clipboard behaviour.
+`phase0/50-linux-check.sh` is ready; run it before Phase 5 starts. Phase 5 must not begin on
+assumptions. The phone side is OS-independent: everything in §2–§6 holds for a Linux client too.
+
+## 8. Wireless (60-wireless.sh, stock 5.0.1 server, 1920x1200/200, HEVC 8 Mbps, `--max-fps=120`)
+fps = median of the last ~27 one-second samples. "Skipped" = frames decoded but replaced before
+they were shown, summed over the run: a rough jitter measure (USB baseline: 70 in a 246 s session).
+
+| Run | adb transport | `--video-buffer` | fps median | skipped | Your feel |
+|---|---|---|---|---|---|
+| A | `adb tcpip` 5555 (`scrcpy --tcpip`) | 0 | 111 | 57 | "a bit of latency in the moving bar"; first run: "occasional stutter, latency fine" |
+| A | tcpip | 30, 50; C2 forward | 0 | – | **invalid: phone asleep** (unplugged, 30 s timeout, §5) |
+| B | Wireless debugging (TLS) | 0 | 115 | 85 | "a bit of latency, just a bit of stutter" |
+| B | TLS | 30 | 117 | 46 | same |
+| B | TLS | 50 | 57¹ | 41 | "same, maybe a bit better" |
+
+¹ The B 50 ms run fell in its second half while you were typing. The window you typed in
+probably covered the animation, and fps counts only frames that changed.
+
+- **Both Wi-Fi modes carry DeX** at 1920x1200 and ~115 fps on your network; bandwidth is not a
+  problem.
+- **Jitter buffer**: 30 ms roughly halves the skipped frames (85 → 46); 50 ms adds little (41).
+  The difference you felt was small. Proposed for Phase 4b: Wi-Fi default 30 ms, adjustable;
+  USB 0 ms.
+- **Identity (C1)**: the phone appeared as two serials at once in both modes:
+  - USB serial plus `<ip>:5555`;
+  - USB serial plus `adb-<serial>-<suffix>._adb-tls-connect._tcp`.
+  `ro.serialno` matched every time, so deduping by it (D-005) works.
+- **Pairing (B)**: `adb pair <ip:port> <code>` succeeded on the second try. The first try failed
+  with "protocol fault (couldn't read status length)", so the UI needs a retry. After pairing,
+  mDNS auto-connect was immediate (0 s). Paired TLS services drop out of `adb mdns services`
+  once connected.
+- **Security**:
+  - **tcpip mode is unencrypted.** Video and input cross your LAN in the clear, and port 5555
+    stays open until `adb usb` or a reboot. Connecting still needs an authorised adb key. The
+    script closed it again, and `service.adb.tcp.port` is 0 now. Recommendation for 4b:
+    Wireless debugging (TLS) only.
+  - **Another device on your network advertises an open adb port** (`_adb._tcp`). Discovery
+    must only offer paired TLS services whose `ro.serialno` is known, and never auto-connect to
+    `_adb._tcp`.
+- **Forward tunnel over Wi-Fi (C2): not verified.** It ran while the phone was asleep. The core
+  implements both directions anyway (D-006), and Phase 1 tests both.
+- **Locked phone (C3): blank window, but confounded.** After the power button the phone was
+  Dozing (always-on display) with the keyguard showing. So C3 repeated the "no wake, no frames"
+  case (§5). It doesn't show what DeX on the virtual display does when the phone is **awake on
+  its lock screen**, which is what Phonestra will produce, since it wakes the phone. That is a
+  Phase 4b probe, with the PR #7055 server.
+- **Restart with `--no-vd-destroy-content` (C4): windows did not come back.**
+  - The tasks (Gallery and the spike animation) moved to the phone's main display, at the
+    bottom of its stack: alive but not visible. That is what you saw as "gone everywhere".
+  - The new virtual display started with just the DeX launcher.
+  - This build's `am` offers `display move-stack <stackId> <displayId>` (untested), which could
+    move them back. That's for Phase 4b.
+  - Preset switches don't restart the session (D-012), so this only matters for reconnects.
+
+## 9. Gotchas
+- **Window-manager display leak (stock server)**: opening *Settings* on the virtual display
+  leaves an empty display object in WM/AM after the session (DisplayManager is clean). Tested
+  on fresh sessions: nothing open → clean, Notes → clean, Settings → leaked. 13 had accumulated
+  (ids 7, 11–23); a reboot clears them. Not seen with the PR #7055 server so far (1 run).
+- `screencap -d <id>` rejects scrcpy's virtual display ids ("Display Id '6' is not valid");
+  use frames from a recording instead (that's what the scripts do).
+- `pm list packages` as shell errors on secondary users (Secure Folder / work profile ids 11, 150);
+  pass `--user 0`.
+- scrcpy's shortcut modifier defaults to Alt/Cmd and would eat DeX shortcuts; the scripts use
+  `--shortcut-mod=rctrl`. Our own client has no such conflict.
+- **Ctrl+V in a scrcpy window overwrites the phone's clipboard** with the Mac's text, empty text
+  included (§6.4). Any clipboard test run through scrcpy must avoid Ctrl+V.
+- **"Stay awake" was switched off on the phone at 14:18:19 from the Settings app** (Developer
+  options; the settings history names `com.android.settings`). That was after the scripts had
+  put it back to 15 at 14:14:29, so it was probably flipped while you enabled Wireless
+  debugging. It is still 0. I left it alone: switch it back on if that wasn't intended.
+- Wireless debugging is still on and the Mac is paired. One UI normally turns it off when the
+  phone leaves that Wi-Fi network.
+- Phone event log (`adb logcat -b events`: `screen_toggled`, `power_sleep_requested`,
+  `battery_status`, `wm_set_keyguard_shown`) is the reliable way to explain a frozen stream after
+  the fact. Phonestra's diagnostics should collect it.
+
+## 10. Verdict and what Phase 1 inherits
+
+**Feasible.** The phone side does everything the plan needs, with one change to Architecture §1
+(D-013: server 5.0.1 + PR #7055, and `mirror_built_in_display=0` per session):
+- DeX with real windows;
+- live preset switching;
+- keyboard and mouse control;
+- audio;
+- clipboard reads, text and images;
+- Wi-Fi, including keeping the phone awake on battery.
+
+Inputs to Phase 1 (PROTOCOL.md and the core API):
+- The stream can change size mid-session (`wm size`, D-012). The core must handle the
+  session/config packets for that.
+- Frame rate runs from 60 to 120 fps. Budget for 120.
+- Tunnel direction is an enum, with both directions tested.
+- Device identity is `ro.serialno` (D-005).
+- The session start sequence:
+  1. wake the phone (`KEYCODE_WAKEUP`);
+  2. set `mirror_built_in_display=0`;
+  3. start the server with keep-active, and on Wi-Fi with screen-off;
+  4. restore everything at the end.
+- Mouse buttons are forwarded as real clicks.
+- The client owns paste.
+
+Open items, each with the phase that settles it:
+| Item | Why open | Settled in |
+|---|---|---|
+| Image paste computer→phone into Samsung Keyboard, Notes, Gmail | test confounded by scrcpy's Ctrl+V (§6.4) | 1-min manual re-test before Phase 3 |
+| Chrome image and screenshot clips; EXIF/GPS policy | not covered (§6.2) | Phase 3 |
+| UK layout via uhid; Mac-UK vs PC-UK | layout not set on the phone (§4) | Phase 2 |
+| Alt+Tab / app switcher | did nothing (§4) | Phase 2 |
+| 60 vs 120 fps mechanism | inferred, not proven (§2) | Phase 1 (recorded test) |
+| Forward tunnel over Wi-Fi | ran while the phone slept (§8) | Phase 1 (core tests) |
+| Lock screen on the virtual display with the phone awake; bringing windows back after a reconnect | confounded / untested (§8 C3, C4) | Phase 4b |
+| WM display leak with Settings | seen with the stock server only, 1 clean run with PR #7055 (§9) | Phase 1, with the patched server |
+| Linux | no machine (§7) | before Phase 5 |

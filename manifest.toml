@@ -1,0 +1,24 @@
+# Single source of truth for every pinned third-party artefact.
+# Read by phase0/lib.sh today; by phonestra-core's build and the packagers later.
+# Changing a version here means re-reading PROTOCOL.md against the new tag.
+
+[scrcpy]
+version = "5.0.1"
+tag = "v5.0.1"
+commit = "a60891aea193d92e7e5c3942700eca63f9d19a5f"
+# Release assets from https://github.com/Genymobile/scrcpy/releases/tag/v5.0.1
+# (SHA256SUMS.txt verified with rom1v's key below on 2026-12-11)
+server_sha256 = "764eb6f79811d5211fe9df341120882ba9994c7a61b897d7bf3fb662e53bc536"
+macos_aarch64_sha256 = "33611e51977a8289e2e124b220f727895181ef2eb9060e0987a4dc2db9cf0d6b"
+linux_x86_64_sha256 = "9f969d30cc574816077edecda65719c1c70b0aee1df1ba5fa00779ac07b8fd6e"
+signing_key = "456958E85A185DD5C2D1E4E80C822B298461FA03"
+
+# D-013: official 5.0.1 server source + upstream PR #7055 (merged 2026-12-10, unreleased), built by
+# phase0/spike/build-server-pr7055.sh (Gradle build in Phase 1). Drop once a release contains it.
+[scrcpy_server_patched]
+base_tag = "v5.0.1"
+upstream_pr = "https://github.com/Genymobile/scrcpy/pull/7055"
+patch = "phase0/spike/scrcpy-5.0.1-pr7055.patch"
+patch_sha256 = "edeee0814e1e4fa39f7858f4708f1b5a8380f76b74b25f2d2555f7d6c8061feb"
+# Build output is not byte-reproducible across JDK/build-tools versions; recorded for this build only.
+built_sha256 = "45bf908efd05d08a23a3f9529af317763fe6d901271dde772c11f640273c1936"

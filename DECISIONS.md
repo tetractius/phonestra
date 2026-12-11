@@ -1,0 +1,228 @@
+# Phonestra — decision log
+
+Newest last. Status: **Decided**, **Proposed** (needs your OK), **Open** (needs input), **TODO**.
+
+## D-001 Pin scrcpy v5.0.1 — Decided (2026-12-11)
+- Latest release (2026-10-08), tag `v5.0.1`, commit `a60891aea193d92e7e5c3942700eca63f9d19a5f`.
+  `SHA256SUMS.txt` GPG-verified against rom1v's key `4569 58E8 5A18 5DD5 C2D1 E4E8 0C82 2B29 8461 FA03`
+  (fingerprint from `doc/verify-release.md`). Checksums live in `manifest.toml`.
+- Why it matters: 4.0 changed the wire protocol (session metadata on the video stream #6159, flex
+  display / client-driven resize #6772). Anything known about the 2.x/3.x protocol is stale;
+  PROTOCOL.md will be written only from the `v5.0.1` source checked out in `.ref/` (gitignored).
+
+## D-002 Phase 0 tooling: official release tarball, one adb — Decided
+- scrcpy for the spike comes from the official release tarball unpacked into `.tools/` (gitignored),
+  not Homebrew: it is exactly the pinned server, and it never touches system paths.
+- Three adb builds exist on the Mac: Homebrew 37.0.3, scrcpy-bundled 37.0.1, SDK 35.0.2. Mixing
+  them makes each kill the other's adb server. Phase 0 scripts export one `$ADB` (Homebrew's;
+  scrcpy honours `$ADB`). The product's resource locator will do the same with the bundled adb.
+
+## D-003 Phase 0 spike built with raw SDK tools — Decided
+- `phase0/spike/build.sh` uses javac/d8/aapt2/zipalign/apksigner directly (no Gradle/AGP
+  download for throwaway code). Package `phonestra.spike` is deliberately not the product id.
+- The shell-user clipboard dumper reuses scrcpy-server's `FakeContext`/`Workarounds` at runtime
+  (server jar on the CLASSPATH) instead of copying them. The product helper jar (Phase 3) will
+  carry its own minimal copy with Apache-2.0 attribution, built with Gradle as planned.
+
+## D-004 Name check — Decided
+"phonestra" is free: no GitHub repo or user/org, no crates.io crate (`phonestra`, `-core`, `-cli`,
+`-gtk` all 404), no Homebrew formula or cask (2026-12-11). Near-misses only (`phonestrap`,
+`phonestrations`).
+
+## D-005 Device identity = `ro.serialno`, transport is a property of a connection — Decided
+(Driven by the plan update adding Wi-Fi to Architecture §2 and Phase 4b.)
+- One phone can appear as up to three adb serials at once: USB serial, `ip:5555` (`adb tcpip`),
+  `adb-<id>._adb-tls-connect._tcp` (Wireless debugging). Identity is `ro.serialno`; transport is
+  `usb` iff `adb devices -l` shows a `usb:` field, else `wifi`.
+- Phase 0 `lib.sh` already does this (`list_devices`/`require_device`, preference via
+  `PHONESTRA_TRANSPORT=usb|wifi`, exports `ANDROID_SERIAL`, which scrcpy honours:
+  `app/src/server.c:1006-1009`).
+- Phase 1 core API will model `Device { id: ro.serialno, endpoints: [AdbEndpoint{serial, transport}] }`
+  and a session binds to one endpoint. Never persist ports (TLS connect port changes on toggle).
+
+## D-006 Impact of the wireless plan update on work already done — Decided
+Re-read the updated plan. The plan file stays `phonestra-opus-prompt.md` (your call, 2026-12-11).
+- **Changed**: `phase0/lib.sh` device selection used to abort when more than one serial was
+  attached; it now dedupes by `ro.serialno` (D-005). `00-setup.sh` records `ro.serialno`.
+  `10-presets.sh` records transport and `--video-buffer` per row so USB and Wi-Fi rows compare.
+- **Added**: `phase0/60-wireless.sh` (Phase 0 wireless check + four probes Phase 4b depends on).
+- **Unchanged, checked**: `manifest.toml`; the clipboard spike (only uses `adb shell`/`exec-out`,
+  transport-agnostic); the decision to pin v5.0.1.
+- **Carried into Phase 1 design** (goes into PROTOCOL.md / core API before any parallel work):
+  - Tunnel direction is an explicit enum `{Reverse, Forward}`; the core must support both
+    (scrcpy server option `tunnel_forward`, `Options.java:414`), default and fallback order to
+    be copied from the client source, not assumed.
+  - Jitter buffer: config value per transport (USB 0 ms, Wi-Fi 30–50 ms). **Proposed**: implement
+    it once in the core as a pts-paced release queue (0 ms = passthrough, zero cost on USB), so
+    both shells get identical behaviour; the shells only display. Alternative (post-decode
+    buffering in each shell, as scrcpy does) is more precise but written twice. Decide in Phase 1.
+  - Session restart policy must be able to pass `vd_destroy_content=false` (`Options.java:527`).
+- **New risks found** (probed in `60-wireless.sh`, results go to FINDINGS.md):
+  - scrcpy creates the virtual display with `VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED` on Android 13+
+    (`NewDisplayCapture.java:224-228`). Phase 4b assumes "DeX shows the lock screen; I unlock from
+    the window". It may instead show the desktop without unlocking (a security property you
+    should know about), or Samsung may enforce its own lock. Probe C3.
+  - `--no-vd-destroy-content` moves apps to the phone's main display when the virtual display
+    goes away; nothing guarantees a new virtual display gets them back. Phase 4b's "recover
+    without losing my DeX windows" may need explicit task moves. Probe C4.
+
+## D-007 Xcode — Decided
+Xcode 27.3 (27C47) installed in /Applications, licence accepted. `xcode-select` still points at
+the Command Line Tools; our build scripts set `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`
+explicitly (works without sudo, and documents which Xcode a build used). Optional for you:
+`sudo xcode-select -s /Applications/Xcode.app/Contents/Developer`.
+
+## D-008 Toolchain hygiene before Phase 1 — Decided (approved 2026-12-11)
+- Rust updated: `rustup update stable` → rustc/cargo **1.100.1** (was 1.87.0).
+- Android: build scripts set `ANDROID_HOME=~/Library/Android/sdk` themselves (platforms 34/35,
+  build-tools up to 36.0.0) instead of relying on the shell's `$ANDROID_HOME` (`~/android-home`,
+  API ≤ 34). Your shell profile is untouched.
+- Java: Gradle and the spike builds pin JDK 17 (`/usr/libexec/java_home -v 17` → Temurin
+  17.0.21.1); the default JDK 27 stays the default.
+
+## D-009 Bundle identifier base: `io.filtri.phonestra` — Decided (2026-12-11)
+Reverse-DNS of `filtri.io`, a domain you own (only ownership matters; nothing needs to be served
+there). macOS stores TCC permissions (Accessibility, pasteboard) and preferences under the bundle
+id, so it must never change once Phase 1 ships.
+- macOS app: `io.filtri.phonestra` (CLI tools/helpers inside the bundle: `io.filtri.phonestra.<name>`)
+- Companion APK: `io.filtri.phonestra.clipboard`
+- Helper jar Java package: `io.filtri.phonestra.helper`
+- Linux desktop id stays `phonestra.desktop` as planned (a reverse-DNS `io.filtri.phonestra.desktop`
+  would only be required for Flatpak; revisit in Phase 6 if we go that way).
+- The Phase 0 spike keeps its throwaway package `phonestra.spike`, deliberately different.
+
+## D-011 Target machines (facts, 2026-12-11)
+- Phone: SM-S928B, **Android 17 (SDK 37), One UI 9.0** (`ro.build.version.oneui=90000`), build
+  `S928BXXU6EZJB` (2026-10-19), patch 2026-10-05, SoC SM8650. The plan's "One UI 8.5 / Android 16
+  QPR2" is out of date; everything is verified against this build.
+- Linux: Ubuntu 24.04, Wayland and X11 sessions (GPU still unknown; `50-linux-check.sh` reports it).
+  Ubuntu 24.04 ships GTK 4.14, GStreamer 1.24, glibc 2.39.
+
+## D-012 Presets: default 1920x1200, easy switching without losing DeX windows — Decided (approved 2026-12-11, revised proposal)
+You confirmed 1920x1200 as the default (density 200 per FINDINGS §2) and want to switch presets
+easily. Restarting the session to switch would destroy the open DeX apps (default
+`vd_destroy_content=true`, `Options.java:527`) or dump them on the phone screen.
+Proposal, keeping the fixed-preset model (no window-driven resizing):
+- Start every session with scrcpy's `flex_display=true` (`Options.java:533`). The server then
+  accepts `TYPE_RESIZE_DISPLAY` (= 21, `ControlMessage.java:31`, handled at `Controller.java:413-414`;
+  refused on non-flex displays, `NewDisplayCapture.java:329-331`). Our client sends it only on a
+  preset change, with the preset's exact size; it never follows window drags.
+- Resize keeps the current dpi (`NewDisplayCapture.java:361-371`), so the density part of a preset
+  is applied with `adb shell wm density <dpi> -d <displayId>` (to verify in Phase 0).
+- **Update after measuring (FINDINGS §2): simpler path verified.** On a normal (non-flex) display,
+  `wm size WxH -d <id>` + `wm density <dpi> -d <id>` switch the live display; the server
+  re-configures the encoder and open DeX windows survive. **Revised proposal**: use exactly that,
+  no flex mode; flex + RESIZE_DISPLAY stays a fallback. The core must handle a mid-stream video
+  size change (PROTOCOL.md: document the session/config packets for it).
+- Fallback if either fails: restart the session with `vd_destroy_content=false`.
+- UI: preset menu with shortcuts in the Mac app from Phase 1 (not only the Phase 4 menu bar).
+
+## D-013 Server for DeX windows on Android 17: 5.0.1 + PR #7055 until a release has it — Decided (approved 2026-12-11)
+Measured (FINDINGS §2): stock 5.0.1 gives DeX without windows on One UI 9 / Android 17; upstream
+PR #7055 (merged 2026-12-10, unreleased) plus `mirror_built_in_display=0` gives real windows.
+This conflicts with Architecture §1 ("official server, unmodified, pinned to a release tag").
+Options:
+- (a) **Recommended**: 5.0.1 + the PR's 2-hunk flag change (+1 constant), built by our pipeline
+  from the pinned tag (`phase0/spike/build-server-pr7055.sh` for now; Gradle later), version
+  string stays 5.0.1 so the protocol is exactly what PROTOCOL.md documents. Apache-2.0 allows it;
+  THIRD_PARTY_NOTICES states the change. Switch to the first official release containing #7055
+  as soon as it exists (watch scrcpy releases), then the patch is deleted.
+- (b) Build upstream master at the merge commit: unmodified code, but not a release, and any
+  other protocol changes since 5.0.1 would have to be re-read.
+- (c) Wait for the release: blocks Phase 1's "DeX looks right" goal for an unknown time.
+Also: Phonestra sets `secure mirror_built_in_display=0` at session start and restores the
+previous value at the end (same pattern as scrcpy's stay-awake).
+**Approved: option (a).** Consequences:
+- Architecture §1 now reads "official scrcpy-server 5.0.1 + PR #7055 (2-hunk flag change), built
+  from the pinned tag by our pipeline; replaced by the first official release containing #7055".
+- `manifest.toml` pins the tag, the patch file and the patched server's SHA-256; the resource
+  locator ships the patched build. PROTOCOL.md stays on 5.0.1 (the patch touches no protocol).
+- Phase 6 THIRD_PARTY_NOTICES: scrcpy-server (Apache-2.0), modified, with the diff.
+- TODO: watch https://github.com/Genymobile/scrcpy/releases for a release including #7055.
+
+## D-014 Linux verification deferred; Linux build of the core via container — Decided
+You have no Ubuntu machine at hand, so Phase 0's Linux check (`50-linux-check.sh`) is skipped and
+must run before Phase 5 starts (hardware decode, GStreamer elements and Wayland behaviour can only
+be judged on real hardware). Phase 1's "phonestra-cli works on Linux" is covered on this Mac by a
+Linux container (colima is installed): build and test `phonestra-core`/`phonestra-cli` for
+x86_64/aarch64 Linux, and talk to the phone through the Mac's adb server
+(`ADB_SERVER_SOCKET=tcp:<host>:5037`), since USB can't be passed into the colima VM. That proves
+the core is portable and that the CLI speaks the protocol on Linux; it proves nothing about GTK,
+GStreamer or VA-API.
+
+## D-015 Wi-Fi transport: Wireless debugging (TLS) only — Proposed (decide at Phase 4b)
+Measured in Phase 0 (FINDINGS §8): both `adb tcpip` and Wireless debugging carry DeX fine.
+`adb tcpip` sends video and input unencrypted over the LAN and leaves port 5555 open until
+`adb usb` or a reboot. Wireless debugging is paired and TLS-encrypted, and reconnects by
+itself via mDNS.
+Proposal:
+- Phonestra offers Wireless debugging only: pair once, then auto-connect.
+- Discovery only considers `_adb-tls-connect._tcp` services whose `ro.serialno` matches a
+  known device. Your LAN already has another device advertising open adb (`_adb._tcp`).
+- Defaults: Wi-Fi jitter buffer 30 ms (adjustable), USB 0 ms.
+- On Wi-Fi, keep-active is always on (FINDINGS §5).
+
+## D-016 Releases and an installer from the start (pulled forward from Phase 6) — Decided (2026-12-11)
+You asked for end-to-end use and installation now, like `tetractius/claude-code-board`, with an
+install script that installs **and code-signs** the app. **Phase 6 is not dropped.** Only the
+CI release, the zip + installer and the "personal" signing mode move earlier. Phase 6 still owns:
+- the `.dmg` (drag-to-Applications, versioned name, SHA-256);
+- the adb redistribution check and bundling;
+- Developer ID signing, notarization and stapling;
+- the AppImage, the udev rule and the Flatpak comparison;
+- `cargo xtask dist` and macOS + Linux CI;
+- THIRD_PARTY_NOTICES and the bundled-server version check;
+- its "done when" test on another Mac / fresh account and on two Linux distros.
+
+The zip + installer then stay as a fallback next to the `.dmg`.
+- **CI**: a tag `v*` builds the app on a GitHub macOS runner (arm64 only, D-011) and publishes a
+  zip plus `install-macos.sh` as a GitHub release, the same flow as the board's `release.yml`.
+- **Installer** (`scripts/install-macos.sh`) does the following:
+  1. find the zip;
+  2. check the architecture;
+  3. install to `/Applications`;
+  4. clear the quarantine flag;
+  5. **re-sign the installed app with a local self-signed identity**;
+  6. verify the signature;
+  7. check for adb;
+  8. open the app.
+- **Why re-sign locally.** macOS privacy grants (TCC: Accessibility for the Phase 4 shortcut
+  capture) are tied to the app's *designated requirement*. An ad-hoc signature's requirement is
+  its exact hash (`cdhash`), so every update would lose the grant. A self-signed certificate
+  gives `identifier "io.filtri.phonestra" and certificate leaf = H"…"`, which stays the same
+  across updates. This is Phase 6's "personal" signing mode.
+- **Tested in a throwaway keychain.** The test used a self-signed certificate from LibreSSL
+  (`extendedKeyUsage=codeSigning`), imported with `-T /usr/bin/codesign`.
+  - `codesign --options runtime` signs with it, even though macOS marks it "not trusted".
+    No trust change, admin rights or Apple account are needed.
+  - Verification passes with the stable requirement above.
+  - The one condition: the keychain must be in the search list. The installer uses your login
+    keychain, and creates the identity once ("Phonestra Local Signing").
+  - The first signing may show one macOS keychain prompt; click "Always Allow".
+- **Security trade-off (stated plainly).** Anything that can run `codesign` as you can then sign
+  code as "Phonestra" and inherit Phonestra's Accessibility grant. That is the normal limit of
+  local self-signing; Developer ID signing (Phase 6 "release" mode) removes it. The installer
+  never handles your password.
+- **adb — Proposed.** 0.x releases don't bundle adb: whether Google's platform-tools may be
+  redistributed is a Phase 6 check. The app finds adb through the resource locator (bundled,
+  then PATH). The installer checks for it and points to
+  `brew install --cask android-platform-tools`.
+
+## D-017 Repository: public `tetractius/phonestra`, MIT — Decided (2026-12-11)
+- **Public on GitHub**, like `claude-code-board`. Actions minutes are free, and releases
+  download without a login, which `install-macos.sh` relies on.
+- **MIT** for Phonestra's own code, © 2026 Filippo Trimoldi, the same as the board.
+  Third-party parts keep their licences. scrcpy-server is Apache-2.0 and modified (D-013), so
+  **from v0.1.0, which bundles it,** the app carries its licence text and a note of the change.
+  The full THIRD_PARTY_NOTICES stays in Phase 6.
+- **The plan file `phonestra-opus-prompt.md` stays private** (gitignored). `ROADMAP.md` is the
+  public summary. Where this log says "the plan", it means that file.
+- Phase 0 raw outputs (`phase0/out/`: recordings and frames with notifications and notes) are
+  never committed. They have been gitignored since Phase 0.
+
+## D-010 App icon — Decided (placeholder, 2026-12-11)
+Grey and orange, "a phone seen through a window frame". Source `assets/icon/phonestra.svg`
+(variant A: graphite tile, light window, orange phone); `assets/icon/make-icns.sh` renders
+`Phonestra.icns` and `phonestra-1024.png`, which are committed. Variants B (orange tile) and C
+(orange window frame) are in `assets/icon/variants/`, with `preview.png` comparing them at
+256/64/32 px. Swap by copying a variant over `phonestra.svg` and re-running the script.

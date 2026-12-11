@@ -1,0 +1,16 @@
+# The plan/prompt stays private (D-017); ROADMAP.md is the public version
+/phonestra-opus-prompt.md
+# Reference checkouts (read-only, e.g. pinned scrcpy source) and downloaded tools
+/.ref/
+/.tools/
+# Raw Phase 0 run outputs (summarised in FINDINGS.md)
+/phase0/out/
+/phase0/spike/build/
+# Rust / Swift / Gradle build outputs
+/target/
+.build/
+.gradle/
+build/
+*.xcuserstate
+xcuserdata/
+.DS_Store

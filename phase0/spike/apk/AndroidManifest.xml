@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Phase 0 throwaway spike. NOT the product APK; package name intentionally not the
+     product's bundle id. Uninstall: adb uninstall phonestra.spike -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="phonestra.spike">
+
+    <!-- Only apps we signed could hold this, so reads of our clip URIs only work
+         through the per-URI grant the clipboard gives to whoever pastes. -->
+    <permission
+        android:name="phonestra.spike.permission.READ_CLIP"
+        android:protectionLevel="signature" />
+
+    <application
+        android:allowBackup="false"
+        android:label="Phonestra spike">
+
+        <!-- Continuous animation (frame counter + sweeping bar) for fps/latency tests. -->
+        <activity
+            android:name=".AnimActivity"
+            android:exported="true"
+            android:label="Phonestra fps"
+            android:resizeableActivity="true"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+
+        <!-- Serves clipboard images. Writes and call() are restricted to the shell uid in code. -->
+        <provider
+            android:name=".ClipProvider"
+            android:authorities="phonestra.spike.clip"
+            android:exported="true"
+            android:grantUriPermissions="true"
+            android:readPermission="phonestra.spike.permission.READ_CLIP" />
+    </application>
+</manifest>

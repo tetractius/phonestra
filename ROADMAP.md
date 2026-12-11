@@ -1,0 +1,20 @@
+# Roadmap
+
+Every phase ends with something that builds and runs, plus a test checklist. Decisions along the
+way go to [DECISIONS.md](DECISIONS.md), measurements to [FINDINGS.md](FINDINGS.md).
+
+| Phase | Scope | Done when | Release |
+|---|---|---|---|
+| **0 — Feasibility** ✅ | Scripts that probe presets, input, power, audio, clipboard and Wi-Fi with stock scrcpy | [FINDINGS.md](FINDINGS.md) written | – |
+| **1 — Core + Mac video** | Rust core (device discovery, server launch, stream demux), `phonestra-cli`, Swift app showing the phone's desktop in an aspect-locked window; preset menu; CI release + installer (D-016) | 1920x1200 at 60 fps is smooth over USB; the CLI works on macOS and Linux; closing removes the phone's virtual display cleanly | v0.1.0 (view-only) |
+| **2 — Input + text clipboard** | Keyboard (UHID, phone-side layout), mouse/trackpad with precise scrolling, all buttons, text copy-paste both ways | An email can be written on the phone's desktop using only the Mac keyboard and trackpad, at any window size | v0.2.0 (first usable) |
+| **3 — Image clipboard** | Helper on the phone (shell user) + companion APK + pasteboard bridge; the app installs/updates the APK itself | A macOS screenshot pastes into an app on the phone, and an image copied there pastes into Preview, with no loops | |
+| **4 — Everyday use** | Plug-in detection, menu-bar icon, remembered window and preset, system-shortcut capture with an escape hotkey, phone screen off but awake, drag-and-drop files to the phone | | |
+| **4b — Wireless** | Wireless debugging (pair once, mDNS auto-connect), per-transport quality profiles, jitter buffer, reconnect without losing windows, USB ⇄ Wi-Fi switch | After pairing once, Phonestra gets the desktop in ≤ 5 s with the phone locked on the desk, and survives a short Wi-Fi drop | |
+| **5 — Linux** | GTK4 app, GStreamer/VA-API decode, input, clipboard, udev rule | Phase 1–4 tests pass on Ubuntu 24.04 | |
+| **6 — Packages** | `.dmg` with Developer ID signing and notarization, AppImage, bundled adb (after a licence check), third-party notices, one-command builds and CI for both platforms | The `.dmg` and AppImage install and connect on machines other than the developer's | |
+| **7 — Stretch** | Audio forwarding, seamless USB ⇄ Wi-Fi hand-over, per-app shortcut presets, file clipboard | | |
+
+Ground rules: the scrcpy protocol is documented from the pinned source with file and line
+references before any protocol code exists. The core stays portable (no platform code). Every
+bundled artefact is pinned in [`manifest.toml`](manifest.toml).
