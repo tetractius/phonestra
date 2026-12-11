@@ -230,8 +230,61 @@ mod tests {
         assert_eq!(log.lock().unwrap().len(), 3);
     }
 
+    // Timing on shared CI machines is unreliable (sleeps overshoot by tens of ms), so the
+    // release-time rule is tested deterministically through `slot`, and the threaded pacer only
+    // for order, "never early" and a generous lateness bound.
+
+    const MS: Duration = Duration::from_millis(1);
+
     #[test]
-    fn delayed_frames_follow_pts_spacing_and_keep_order() {
+    fn slot_follows_pts_spacing_plus_delay() {
+        let t0 = Instant::now();
+        let delay = 40 * MS;
+        let mut a = None;
+        // First frame anchors the clock: released one delay after it arrived.
+        assert_eq!(slot(&mut a, 1_000_000, t0, delay), t0 + 40 * MS);
+        // Later frames keep the pts spacing, whenever they arrive (within 2 x delay).
+        assert_eq!(slot(&mut a, 1_020_000, t0 + 3 * MS, delay), t0 + 60 * MS);
+        assert_eq!(slot(&mut a, 1_040_000, t0 + 70 * MS, delay), t0 + 80 * MS);
+    }
+
+    #[test]
+    fn slot_late_frame_keeps_its_slot_so_it_goes_out_at_once() {
+        let t0 = Instant::now();
+        let delay = 30 * MS;
+        let mut a = None;
+        slot(&mut a, 0, t0, delay);
+        // pts 50 ms → slot 80 ms; it arrives at 90 ms: 40 ms off the 120 ms target (< 2 x delay),
+        // so the slot (already past) stands and the queue releases it immediately.
+        assert_eq!(slot(&mut a, 50_000, t0 + 90 * MS, delay), t0 + 80 * MS);
+    }
+
+    #[test]
+    fn slot_far_behind_reanchors() {
+        let t0 = Instant::now();
+        let delay = 20 * MS;
+        let mut a = None;
+        slot(&mut a, 0, t0, delay);
+        // A stall: pts 10 ms arrives at 150 ms. Its slot (30 ms) is 140 ms before arrival + delay
+        // (> 2 x delay): re-anchor on it, so it waits one delay again instead of running unbuffered.
+        assert_eq!(slot(&mut a, 10_000, t0 + 150 * MS, delay), t0 + 170 * MS);
+        // And the next frame is paced from the new anchor.
+        assert_eq!(slot(&mut a, 20_000, t0 + 151 * MS, delay), t0 + 180 * MS);
+    }
+
+    #[test]
+    fn slot_anchor_held_too_long_reanchors() {
+        let t0 = Instant::now();
+        let delay = 20 * MS;
+        let mut a = None;
+        // The anchor frame itself arrived late; the next frame (pts +100 ms) arrives right after,
+        // so its slot would hold it ~100 ms beyond arrival + delay: re-anchor instead.
+        slot(&mut a, 0, t0, delay);
+        assert_eq!(slot(&mut a, 100_000, t0 + MS, delay), t0 + 21 * MS);
+    }
+
+    #[test]
+    fn threaded_pacer_keeps_order_and_is_never_early() {
         let (log, emit) = recorder();
         let p = Pacer::new(40, emit);
         let start = Instant::now();
@@ -239,73 +292,37 @@ mod tests {
         p.push(frame(1_000_000));
         p.push(frame(1_020_000)); // +20 ms
         p.push(frame(1_040_000)); // +40 ms
-        thread::sleep(Duration::from_millis(250));
+        p.push(config(2)); // after the queued frames; resets the anchor
+        p.push(frame(9_000_000));
+        // Wait until everything is out (bounded), however slow the machine is.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while log.lock().unwrap().len() < 6 && Instant::now() < deadline {
+            thread::sleep(5 * MS);
+        }
         p.close();
         let got = log.lock().unwrap().clone();
-        assert_eq!(got.iter().map(|g| g.0.clone()).collect::<Vec<_>>(), ["c1", "f1000000", "f1020000", "f1040000"]);
+        assert_eq!(got.iter().map(|g| g.0.clone()).collect::<Vec<_>>(), ["c1", "f1000000", "f1020000", "f1040000", "c2", "f9000000"]);
         assert!(got.iter().all(|g| g.2 != thread::current().id()));
         let ms = |i: usize| got[i].1.duration_since(start).as_millis() as i64;
-        // Config goes out at once (nothing queued before it); frames at 40, 60, 80 ms.
-        assert!(ms(0) < 30, "config at {} ms", ms(0));
-        for (i, expected) in [(1, 40), (2, 60), (3, 80)] {
-            assert!((ms(i) - expected).abs() <= 25 && ms(i) >= expected - 2, "frame {i} at {} ms, expected ~{expected}", ms(i));
+        // Never early (frames 1–3 are due at 40, 60, 80 ms; f9000000 one delay after its arrival).
+        for (i, due) in [(1, 40), (2, 60), (3, 80), (5, 40)] {
+            assert!(ms(i) >= due - 1, "event {i} at {} ms, due at {due}", ms(i));
         }
-    }
-
-    #[test]
-    fn config_resets_anchor_and_late_frames_go_at_once() {
-        let (log, emit) = recorder();
-        let p = Pacer::new(30, emit);
-        let start = Instant::now();
-        p.push(config(1));
-        p.push(frame(0));
-        thread::sleep(Duration::from_millis(90));
-        // Slot = 50 ms pts + 30 ms delay = 80 ms; it arrives at 90 ms: 10 ms late (< 2 x delay
-        // off target), so it goes out at once.
-        p.push(frame(50_000));
-        thread::sleep(Duration::from_millis(60));
-        // New config: its frames are paced from their own arrival.
-        p.push(config(2));
-        p.push(frame(9_000_000));
-        thread::sleep(Duration::from_millis(150));
-        p.close();
-        let got = log.lock().unwrap().clone();
-        assert_eq!(got.iter().map(|g| g.0.clone()).collect::<Vec<_>>(), ["c1", "f0", "f50000", "c2", "f9000000"]);
-        let ms = |i: usize| got[i].1.duration_since(start).as_millis() as i64;
-        assert!((ms(1) - 30).abs() <= 20, "f0 at {}", ms(1));
-        assert!((ms(2) - 90).abs() <= 20, "late frame at {}", ms(2));
-        assert!((ms(3) - 150).abs() <= 25, "c2 at {}", ms(3));
-        assert!((ms(4) - 180).abs() <= 25, "f9000000 at {}", ms(4));
-    }
-
-    #[test]
-    fn far_behind_reanchors_without_dropping() {
-        let (log, emit) = recorder();
-        let p = Pacer::new(20, emit);
-        p.push(config(1));
-        p.push(frame(0));
-        thread::sleep(Duration::from_millis(150)); // stall: next frame 130 ms past its slot
-        let burst = Instant::now();
-        p.push(frame(10_000));
-        p.push(frame(20_000));
-        thread::sleep(Duration::from_millis(120));
-        p.close();
-        let got = log.lock().unwrap().clone();
-        assert_eq!(got.len(), 4);
-        // Re-anchored on f10000: it waits one delay again instead of running unbuffered.
-        let wait = got[2].1.duration_since(burst).as_millis() as i64;
-        assert!((wait - 20).abs() <= 15, "f10000 after {wait} ms");
-        let gap = got[3].1.duration_since(got[2].1).as_millis() as i64;
-        assert!((gap - 10).abs() <= 12, "f20000 {gap} ms after f10000");
+        // Not absurdly late either (generous: CI machines stall).
+        assert!(ms(5) < 1000, "last event at {} ms", ms(5));
     }
 
     #[test]
     fn close_drops_queue_and_stops_emitting() {
         let (log, emit) = recorder();
-        let p = Pacer::new(200, emit);
+        // A long delay so a slow machine can't reach the frame's slot before close().
+        let p = Pacer::new(3000, emit);
         p.push(config(1));
         p.push(frame(0));
-        thread::sleep(Duration::from_millis(30));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while log.lock().unwrap().is_empty() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
         p.close();
         let n = log.lock().unwrap().len();
         assert_eq!(n, 1, "only the config was due");
