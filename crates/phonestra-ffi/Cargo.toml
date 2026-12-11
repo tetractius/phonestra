@@ -1,0 +1,21 @@
+[package]
+name = "phonestra-ffi"
+description = "UniFFI bindings of phonestra-core for the macOS app (Swift)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "phonestra_ffi"
+crate-type = ["staticlib", "cdylib", "lib"]
+
+[[bin]]
+# `cargo run -p phonestra-ffi --bin uniffi-bindgen -- generate --library … --language swift`
+name = "uniffi-bindgen"
+path = "uniffi-bindgen.rs"
+
+[dependencies]
+phonestra-core = { path = "../phonestra-core" }
+uniffi = { workspace = true, features = ["cli"] }

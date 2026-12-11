@@ -10,8 +10,7 @@ require_device
 
 OUT="$(out_dir 26-auto-windows)"
 R="$OUT/results.txt"; : >"$R"
-SERVER="$TOOLS_DIR/scrcpy-server-$SCRCPY_VERSION-pr7055"
-[ -f "$SERVER" ] || "$P0_DIR/spike/build-server-pr7055.sh"
+SERVER="$REPO_ROOT/$(manifest_get scrcpy_server_patched binary)"   # D-013, third_party/scrcpy/
 export SCRCPY_SERVER_PATH="$SERVER"
 NOTES_CMP="com.samsung.android.app.notes/.memolist.MemoListActivity"
 

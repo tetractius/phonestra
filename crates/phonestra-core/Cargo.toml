@@ -1,0 +1,11 @@
+[package]
+name = "phonestra-core"
+description = "Portable core of Phonestra: devices, scrcpy-server launch, stream demux, sessions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# std only: no UI, codec or OS-specific dependencies (plan, Architecture 3).
+[dependencies]

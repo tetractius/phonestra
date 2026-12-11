@@ -52,10 +52,8 @@ Re-read the updated plan. The plan file stays `phonestra-opus-prompt.md` (your c
   - Tunnel direction is an explicit enum `{Reverse, Forward}`; the core must support both
     (scrcpy server option `tunnel_forward`, `Options.java:414`), default and fallback order to
     be copied from the client source, not assumed.
-  - Jitter buffer: config value per transport (USB 0 ms, Wi-Fi 30–50 ms). **Proposed**: implement
-    it once in the core as a pts-paced release queue (0 ms = passthrough, zero cost on USB), so
-    both shells get identical behaviour; the shells only display. Alternative (post-decode
-    buffering in each shell, as scrcpy does) is more precise but written twice. Decide in Phase 1.
+  - Jitter buffer: config value per transport (USB 0 ms, Wi-Fi 30–50 ms). **Decided in Phase 1
+    (D-018)**: implemented once in the core as a pts-paced release queue (0 ms = passthrough).
   - Session restart policy must be able to pass `vd_destroy_content=false` (`Options.java:527`).
 - **New risks found** (probed in `60-wireless.sh`, results go to FINDINGS.md):
   - scrcpy creates the virtual display with `VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED` on Android 13+
@@ -98,7 +96,7 @@ id, so it must never change once Phase 1 ships.
 - Linux: Ubuntu 24.04, Wayland and X11 sessions (GPU still unknown; `50-linux-check.sh` reports it).
   Ubuntu 24.04 ships GTK 4.14, GStreamer 1.24, glibc 2.39.
 
-## D-012 Presets: default 1920x1200, easy switching without losing DeX windows — Decided (approved 2026-12-11, revised proposal)
+## D-012 Presets: default 1920x1200, easy switching without losing DeX windows — Decided (approved 2026-12-11; mechanism revised in Phase 1)
 You confirmed 1920x1200 as the default (density 200 per FINDINGS §2) and want to switch presets
 easily. Restarting the session to switch would destroy the open DeX apps (default
 `vd_destroy_content=true`, `Options.java:527`) or dump them on the phone screen.
@@ -115,6 +113,14 @@ Proposal, keeping the fixed-preset model (no window-driven resizing):
   no flex mode; flex + RESIZE_DISPLAY stays a fallback. The core must handle a mid-stream video
   size change (PROTOCOL.md: document the session/config packets for it).
 - Fallback if either fails: restart the session with `vd_destroy_content=false`.
+- **Revised again in Phase 1 (2026-12-11): flex + RESIZE_DISPLAY after all.**
+  - The `wm size` path produces a wrong picture: a logical-size override over an unchanged
+    display buffer, so the stream showed a black band and a cut-off taskbar (FINDINGS §2).
+  - The core now starts every session with `flex_display=true`. A preset switch is
+    `wm density <dpi> -d <id>` followed by RESIZE_DISPLAY (PROTOCOL.md §7). The server really
+    resizes the display; windows survive; ~1 s.
+  - The first proposal above was right; the Phase 0 measurement that replaced it was too
+    shallow.
 - UI: preset menu with shortcuts in the Mac app from Phase 1 (not only the Phase 4 menu bar).
 
 ## D-013 Server for DeX windows on Android 17: 5.0.1 + PR #7055 until a release has it — Decided (approved 2026-12-11)
@@ -123,7 +129,7 @@ PR #7055 (merged 2026-12-10, unreleased) plus `mirror_built_in_display=0` gives 
 This conflicts with Architecture §1 ("official server, unmodified, pinned to a release tag").
 Options:
 - (a) **Recommended**: 5.0.1 + the PR's 2-hunk flag change (+1 constant), built by our pipeline
-  from the pinned tag (`phase0/spike/build-server-pr7055.sh` for now; Gradle later), version
+  from the pinned tag (`third_party/scrcpy/build-server.sh`; the built binary is committed, D-018), version
   string stays 5.0.1 so the protocol is exactly what PROTOCOL.md documents. Apache-2.0 allows it;
   THIRD_PARTY_NOTICES states the change. Switch to the first official release containing #7055
   as soon as it exists (watch scrcpy releases), then the patch is deleted.
@@ -149,6 +155,9 @@ x86_64/aarch64 Linux, and talk to the phone through the Mac's adb server
 (`ADB_SERVER_SOCKET=tcp:<host>:5037`), since USB can't be passed into the colima VM. That proves
 the core is portable and that the CLI speaks the protocol on Linux; it proves nothing about GTK,
 GStreamer or VA-API.
+**Done in Phase 1**: `scripts/test-linux.sh --device` (aarch64 Debian container): lint and tests
+pass; the CLI streams from the phone via `ADB_SERVER_SOCKET=tcp:192.168.5.2:5037` and the forward
+tunnel. The adb versions must match: both speak "1.0.41"; the script checks.
 
 ## D-015 Wi-Fi transport: Wireless debugging (TLS) only — Proposed (decide at Phase 4b)
 Measured in Phase 0 (FINDINGS §8): both `adb tcpip` and Wireless debugging carry DeX fine.
@@ -219,6 +228,58 @@ The zip + installer then stay as a fallback next to the `.dmg`.
   public summary. Where this log says "the plan", it means that file.
 - Phase 0 raw outputs (`phase0/out/`: recordings and frames with notifications and notes) are
   never committed. They have been gitignored since Phase 0.
+
+## D-018 Phase 1 layout and build — Decided (2026-12-11)
+- **Rust workspace** (`Cargo.toml`, edition 2024, Rust ≥ 1.85, toolchain 1.100.1):
+  - `crates/phonestra-core`: **std only**, no third-party crates. It has its own tiny logging
+    and error types instead of `log`/`thiserror`, which avoids new dependencies.
+  - `crates/phonestra-cli`: std only.
+  - `crates/phonestra-ffi`: the UniFFI bindings. This is a crate the plan didn't list; it keeps
+    `uniffi` out of the core, so the core stays portable and the Linux app can link it
+    directly. UniFFI is 0.33, the only third-party crate.
+- **scrcpy-server**: the patched build is committed as
+  `third_party/scrcpy/scrcpy-server-v5.0.1-pr7055`, with its patch, build script, Apache-2.0
+  licence and a NOTICE. App builds and CI need no Android SDK. `build-server.sh` rebuilds it
+  byte-identically with JDK 17.0.21 + build-tools 36.0.0 (checked). This replaces "Gradle in
+  Phase 1": raw SDK tools are enough for a jar (D-003). The Gradle question comes back with the
+  APK in Phase 3.
+- **The Mac app is a Swift package** (`apps/macos/Package.swift`, executable target
+  `Phonestra`), not an `.xcodeproj`.
+  - `apps/macos/build-app.sh` assembles `Phonestra.app`: Info.plist, icon, server, licences,
+    ad-hoc signature.
+  - Xcode opens `Package.swift` for editing and debugging. A hand-written `project.pbxproj` is
+    fragile, and XcodeGen would be a new tool dependency.
+  - The plan's "Xcode project/target: Phonestra" survives as the target and product name.
+- **Protocol facts the code relies on** are in PROTOCOL.md with file:line references.
+- **Jitter buffer (D-006)**: decided for the core, as a pts-paced queue (`jitter::Pacer`), with
+  0 ms = passthrough.
+- **Settings safety**: the core journals every phone setting it changes (today only
+  `mirror_built_in_display`) under the app's state folder. It restores them at stop, or at the
+  next launch after a crash (`session::repair_settings`).
+- **adb lookup** for a Finder-launched app includes the login shell's PATH, because launchd's
+  PATH has no Homebrew (`resources.rs`).
+
+## D-019 Swift ↔ Rust boundary and the video path — Decided (2026-12-11)
+- **UniFFI for the whole API** (plan, Architecture 3). The surface is `crates/phonestra-ffi/src/lib.rs`.
+- **The core hands the app decoder-ready data.**
+  - A `VideoConfig` (codec, size, parameter sets without start codes) comes first, then frames
+    as 4-byte length-prefixed NAL units: exactly the sample format VideoToolbox takes.
+  - The core converts from Annex-B, so the Swift side parses no bitstream.
+  - Linux keeps Annex-B for GStreamer.
+- **Copies**: a frame crosses as UniFFI `bytes`: Rust `Vec<u8>` → Swift `Data`, one copy, plus
+  one into the `CMBlockBuffer`.
+  - At 1920x1200 HEVC, frames are tens of kB (key frames a few hundred kB), so memcpy costs
+    microseconds.
+  - Phase 1 measures the call. A zero-copy C callback for frames is added only if the numbers
+    justify it. This is the plan's "without extra copies, and benchmark it", answered with
+    data first.
+  - **Measured (Phase 1)**: the whole Swift `onVideoFrame` (UniFFI copy + CMSampleBuffer +
+    enqueue) averages 50–80 µs per frame at up to 120 fps, i.e. under 1% of a frame interval.
+    **No C fast path.**
+- **Mac display path**: compressed samples go straight into `AVSampleBufferDisplayLayer`, which
+  decodes with VideoToolbox internally, with "display immediately" set. That is the shortest
+  path, with no frame queue of our own. The fallback, if latency or control demands it, is an
+  explicit `VTDecompressionSession` → `CVPixelBuffer` → layer.
 
 ## D-010 App icon — Decided (placeholder, 2026-12-11)
 Grey and orange, "a phone seen through a window frame". Source `assets/icon/phonestra.svg`

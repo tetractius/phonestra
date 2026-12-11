@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = ["crates/phonestra-core", "crates/phonestra-cli", "crates/phonestra-ffi"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"   # let-chains (edition 2024)
+license = "MIT"
+repository = "https://github.com/tetractius/phonestra"
+
+[workspace.dependencies]
+# The only third-party crate (named in the plan). The core and the CLI are std-only.
+uniffi = "0.33"
+
+[profile.release]
+lto = "thin"

@@ -1,0 +1,211 @@
+import AppKit
+import PhonestraKit
+
+/// The phone's desktop in a window whose content keeps the video's aspect ratio.
+@MainActor
+final class MainWindowController: NSWindowController, NSWindowDelegate {
+    static let frameAutosaveName = "PhonestraMainWindow"
+    /// Share of the screen's visible frame the default size fills.
+    static let defaultScreenFraction: CGFloat = 0.85
+
+    var onClose: (() -> Void)?
+    var onPlaceholderButton: (() -> Void)? {
+        get { placeholder.onButton }
+        set { placeholder.onButton = newValue }
+    }
+
+    private let videoView: VideoView
+    private let placeholder = PlaceholderView()
+    /// Pixel size the aspect lock follows: the video's once a config arrived, else the preset's.
+    private(set) var videoPixels: CGSize
+    private var videoSizeKnown = false
+    private var deviceName: String?
+
+    init(renderer: VideoRenderer, initialPixels: CGSize) {
+        videoPixels = initialPixels
+        videoView = VideoView(displayLayer: renderer.layer)
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: CGSize(width: 960, height: 600)),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.backgroundColor = .black
+        window.collectionBehavior.insert(.fullScreenPrimary)
+        window.title = WindowTitle.make(deviceName: nil, width: nil, height: nil)
+
+        let content = NSView(frame: window.contentLayoutRect)
+        content.wantsLayer = true
+        content.layer?.backgroundColor = NSColor.black.cgColor
+        for view in [videoView as NSView, placeholder] {
+            view.frame = content.bounds
+            view.autoresizingMask = [.width, .height]
+            content.addSubview(view)
+        }
+        window.contentView = content
+        super.init(window: window)
+        window.delegate = self
+
+        applyAspectLock()
+        if !window.setFrameUsingName(Self.frameAutosaveName) {
+            setContentSize(defaultContentSize(), centered: true)
+        } else {
+            adaptToAspect() // the saved frame may be from a preset with another aspect
+        }
+        window.setFrameAutosaveName(Self.frameAutosaveName)
+        showMessage(Self.connectHint)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    static let connectHint = "Connect your phone with USB and allow USB debugging."
+
+    // MARK: - States
+
+    func showMessage(_ text: String, button: String = "Connect") {
+        placeholder.show(.message(text, button: button))
+        placeholder.isHidden = false
+        window?.subtitle = ""
+    }
+
+    func showConnecting() {
+        placeholder.show(.progress("Connecting to the phone…", button: "Cancel"))
+        placeholder.isHidden = false
+    }
+
+    func showDisconnecting() {
+        placeholder.show(.progress("Disconnecting…", button: nil))
+        placeholder.isHidden = false
+    }
+
+    func showVideo() {
+        placeholder.isHidden = true
+    }
+
+    /// Back to "no session": forget the device and the video size, lock to `idlePixels`.
+    func reset(idlePixels: CGSize) {
+        deviceName = nil
+        videoSizeKnown = false
+        setVideoPixels(idlePixels)
+        updateTitle()
+        window?.subtitle = ""
+    }
+
+    // MARK: - Session info
+
+    func setDeviceName(_ name: String?) {
+        deviceName = name
+        updateTitle()
+    }
+
+    /// A config arrived. Aspect changes keep the content width and adjust the height.
+    func setVideoSize(width: Int, height: Int) {
+        videoSizeKnown = true
+        setVideoPixels(CGSize(width: width, height: height))
+        updateTitle()
+    }
+
+    /// While idle, the window follows the selected preset.
+    func setIdlePixels(_ pixels: CGSize) {
+        guard !videoSizeKnown else { return }
+        setVideoPixels(pixels)
+    }
+
+    func setSubtitle(_ text: String) {
+        window?.subtitle = text
+    }
+
+    private func setVideoPixels(_ pixels: CGSize) {
+        let aspectChanged = !WindowGeometry.sameAspect(pixels, videoPixels)
+        videoPixels = pixels
+        applyAspectLock()
+        if aspectChanged { adaptToAspect() }
+    }
+
+    private func updateTitle() {
+        window?.title = WindowTitle.make(deviceName: deviceName,
+                                         width: videoSizeKnown ? Int(videoPixels.width) : nil,
+                                         height: videoSizeKnown ? Int(videoPixels.height) : nil)
+    }
+
+    // MARK: - Sizing
+
+    @objc func fitToScreen(_ sender: Any?) {
+        guard let window, !window.styleMask.contains(.fullScreen) else { return }
+        let size = maxContentSize(fraction: 1)
+        setContentSize(size, centered: true)
+        Log.shared.info("fit to screen → content \(Int(size.width))×\(Int(size.height)) pt", tag: "ui")
+    }
+
+    /// 1:1 pixels: content = video pixels ÷ backing scale (1920×1200 → 960×600 pt on Retina).
+    @objc func actualSize(_ sender: Any?) {
+        guard let window, !window.styleMask.contains(.fullScreen) else { return }
+        let scale = window.backingScaleFactor
+        var size = WindowGeometry.actualSize(pixels: videoPixels, backingScale: scale)
+        let limit = maxContentSize(fraction: 1)
+        if size.width > limit.width || size.height > limit.height {
+            Log.shared.info("actual size \(Int(size.width))×\(Int(size.height)) pt doesn't fit the screen; fitting instead", tag: "ui")
+            size = limit
+        }
+        setContentSize(size, centered: false)
+        let actual = window.contentRect(forFrameRect: window.frame).size
+        Log.shared.info("actual size → content \(Int(actual.width))×\(Int(actual.height)) pt (video \(Int(videoPixels.width))×\(Int(videoPixels.height)) px, scale \(scale))", tag: "ui")
+    }
+
+    private func applyAspectLock() {
+        guard let window else { return }
+        window.contentAspectRatio = videoPixels
+        let minWidth: CGFloat = 320
+        window.contentMinSize = CGSize(width: minWidth, height: (minWidth * videoPixels.height / videoPixels.width).rounded())
+    }
+
+    /// Keep the width, fit the height to the new aspect (or fit the screen if that's too tall).
+    private func adaptToAspect() {
+        guard let window, !window.styleMask.contains(.fullScreen) else { return }
+        let current = window.contentRect(forFrameRect: window.frame).size
+        var size = WindowGeometry.keepingWidth(current, aspect: videoPixels)
+        let limit = maxContentSize(fraction: 1)
+        if size.width > limit.width || size.height > limit.height {
+            size = limit
+        }
+        setContentSize(size, centered: false)
+    }
+
+    private func defaultContentSize() -> CGSize {
+        maxContentSize(fraction: Self.defaultScreenFraction)
+    }
+
+    /// Largest content size with the video's aspect that fits `fraction` of the visible frame.
+    private func maxContentSize(fraction: CGFloat) -> CGSize {
+        guard let window, let screen = window.screen ?? NSScreen.main else { return CGSize(width: 960, height: 600) }
+        return WindowGeometry.fitContent(aspect: videoPixels, visibleFrame: screen.visibleFrame.size,
+                                         chrome: chromeSize(window), fraction: fraction)
+    }
+
+    /// Frame size minus content size: the title bar.
+    private func chromeSize(_ window: NSWindow) -> CGSize {
+        let probe = NSRect(x: 0, y: 0, width: 1000, height: 1000)
+        let frame = window.frameRect(forContentRect: probe)
+        return CGSize(width: frame.width - probe.width, height: frame.height - probe.height)
+    }
+
+    private func setContentSize(_ size: CGSize, centered: Bool) {
+        guard let window else { return }
+        let frameSize = window.frameRect(forContentRect: NSRect(origin: .zero, size: size)).size
+        var frame: NSRect
+        if centered, let screen = window.screen ?? NSScreen.main {
+            frame = WindowGeometry.centered(frameSize, in: screen.visibleFrame)
+        } else {
+            frame = WindowGeometry.anchoredTopLeft(window.frame, size: frameSize)
+            if let screen = window.screen ?? NSScreen.main {
+                frame = window.constrainFrameRect(frame, to: screen)
+            }
+        }
+        window.setFrame(frame, display: true, animate: false)
+    }
+
+    // MARK: - NSWindowDelegate
+
+    func windowWillClose(_ notification: Notification) {
+        onClose?()
+    }
+}

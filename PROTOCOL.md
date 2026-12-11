@@ -1,0 +1,283 @@
+# scrcpy 5.0.1 protocol, as Phonestra uses it
+
+Source: tag `v5.0.1`, commit `a60891aea193d92e7e5c3942700eca63f9d19a5f`, checked out read-only in
+`.ref/scrcpy-v5.0.1/`. Every constant below carries `file:line` in that tree. Paths are shortened:
+`S/` = `server/src/main/java/com/genymobile/scrcpy/`, `C/` = `app/src/`. **Never add a constant
+here without a reference.** When the pinned version changes, re-verify every line (D-001).
+
+The server Phonestra ships is this tag plus PR #7055 (`third_party/scrcpy/`, D-013). The patch
+changes only virtual-display flags, so nothing in this document is affected by it.
+
+All integers on the wire are **big-endian**.
+
+## 1. Lifecycle overview
+
+```
+client                                   adb                         device
+------                                   ---                         ------
+push server jar  ───────── adb push ───────────────────────────▶ /data/local/tmp/phonestra/scrcpy-server.jar
+open tunnel      ───────── adb reverse localabstract:scrcpy_<scid> tcp:<port>   (or adb forward, §3)
+listen 127.0.0.1:<port>  (reverse only)
+start server     ───────── adb shell CLASSPATH=… app_process / com.genymobile.scrcpy.Server 5.0.1 k=v …
+                                                                  server: create virtual display, log "New display … (id=N)"
+accept/connect video socket   ◀────────────────────────────────── server connects (reverse) / accepts (forward)
+accept/connect control socket ◀──────────────────────────────────
+remove tunnel    ───────── adb reverse --remove … (or forward --remove)
+read 64-byte device name (first socket)
+video: codec id, session packet, then config/media packets …  (§5)
+control: device messages ◀── / control messages ──▶            (§6)
+stop: close sockets → server exits, removes the display → wait ≤ 1 s → kill the adb shell process
+```
+
+## 2. Starting the server
+
+### 2.1 Push
+- scrcpy pushes to `/data/local/tmp/scrcpy-server.jar` (`C/server.c:21`, `C/server.c:57-70`).
+  **Phonestra** pushes to `/data/local/tmp/phonestra/scrcpy-server.jar`. The plan puts every
+  device-side file under that folder; the path is free because the client chooses `CLASSPATH`.
+- **The server deletes its own jar right after starting.**
+  - With `cleanup=true` (the default) it starts CleanUp (`S/Server.java:88-91`), whose `main`
+    calls `unlinkSelf()` (`S/CleanUp.java:175-181`, called at `:195`).
+  - That deletes the first CLASSPATH entry (`S/Server.java:40-45`).
+  - So a "skip the push if unchanged" check on the CLASSPATH path never hits.
+- **Phonestra** keeps a cached copy at
+  `/data/local/tmp/phonestra/cache/scrcpy-server-<first 16 hex of its SHA-256>.jar`.
+  - It pushes that copy only when `sha256sum` on the device doesn't match.
+  - Before every start it runs `cp` from the cache to the CLASSPATH path (one adb round trip).
+  - This matters on Wi-Fi (Phase 1, measured: connect 0.76 s with the cache vs 1.04 s with a
+    push).
+
+### 2.2 Command line
+`C/server.c:218-253` builds:
+
+```
+adb -s <serial> shell CLASSPATH=/data/local/tmp/phonestra/scrcpy-server.jar \
+    app_process / com.genymobile.scrcpy.Server 5.0.1 key=value key=value …
+```
+- `CLASSPATH=` + path: `C/server.c:222`; `app_process`: `:223`; `/` (unused parent dir): `:251`;
+  class name: `:252`; then the client version string: `:253`.
+- **The version must equal the server's own** `BuildConfig.VERSION_NAME`. Otherwise the server
+  throws "The server version … does not match the client" (`S/Options.java:328-331`). Our
+  patched build keeps `5.0.1` (D-013).
+- Options are `key=value`, parsed in `S/Options.java:336-574`; unknown keys only log a warning
+  (`:572`).
+
+### 2.3 Options Phonestra sets (Phase 1)
+| Key | Value | Default if absent | Ref |
+|---|---|---|---|
+| `scid` | 8 hex digits, random 31-bit (`& 0x7FFFFFFF`) | `-1` → socket name `scrcpy` | parse `S/Options.java:345-351`, default `:26`; client `C/scrcpy.c:295-299`, `C/server.c:269` |
+| `log_level` | `info` | `DEBUG` | `S/Options.java:25`, `:352` |
+| `video_codec` | `h265` (fallback `h264`) | `h264` | `:31`, `:361` |
+| `video_bit_rate` | bits/s, e.g. `8000000` | `8000000` | `:36`, `:402-403` |
+| `max_fps` | float, e.g. `60` (omit = no cap) | none | `:408-409`; applied as `max-fps-to-encoder`, `S/video/SurfaceEncoder.java:331-336` |
+| `audio` | `false` (Phase 7 maybe) | `true` | `:28`, `:358` |
+| `control` | `true` (needed for keep-active) | `true` | `:42`, `:422` |
+| `new_display` | `<w>x<h>/<dpi>` | none (mirror display 0) | `:524-525`, format `:642-670` |
+| `keep_active` | `true` | `false` | `:544-545`; effect `S/control/Controller.java:78`, `:251-257` |
+| `clipboard_autosync` | `false` in Phase 1 (Phase 2 owns clipboard) | `true` | `:62`, `:459` |
+| `tunnel_forward` | `true` only for the forward tunnel (§3) | `false` | `:414-415` |
+| `flex_display` | `true`: the only way to really resize the display later (§7) | `false` | `:70`, `:533-534`; effect `S/video/NewDisplayCapture.java:99-115`, `:329-342`, `:356-373` |
+| `vd_destroy_content` | `true` (default); `false` for reconnects (Phase 4b) | `true` | `:68`, `:527` |
+| `cleanup` | leave default `true` | `true` | `:64`, `:465` |
+
+With `flex_display=true` the `new_display` size and dpi are still the initial ones
+(`S/video/NewDisplayCapture.java:94-115`). They are only constrained by `max_size`, not aligned
+(`:135-137`). The display changes size only when the client sends RESIZE_DISPLAY (§6.2, §7).
+
+### 2.4 Server output
+- The server logs to the `adb shell` process: INFO and below to **stdout**, WARN and ERROR to
+  **stderr**. Every line is prefixed `[server] ` (`S/util/Ln.java:17`, `:70`, `:78`, `:94`).
+- **The virtual display id is only reported in the log**:
+  `[server] INFO: New display: <w>x<h>/<dpi> (id=<N>)` (`S/video/NewDisplayCapture.java:238`).
+  Phonestra parses this line. It needs the id for `wm size/density -d <id>` (§7) and for teardown
+  checks. Fallback: the display whose `dumpsys display` uniqueId starts with
+  `virtual:com.android.shell,2000,scrcpy` (FINDINGS §2).
+- The server never wakes the phone for a new display. Power-on only applies to display 0
+  (`S/control/Controller.java:231`), so **Phonestra sends `input keyevent KEYCODE_WAKEUP` first**
+  (FINDINGS §5).
+
+## 3. Tunnel and sockets
+
+### 3.1 Socket name
+`scrcpy_%08x` of the scid (`S/device/DesktopConnection.java:20`, `:47-54`;
+`C/server.c:1074`). It is a Linux abstract socket on the device (`localabstract:`,
+`C/adb/adb.c:257`, `:297`).
+
+### 3.2 Reverse (default)
+- `adb -s <serial> reverse localabstract:scrcpy_<scid> tcp:<port>` (`C/adb/adb.c:289-310`).
+- The client then listens on `127.0.0.1:<port>` with backlog 1 (`C/adb/adb_tunnel.c:11-12`) and
+  **accepts** the server's connections.
+- The port range is 27183–27199 by default (`app/meson.build:213-214`). On a listen failure the
+  reverse rule is removed and the next port is tried (`C/adb/adb_tunnel.c:16-75`).
+- Order of the tunnel and the server start: tunnel first (`C/server.c:1083`), then the server
+  (`:1091`), then connect (`:1111`). Listening before the server starts means no retry loop is
+  needed.
+
+### 3.3 Forward (fallback, or forced)
+- `adb -s <serial> forward tcp:<port> localabstract:scrcpy_<scid>` (`C/adb/adb.c:249-270`), and
+  the server is started with `tunnel_forward=true`. The server listens on the device and
+  **accepts** (`S/device/DesktopConnection.java:64-90`). The client **connects** to
+  `127.0.0.1:<port>`.
+- A forward connection can succeed before the server listens. So with the default
+  `send_dummy_byte=true` (`S/Options.java:87`), the server writes **one 0 byte on the first
+  socket only** (`S/device/DesktopConnection.java:68-72`). The client reads that byte to know
+  the connection is real. It retries 100 times, 100 ms apart (`C/server.c:489-538`,
+  `:663-664`).
+- scrcpy falls back from reverse to forward when `adb reverse` fails, e.g. over `adb connect`
+  (`C/adb/adb_tunnel.c:125-145`). If `adb forward` fails on one port, it also walks the port
+  range (`:78-114`).
+- **Phonestra**: `TunnelMode { Auto, Reverse, Forward }`. `Auto` = reverse, then forward
+  (D-006). Forward also lets a client in a container reach the Mac's adb server (D-014): set the
+  tunnel host to the adb server's host.
+
+### 3.4 Socket order and handshake
+- Sockets are opened in the order **video, audio, control**, skipping disabled ones
+  (`S/device/DesktopConnection.java:64-100`; client `C/server.c:613-707`). Phonestra Phase 1
+  has video + control (audio off).
+- Nagle is disabled on the control socket (`C/server.c:712`).
+- Once all sockets are connected, the tunnel is removed: "we don't need the adb tunnel anymore"
+  (`C/server.c:716-718`).
+- **Device meta**: on the *first* socket (video for us), the server sends 64 bytes holding the
+  device name, UTF-8, NUL-padded (`S/device/DesktopConnection.java:18`, `:155-165`). It is sent
+  because `send_device_meta=true` by default (`S/Options.java:85`; `S/Server.java:107-109`). The
+  client reads exactly 64 bytes and forces the last one to NUL (`C/server.c:595-610`).
+
+## 4. Teardown
+- scrcpy stops by interrupting the sockets (`C/server.c:1131-1146`). It then waits
+  `WATCHDOG_DELAY` = 1 s for the server process (`:1149-1150`) and kills it after that ("on some
+  devices, closing the sockets is not sufficient … while the device is asleep", `:1153-1162`).
+- On the device, a broken pipe ends the encoder without a retry
+  (`S/video/SurfaceEncoder.java:156-158`). The server's `finally` stops the processors and closes
+  the connection (`S/Server.java:170-194`). The virtual display is released with the capture.
+  With `vd_destroy_content=true` its apps are destroyed; otherwise Android moves them to display 0
+  (FINDINGS §8 C4).
+- Measured (FINDINGS §2, §5): the display is gone ~1 s after exit, even when the client is
+  SIGKILLed.
+- **Phonestra adds**: restore the settings it changed (`secure mirror_built_in_display`, §7). A
+  restore journal on the computer repairs them on the next launch if Phonestra crashed.
+
+## 5. Video stream (video socket)
+
+### 5.1 Stream header
+- First come **4 bytes: codec id** (`S/device/Streamer.java:48-55`, written once per stream,
+  `S/video/SurfaceEncoder.java:102`), as a big-endian u32 (`C/demuxer.c:56-65`).
+  | Codec | id | Ref |
+  |---|---|---|
+  | H.264 | `0x68323634` ("h264") | `S/video/VideoCodec.java:9`, `C/demuxer.c:21` |
+  | H.265 | `0x68323635` ("h265") | `S/video/VideoCodec.java:10`, `C/demuxer.c:22` |
+  | AV1 | `0x00617631` | `S/video/VideoCodec.java:12`, `C/demuxer.c:23` |
+- Special ids: `0` means the stream is explicitly disabled by the device, and `1` means a
+  configuration error, so the session must stop (`S/device/Streamer.java:57-66`,
+  `C/demuxer.c:200-212`).
+- **In 5.0.1 only the audio stream ever sends them.** `writeDisableStream` is called only from
+  `S/audio/AudioEncoder.java:209`, `:271`, `:275` and `S/audio/AudioRawRecorder.java:30`, `:42`.
+- A missing video encoder does something else: the server logs `Could not create default video
+  encoder for <codec>` (`S/video/SurfaceEncoder.java:305`) and exits before the codec id. The
+  client sees a closed socket and the server's last log lines.
+
+### 5.2 Packets
+Every packet starts with a **12-byte header** (`C/demuxer.c:12`, `S/device/Streamer.java:26`).
+The top bit of byte 0 says which kind it is (`C/demuxer.c:121-124`).
+
+**Session packet** (top bit 1). Video only, header only, no payload (`S/device/Streamer.java:91-105`,
+`C/demuxer.c:76-89`, `:126-133`):
+```
+bytes 0-3   u32 flags: bit 31 = 1 (session), bit 0 = client-resized
+bytes 4-7   u32 video width
+bytes 8-11  u32 video height
+```
+- **The first packet after the codec id must be a session packet**, or the client aborts
+  (`C/demuxer.c:237-255`). A session packet with width or height 0 is rejected too
+  (`:251-255`).
+- A session packet is sent every time the encoder (re)starts: at start, and after a capture reset
+  (`S/video/SurfaceEncoder.java:106-150`, session meta at `:146`). A reset comes from a display
+  property change (`wm size`, rotation) or a client request (`S/video/CaptureControl.java:7-10`;
+  `S/video/NewDisplayCapture.java:244-256`).
+- `client-resized` is set only for a reset caused by `RESIZE_DISPLAY`, which we don't use
+  (`S/video/SurfaceEncoder.java:144-145`).
+- **After every session packet, a new codec config packet follows, and the next frame is a key
+  frame.** The decoder must be rebuilt from the new parameter sets and size (this is a mid-stream
+  size change).
+
+**Media packet** (top bit 0) (`S/device/Streamer.java:107-124`, `C/demuxer.c:91-114`, `:135-183`):
+```
+bytes 0-7   u64 pts_and_flags
+              bit 63 = 0 (media packet)
+              bit 62 = CONFIG     (S/device/Streamer.java:18,  C/demuxer.c:14)
+              bit 61 = KEY_FRAME  (S/device/Streamer.java:19,  C/demuxer.c:15)
+              bits 0-60 = PTS in µs (mask = KEY_FRAME - 1, C/demuxer.c:17)
+bytes 8-11  u32 payload length (0 is invalid, C/demuxer.c:141-144)
+payload     raw MediaCodec output
+```
+- A **config packet** (CONFIG set) carries no PTS: its header holds exactly `1<<62`
+  (`S/device/Streamer.java:111-112`). For H.264 and H.265 it holds the parameter sets (SPS/PPS,
+  plus VPS for HEVC) in **Annex-B** form (start codes), as MediaCodec emits them.
+  - scrcpy prepends the config packet to the next media packet for H.26x
+    (`C/demuxer.c:277-280`, `:316-323`).
+  - **Phonestra** keeps them apart and hands the host a `VideoConfig` (parsed parameter sets +
+    size) followed by frames. VideoToolbox needs exactly that: a format description from
+    parameter sets, then length-prefixed samples.
+- PTS comes from `MediaCodec.BufferInfo.presentationTimeUs` (`S/device/Streamer.java:84-89`).
+
+### 5.3 Encoder settings worth knowing (`S/video/SurfaceEncoder.java`)
+- I-frame interval 10 s (`:31`, `:320`).
+- Repeat the previous frame after 100 ms (`:32`, `:322`). Despite that, a **static DeX desktop
+  produced 0 fps for seconds at a time** (Phase 1, measured). A gap between frames is normal; it
+  is not a stall.
+- `KEY_FRAME_RATE` 60 is nominal only (`:315`). `KEY_LATENCY` = 1 outputs a frame as soon as one
+  is queued (`:327-330`).
+- **Size alignment**: the encoder's width and height alignment, or `min_size_alignment` if larger
+  (`:79-95`). The display size is aligned to it (`S/video/NewDisplayCapture.java:137-145`), so
+  the stream size can differ slightly from the requested preset. **Always trust the session
+  packet's size**, not the preset.
+- On encoder errors the server may retry, downsizing via `MAX_SIZE_FALLBACK`
+  (`:36`, `:155-166`, `:191-200`). That would show up as a session packet with a smaller size.
+
+## 6. Control socket
+
+The control socket carries **device → client messages** that must be read continuously (else the
+server blocks), and **client → server messages** (Phase 2+).
+
+### 6.1 Device messages (`S/control/DeviceMessage.java:5-7`, writer `S/control/DeviceMessageWriter.java:13-40`, client parser `C/device_msg.c:19-72`)
+| Type | Id | Layout after the type byte |
+|---|---|---|
+| CLIPBOARD | 0 | u32 length, UTF-8 text (max `(1<<18) - 5`, `DeviceMessageWriter.java:13-14`) |
+| ACK_CLIPBOARD | 1 | u64 sequence |
+| UHID_OUTPUT | 2 | u16 id, u16 size, data |
+
+Phase 1 reads and logs these. With `clipboard_autosync=false` nothing should arrive.
+
+### 6.2 Control messages (client → server), for Phase 2
+Type ids: `S/control/ControlMessage.java:10-32`. Serialisation: `C/control_msg.c:104-209`. Max
+size `1<<18` (`C/control_msg.h:15`).
+| Message | Id | Layout after the type byte | Ref |
+|---|---|---|---|
+| INJECT_KEYCODE | 0 | u8 action, u32 keycode, u32 repeat, u32 metastate (14 bytes total) | `control_msg.c:107-112` |
+| INJECT_TEXT | 1 | u32 len + UTF-8 (max 300 bytes, `control_msg.h:17`) | `:113-117` |
+| INJECT_TOUCH_EVENT | 2 | u8 action, u64 pointer id, position (12), u16 pressure, u32 action button, u32 buttons (32 total) | `:118-127` |
+| INJECT_SCROLL_EVENT | 3 | position (12), i16 hscroll, i16 vscroll (fixed point), u32 buttons (21 total) | `:128-141` |
+| BACK_OR_SCREEN_ON | 4 | u8 action | `:142-144` |
+| GET_CLIPBOARD | 8 | u8 copy key | `:145-147` |
+| SET_CLIPBOARD | 9 | u64 sequence, u8 paste, u32 len + UTF-8 | `:148-153` |
+| SET_DISPLAY_POWER | 10 | u8 on | `:154-156` |
+| UHID_CREATE | 12 | u16 id, u16 vendor, u16 product, u8 len + name, u16 desc size + report descriptor | `:157-172` |
+| UHID_INPUT | 13 | u16 id, u16 size, data | `:173-177` |
+| UHID_DESTROY | 14 | u16 id | `:178-180` |
+| RESET_VIDEO | 17 | – (**used in Phase 1**: key-frame request after a decode error; server `S/control/Controller.java:337-339`, `:872-877`) | `:202` |
+| RESIZE_DISPLAY | 21 | u16 width, u16 height (flex displays only; **used in Phase 1** for presets; server `S/control/ControlMessageReader.java:182-184`, `S/control/Controller.java:413-414`, `:879-882`) | `:188-191` |
+
+- Position = u32 x, u32 y, u16 screen width, u16 screen height (`control_msg.c:68-73`).
+- Pointer ids: mouse `-1`, generic finger `-2`, virtual finger `-3` (`control_msg.h:23-27`).
+- Exact semantics (fixed-point scroll, pressure) get their own section when Phase 2 starts.
+
+## 7. What Phonestra does around the protocol (not scrcpy)
+| Step | Command | Why | Evidence |
+|---|---|---|---|
+| Wake | `adb shell input keyevent KEYCODE_WAKEUP` | The server doesn't wake for a new display | §2.4, FINDINGS §5 |
+| Desktop mode | `settings get secure mirror_built_in_display` → remember → `settings put … 0`; restore at stop | Without it the patched display mirrors the phone | FINDINGS §2, D-013 |
+| Preset switch | `adb shell wm density <dpi> -d <id>`, then RESIZE_DISPLAY `<w>,<h>` (§6.2) | The server resizes the flex display (`virtualDisplay.resize(w, h, current dpi)`, `S/video/NewDisplayCapture.java:356-373`); its encoder restarts → session packet with the client-resized bit (§5.2). Windows survive | FINDINGS §2, D-012 |
+| ~~Preset switch with `wm size`~~ | (Phase 0 approach, **wrong**) | `wm size` only overrides the *logical* size. The display buffer stays at the old size, so the stream shows a cropped, offset picture: a black band at the top and the taskbar cut off | FINDINGS §2 |
+| Before stop | `am stack list`, then `am stack remove <id>` for each non-home root task on the display | A task that existed before the session (Android reuses e.g. Settings) is moved onto our display inside a DeX "Desk". It survives the display's removal and leaks a window-manager display until reboot | FINDINGS §9 |
+| Launching on a new display (tests) | wait until DeX's `Desk` task exists on the display, then `am start --display <id>` | An activity started earlier is moved into `MinimizedDesk_N` and stopped ~3 s later | FINDINGS §2 |
+| Keep awake | server option `keep_active=true` | userActivity every 4 s | FINDINGS §5 |
+| Identity | `adb -s <serial> shell getprop ro.serialno` | One phone = several serials | D-005 |

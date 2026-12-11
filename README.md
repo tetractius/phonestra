@@ -8,16 +8,16 @@ clipboard (text and images) drive it. Works with Samsung DeX.
 
 *Phonestra* = phone + *finestra*, Italian for "window".
 
-> **Status: pre-alpha — nothing to download yet.** The feasibility phase is done
-> ([findings](FINDINGS.md)); the first release comes at the end of Phase 1
-> ([roadmap](ROADMAP.md)). Design choices are logged in [DECISIONS.md](DECISIONS.md).
+> **Status: preview (0.1.x), view-only.** The Mac app shows the phone's DeX
+> desktop live (up to 120 fps over USB) and switches presets without losing windows.
+> Keyboard, mouse and clipboard from the Mac come in Phase 2 ([roadmap](ROADMAP.md)).
+> Measurements are in [FINDINGS.md](FINDINGS.md), design choices in [DECISIONS.md](DECISIONS.md).
 
 ![The phone's DeX desktop at 1920x1200 / 200 dpi with three overlapping windows: Settings, Clock and Calculator](docs/screenshots/desktop.png)
 
 *The phone's desktop as Phonestra receives it: DeX at 1920x1200, 200 dpi, with three freeform
-windows. This is a frame of the video stream. It was captured with the Phase 0 setup
-([`scripts/readme-screenshot.sh`](scripts/readme-screenshot.sh)), since the app itself doesn't
-exist yet.*
+windows. This is a frame of the video stream, captured with
+[`scripts/readme-screenshot.sh`](scripts/readme-screenshot.sh).*
 
 ## How it works
 
@@ -37,19 +37,23 @@ no drivers, no kernel extensions, no virtual display on the Mac.
 - **Image clipboard**: scrcpy's clipboard is text-only, so images go through a small side
   channel (Phase 3).
 
-## What Phase 0 showed (on a Galaxy S24 Ultra, Android 17 / One UI 9)
+## What works today (Galaxy S24 Ultra, Android 17 / One UI 9)
 
-These are measurements with test scripts; the app does not exist yet.
-
-- DeX with real, overlapping windows (title bars, drag, resize) at 1920x1200, 200 dpi.
-- Switching resolution or density live, without closing the open windows.
-- 60 fps at rest, up to 120 fps while in use, over USB and over Wi-Fi (Wireless debugging).
-- Keyboard and mouse control; audio; reading image clips from the phone's clipboard.
-- The phone can stay awake with its own screen off, also on battery.
+- **In the app (0.1)**:
+  - DeX in a Mac window, aspect-locked, with Fit and Actual Size (1:1 pixels).
+  - Presets 1920x1200, 1920x1080, 1280x720 and 3840x2160, switched live without losing open
+    windows.
+  - Connects in about a second.
+  - Clean disconnect: the phone's display and settings are restored, even after a crash.
+- **Measured with test scripts, coming to the app**:
+  - keyboard and mouse control (Phase 2);
+  - image clipboard (Phase 3);
+  - Wi-Fi via Wireless debugging (Phase 4b);
+  - audio.
 
 Details, limits and open questions: [FINDINGS.md](FINDINGS.md).
 
-## Requirements (planned)
+## Requirements
 
 - A phone with DeX on One UI 8 or later, with USB debugging enabled. Only a Galaxy S24 Ultra on
   One UI 9 has been tested.
@@ -58,8 +62,9 @@ Details, limits and open questions: [FINDINGS.md](FINDINGS.md).
 
 ## Install
 
-Not available yet. From the first release, each GitHub release will carry a zip and
-`install-macos.sh`. The script:
+Download `Phonestra-<version>-mac-arm64.zip` and `install-macos.sh` from the
+[releases page](https://github.com/tetractius/phonestra/releases), then run
+`bash ~/Downloads/install-macos.sh`. The script:
 
 1. installs the app to `/Applications`;
 2. clears the download quarantine;
@@ -73,11 +78,27 @@ A `.dmg` with Developer ID signing and a Linux AppImage come later (Phase 6).
 
 | Path | What |
 |---|---|
+| `crates/phonestra-core` | The portable core (Rust, std only): devices, server launch, stream demux, sessions |
+| `crates/phonestra-cli` | Headless client for tests: `devices`, `stream --out file.h265 --switch …` |
+| `crates/phonestra-ffi` | Swift bindings of the core (UniFFI) |
+| `apps/macos` | The Mac app (Swift package) and `build-app.sh`, which assembles `Phonestra.app` |
+| [`PROTOCOL.md`](PROTOCOL.md) | The scrcpy 5.0.1 protocol as Phonestra uses it, with source references |
+| `docs/checklists/` | The test checklist for each phase |
 | `phase0/` | Feasibility scripts that produced FINDINGS.md ([how to run](phase0/README.md)) |
-| `phase0/spike/` | Throwaway Android spike: a clipboard probe and the build of the patched scrcpy-server |
+| `phase0/spike/` | Throwaway Android spike (clipboard probe, test animation) |
+| `third_party/scrcpy/` | The scrcpy-server Phonestra ships: patch, build script, built binary, licence |
 | `assets/icon/` | App icon source (SVG) and generated `.icns` |
-| `scripts/` | Repo tooling (README screenshot; later the installer and release scripts) |
+| `scripts/` | `install-macos.sh` (the installer), `build-ffi.sh`, `test-linux.sh` (Linux build in a container), `dex-open.sh`, `readme-screenshot.sh` |
 | `manifest.toml` | Pinned versions and checksums of every third-party artefact |
+
+## Build from source
+
+```bash
+apps/macos/build-app.sh --release --zip   # Rust core + Swift app → build/Phonestra.app and a zip
+cargo test --workspace                    # core, CLI, bindings
+cargo run -p phonestra-cli -- devices     # needs adb and a phone with USB debugging
+```
+Needs Rust (stable), Xcode, and adb.
 
 ## Licence
 
@@ -85,7 +106,8 @@ Phonestra is MIT-licensed ([LICENSE](LICENSE)).
 
 scrcpy-server is © Genymobile and Romain Vimont, under the Apache License 2.0. Phonestra
 builds it from the `v5.0.1` tag with the change in
-[`phase0/spike/scrcpy-5.0.1-pr7055.patch`](phase0/spike/scrcpy-5.0.1-pr7055.patch) applied.
+[`third_party/scrcpy/scrcpy-5.0.1-pr7055.patch`](third_party/scrcpy/scrcpy-5.0.1-pr7055.patch) applied;
+the built server is committed there too, with its licence.
 
 Phonestra is not affiliated with Samsung or Google. Samsung, Galaxy and DeX are trademarks of
 Samsung Electronics Co., Ltd.; Android is a trademark of Google LLC.

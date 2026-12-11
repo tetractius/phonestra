@@ -1,0 +1,74 @@
+name: Release
+
+# Cut a release by pushing a tag:  git tag -a v0.1.0 -m "…" && git push origin v0.1.0
+# Or run this workflow by hand and give it a tag name. Same shape as claude-code-board (D-016).
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to release, e.g. v0.1.0'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - run: rustup update stable && rustup default stable
+      - run: cargo test --workspace
+      - run: apps/macos/build-app.sh --release --zip
+      - name: Check the version matches the tag
+        run: |
+          tag="${{ github.event.inputs.tag || github.ref_name }}"
+          v=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' build/Phonestra.app/Contents/Info.plist)
+          [ "v$v" = "$tag" ] || { echo "Cargo.toml version $v does not match tag $tag"; exit 1; }
+      - run: codesign --verify --strict build/Phonestra.app
+      - run: |
+          mkdir -p dist
+          cp build/Phonestra-*-mac-arm64.zip scripts/install-macos.sh dist/
+          (cd dist && shasum -a 256 * > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/*
+
+  publish:
+    needs: [macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Assemble release notes
+        run: |
+          # Notes = what the tag itself says, then the standing install guide.
+          git fetch --tags --force --depth=1 origin "+refs/tags/*:refs/tags/*" || true
+          : > notes.md
+          msg=$(git tag -l --format='%(contents)' "${{ github.event.inputs.tag || github.ref_name }}")
+          if [ -n "$(printf '%s' "$msg" | tr -d '[:space:]')" ]; then
+            printf '%s\n\n---\n\n' "$msg" >> notes.md
+          fi
+          cat .github/RELEASE_NOTES.md >> notes.md
+      - uses: actions/download-artifact@v4
+        with: { name: dist, path: dist }
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          # Pre-1.0 releases are marked as pre-releases.
+          pre=""; case "$TAG" in v0.*) pre="--prerelease" ;; esac
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md
+          else
+            gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" \
+              --title "Phonestra ${TAG#v}" --notes-file notes.md $pre
+          fi

@@ -1,0 +1,5 @@
+# SwiftPM / Xcode state
+/.build/
+/.swiftpm/
+# Copies of scripts/build-ffi.sh's output, placed by build-app.sh (see Package.swift)
+/Generated/

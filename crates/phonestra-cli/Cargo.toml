@@ -1,0 +1,15 @@
+[package]
+name = "phonestra-cli"
+description = "Headless Phonestra client for tests: list devices, stream to a file, switch presets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "phonestra-cli"
+path = "src/main.rs"
+
+[dependencies]
+phonestra-core = { path = "../phonestra-core" }

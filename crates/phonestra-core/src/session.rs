@@ -1,0 +1,881 @@
+//! A session: one phone showing its desktop on one virtual display. This is the API the apps use.
+//!
+//! Start sequence (PROTOCOL.md §7, FINDINGS §2 and §5):
+//! 1. repair settings left over by a crashed earlier session ([`repair_settings`]);
+//! 2. wake the phone (`input keyevent KEYCODE_WAKEUP`), if `options.wake`;
+//! 3. if `options.desktop_mode`: read `secure mirror_built_in_display`, write it to the journal,
+//!    set it to `0` (D-013);
+//! 4. launch the server ([`crate::server::launch`]);
+//! 5. start the reader threads (video → pacer → listener; control → log).
+//!
+//! Stop: close the sockets, wait up to 1 s for the server process, kill it if needed
+//! (PROTOCOL.md §4), restore the journalled settings, and check that the display is gone.
+
+use std::io::{BufReader, Write};
+use std::net::{Shutdown, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::Child;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
+use std::thread::{self, JoinHandle, ThreadId};
+use std::time::{Duration, Instant};
+
+use crate::adb::Adb;
+use crate::control::{ControlMessage, DeviceMessage, read_device_message};
+use crate::device::{Endpoint, EndpointState};
+use crate::jitter::Pacer;
+use crate::preset::Preset;
+use crate::resources::Resources;
+use crate::server::{LogTail, ServerParams, TunnelMode};
+use crate::video::{Demuxer, NalFormat, VideoCodec, VideoConfig, VideoEvent, VideoFrame};
+use crate::{Error, Result};
+
+/// The setting that gives the patched display real DeX windows (D-013, FINDINGS §2).
+const MIRROR_NAMESPACE: &str = "secure";
+const MIRROR_KEY: &str = "mirror_built_in_display";
+/// uniqueId prefix of scrcpy's virtual display in `dumpsys display` (FINDINGS §2): Android's
+/// `virtual:<owner package>,<owner uid>,<name>,…` with the shell as owner and the name "scrcpy"
+/// (`S/video/NewDisplayCapture.java:234`).
+pub const SCRCPY_DISPLAY_UNIQUE_ID_PREFIX: &str = "virtual:com.android.shell,2000,scrcpy";
+/// Journal file in the state folder.
+pub const JOURNAL_FILE: &str = "settings-journal.txt";
+/// The server gets this long to exit after the sockets close (`WATCHDOG_DELAY`, `C/server.c:1149-1150`).
+const SERVER_EXIT_WAIT: Duration = Duration::from_secs(1);
+/// How long after the server's end the display may take to disappear (FINDINGS §2: ~1 s).
+const DISPLAY_GONE_WAIT: Duration = Duration::from_millis(2500);
+/// Time allowed for the codec id after the sockets connect.
+const CODEC_ID_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone)]
+pub struct SessionOptions {
+    pub preset: Preset,
+    /// Default H.265 (hardware encoder on the phone, FINDINGS §3).
+    pub codec: VideoCodec,
+    /// Bits per second. Default 8 000 000 (scrcpy's default, `S/Options.java:36`).
+    pub bit_rate: u32,
+    /// `None` = no cap. The stream runs at up to 120 fps while the phone is in use (FINDINGS §2).
+    pub max_fps: Option<f32>,
+    pub tunnel: TunnelMode,
+    /// Connect the forward tunnel here instead of 127.0.0.1 (container use, D-014).
+    pub tunnel_host: Option<String>,
+    /// 0 = passthrough (USB default). Wi-Fi default 30 (D-015).
+    pub jitter_buffer_ms: u32,
+    pub nal_format: NalFormat,
+    /// Send KEYCODE_WAKEUP before starting (the server doesn't, PROTOCOL.md §2.4). Default true.
+    pub wake: bool,
+    /// Set `mirror_built_in_display=0` for the session so DeX gets windows (D-013). Default true.
+    pub desktop_mode: bool,
+    /// Server `keep_active=true`: the phone stays awake while connected (FINDINGS §5). Default true.
+    pub keep_active: bool,
+    /// Folder for the settings journal (`~/Library/Application Support/Phonestra/` on macOS,
+    /// `$XDG_STATE_HOME/phonestra/` on Linux, chosen by the host). `None`: no journal.
+    pub state_dir: Option<PathBuf>,
+}
+
+impl Default for SessionOptions {
+    fn default() -> Self {
+        SessionOptions {
+            preset: Preset::DEFAULT,
+            codec: VideoCodec::H265,
+            bit_rate: 8_000_000,
+            max_fps: None,
+            tunnel: TunnelMode::Auto,
+            tunnel_host: None,
+            jitter_buffer_ms: 0,
+            nal_format: NalFormat::AnnexB,
+            wake: true,
+            desktop_mode: true,
+            keep_active: true,
+            state_dir: None,
+        }
+    }
+}
+
+/// Why a session ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EndReason {
+    /// [`Session::stop`] was called.
+    Stopped,
+    /// The video socket closed: cable pulled, phone rebooted, server killed.
+    Disconnected,
+    /// A protocol or I/O error; the text is for the log and the UI.
+    Error(String),
+}
+
+/// Events delivered to the host, in order, from the session's reader thread.
+#[derive(Debug, Clone)]
+pub enum SessionEvent {
+    /// Sockets are up. Always the first event.
+    Connected { device_name: String, display_id: u32 },
+    /// (Re)initialise the decoder: first, and after every size change (preset switch).
+    VideoConfig(VideoConfig),
+    VideoFrame(VideoFrame),
+    /// Always the last event, exactly once.
+    Ended(EndReason),
+}
+
+pub trait SessionListener: Send + Sync {
+    fn on_event(&self, event: SessionEvent);
+}
+
+/// What [`Session::stop`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StopReport {
+    /// The server process ended by itself within 1 s (otherwise it was killed).
+    pub server_exited_cleanly: bool,
+    /// No display with uniqueId `virtual:com.android.shell,2000,scrcpy…` is left (checked 2 s after
+    /// stop, FINDINGS §2), or `None` if the phone is gone.
+    pub display_removed: Option<bool>,
+    /// Every journalled setting was put back.
+    pub settings_restored: bool,
+}
+
+pub struct Session {
+    inner: Arc<Inner>,
+}
+
+/// A setting this session changed: put `previous` back at stop.
+#[derive(Debug, Clone)]
+struct Changed {
+    namespace: String,
+    key: String,
+    previous: Option<String>,
+}
+
+struct Inner {
+    adb: Adb,
+    serial: String,
+    /// `ro.serialno` (journal key).
+    device_id: String,
+    device_name: String,
+    display_id: u32,
+    tunnel: TunnelMode,
+    state_dir: Option<PathBuf>,
+    changed: Vec<Changed>,
+    listener: Arc<dyn SessionListener>,
+    video: TcpStream,
+    control: TcpStream,
+    /// Serialises control-message writes (a clone of `control`).
+    control_writer: Mutex<TcpStream>,
+    process: Mutex<Option<Child>>,
+    log_tail: LogTail,
+    stopping: AtomicBool,
+    ended: AtomicBool,
+    reader: Mutex<Option<JoinHandle<()>>>,
+    drain: Mutex<Option<JoinHandle<()>>>,
+    thread_ids: OnceLock<[ThreadId; 2]>,
+    /// Holds the report once `stop` has run; locked for the whole stop.
+    report: Mutex<Option<StopReport>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl Session {
+    /// Blocks until connected (typically 1–3 s) or failed. Must not be called on a UI thread.
+    ///
+    /// On success the listener gets `Connected` first and `Ended` last, exactly once. On failure
+    /// it gets nothing, and everything changed so far has been undone.
+    pub fn start(adb: &Adb, resources: &Resources, endpoint: &Endpoint, options: SessionOptions, listener: Arc<dyn SessionListener>) -> Result<Session> {
+        match &endpoint.state {
+            EndpointState::Ready => {}
+            EndpointState::Unauthorized => return Err(Error::DeviceUnauthorized { serial: endpoint.serial.clone() }),
+            EndpointState::Other(state) => return Err(Error::DeviceNotFound { wanted: format!("{} ({state})", endpoint.serial) }),
+        }
+        options.preset.validate()?;
+        let serial = endpoint.serial.clone();
+        let device_id = match adb.getprop(&serial, "ro.serialno") {
+            Ok(id) if !id.is_empty() => id,
+            Ok(_) => serial.clone(),
+            Err(e) => return Err(e),
+        };
+
+        // 1. Settings left over by a crashed session on this phone.
+        if let Some(dir) = &options.state_dir {
+            match repair_device(adb, &serial, &device_id, dir) {
+                Ok(0) => {}
+                Ok(n) => crate::info!("restored {n} setting(s) left by an earlier session on {device_id}"),
+                Err(e) => crate::warn!("could not repair settings on {device_id}: {e}"),
+            }
+        }
+
+        // 2. Wake: the server doesn't for a new display (PROTOCOL.md §2.4, FINDINGS §5).
+        if options.wake
+            && let Err(e) = adb.shell(&serial, "input keyevent KEYCODE_WAKEUP") {
+                crate::warn!("could not wake {device_id}: {e}");
+            }
+
+        // 3. Desktop mode: mirror_built_in_display=0, journalled first (D-013, PROTOCOL.md §7).
+        let mut changed = Vec::new();
+        if options.desktop_mode {
+            let previous = adb.settings_get(&serial, MIRROR_NAMESPACE, MIRROR_KEY)?;
+            if previous.as_deref() != Some("0") {
+                let entry = JournalEntry {
+                    device: device_id.clone(),
+                    namespace: MIRROR_NAMESPACE.into(),
+                    key: MIRROR_KEY.into(),
+                    previous: previous.clone(),
+                };
+                if let Some(dir) = &options.state_dir {
+                    journal_add(dir, &entry)?;
+                }
+                if let Err(e) = adb.settings_put(&serial, MIRROR_NAMESPACE, MIRROR_KEY, Some("0")) {
+                    if let Some(dir) = &options.state_dir {
+                        let _ = journal_remove(dir, &entry);
+                    }
+                    return Err(e);
+                }
+                crate::debug!("{MIRROR_KEY}: {} -> 0", previous.as_deref().unwrap_or("null"));
+                changed.push(Changed { namespace: entry.namespace, key: entry.key, previous });
+            }
+        }
+        let restore_on_error = |e: Error| -> Error {
+            restore(adb, &serial, &device_id, options.state_dir.as_deref(), &changed);
+            e
+        };
+
+        // 4. Server. H.265 falls back to H.264 when the phone has no HEVC encoder (PROTOCOL.md §2.3).
+        let mut codec = options.codec;
+        let (conn, demuxer) = loop {
+            match connect(adb, resources, &serial, &options, codec) {
+                Ok(pair) => break pair,
+                Err(Error::ServerExited { log_tail }) if codec == VideoCodec::H265 && no_encoder(&log_tail, "h265") => {
+                    crate::warn!("the phone has no usable H.265 encoder; retrying with H.264");
+                    codec = VideoCodec::H264;
+                }
+                Err(e) => return Err(restore_on_error(e)),
+            }
+        };
+        let log_tail = conn.log_tail_handle();
+        let crate::server::Connection { video, control, device_name, display_id, process, tunnel, .. } = conn;
+        crate::info!("session on {device_id} ({serial}): {device_name}, display {display_id}, {:?}", demuxer.codec());
+
+        let inner = Arc::new(Inner {
+            adb: adb.clone(),
+            serial: serial.clone(),
+            device_id: device_id.clone(),
+            device_name,
+            display_id,
+            tunnel,
+            state_dir: options.state_dir.clone(),
+            changed: changed.clone(),
+            listener,
+            control_writer: Mutex::new(control.try_clone()?),
+            video,
+            control,
+            process: Mutex::new(Some(process)),
+            log_tail,
+            stopping: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
+            reader: Mutex::new(None),
+            drain: Mutex::new(None),
+            thread_ids: OnceLock::new(),
+            report: Mutex::new(None),
+        });
+
+        // 5. Threads: video -> pacer -> listener; control -> log.
+        let spawned = (|| -> Result<()> {
+            let control_reader = BufReader::new(inner.control.try_clone()?);
+            let reader = thread::Builder::new().name("phonestra-video".into()).spawn({
+                let inner = inner.clone();
+                let jitter = options.jitter_buffer_ms;
+                move || video_thread(inner, demuxer, jitter)
+            })?;
+            let drain = thread::Builder::new().name("phonestra-control".into()).spawn({
+                let inner = inner.clone();
+                move || control_thread(inner, control_reader)
+            })?;
+            let _ = inner.thread_ids.set([reader.thread().id(), drain.thread().id()]);
+            *lock(&inner.reader) = Some(reader);
+            *lock(&inner.drain) = Some(drain);
+            Ok(())
+        })();
+        let session = Session { inner };
+        if let Err(e) = spawned {
+            let _ = session.stop();
+            return Err(e);
+        }
+        Ok(session)
+    }
+
+    pub fn device_name(&self) -> &str {
+        &self.inner.device_name
+    }
+
+    pub fn display_id(&self) -> u32 {
+        self.inner.display_id
+    }
+
+    /// The tunnel actually used (`Auto` resolves to `Reverse` or `Forward`).
+    pub fn tunnel(&self) -> TunnelMode {
+        self.inner.tunnel
+    }
+
+    /// The adb serial this session runs on.
+    pub fn serial(&self) -> &str {
+        &self.inner.serial
+    }
+
+    /// The server's last output lines (for diagnostics).
+    pub fn server_log_tail(&self) -> String {
+        self.inner.log_tail.text()
+    }
+
+    /// Switch the running display to `preset` without a restart (D-012):
+    /// `wm density DPI -d <id>`, then RESIZE_DISPLAY on the control socket. The server resizes
+    /// the flex virtual display, picking up the new density (`S/video/NewDisplayCapture.java:356-373`),
+    /// and a new [`SessionEvent::VideoConfig`] follows when the size changed. `wm size` is not
+    /// used: it only overrides the logical size, and the stream then shows a cropped, offset
+    /// picture (PROTOCOL.md §7). Blocks for one adb command.
+    pub fn set_preset(&self, preset: Preset) -> Result<()> {
+        preset.validate()?;
+        let inner = &self.inner;
+        if inner.stopping.load(Ordering::SeqCst) || inner.ended.load(Ordering::SeqCst) {
+            return Err(Error::InvalidArgument("the session has ended".into()));
+        }
+        let id = inner.display_id;
+        inner.adb.shell(&inner.serial, &format!("wm density {} -d {id}", preset.dpi))?;
+        let (width, height) = (u16::try_from(preset.width), u16::try_from(preset.height));
+        let (Ok(width), Ok(height)) = (width, height) else {
+            return Err(Error::InvalidArgument(format!("preset {preset} is too large")));
+        };
+        self.send_control(ControlMessage::ResizeDisplay { width, height })?;
+        crate::info!("display {id} switched to {preset}");
+        Ok(())
+    }
+
+    /// Ask the server for a fresh key frame (RESET_VIDEO). The capture restarts, so a new
+    /// [`SessionEvent::VideoConfig`] and a key frame follow. Use it when the decoder fails.
+    pub fn request_key_frame(&self) -> Result<()> {
+        self.send_control(ControlMessage::ResetVideo)
+    }
+
+    fn send_control(&self, msg: ControlMessage) -> Result<()> {
+        let inner = &self.inner;
+        if inner.stopping.load(Ordering::SeqCst) || inner.ended.load(Ordering::SeqCst) {
+            return Err(Error::InvalidArgument("the session has ended".into()));
+        }
+        let mut w = lock(&inner.control_writer);
+        w.write_all(&msg.serialize())?;
+        w.flush()?;
+        crate::debug!("control message sent: {msg:?}");
+        Ok(())
+    }
+
+    /// Stop and clean up (see the module docs). Idempotent; also run on drop.
+    pub fn stop(&self) -> Result<StopReport> {
+        let inner = &self.inner;
+        let me = thread::current().id();
+        let on_session_thread = inner.thread_ids.get().is_some_and(|ids| ids.contains(&me));
+        // Never block a session thread on a stop running elsewhere: that stop is joining it.
+        let mut slot = if on_session_thread {
+            match inner.report.try_lock() {
+                Ok(g) => g,
+                Err(TryLockError::Poisoned(p)) => p.into_inner(),
+                Err(TryLockError::WouldBlock) => {
+                    return Err(Error::InvalidArgument("Session::stop called from a session callback while stopping".into()));
+                }
+            }
+        } else {
+            lock(&inner.report)
+        };
+        if let Some(report) = slot.as_ref() {
+            return Ok(report.clone());
+        }
+        crate::info!("stopping the session on {}", inner.device_id);
+        inner.stopping.store(true, Ordering::SeqCst);
+        // Close the display's apps while it still exists. Otherwise a task that existed before
+        // the session (Android reuses e.g. the Settings task and moves it onto our display) survives
+        // the display's removal inside a DeX "Desk", and the window manager keeps an empty display
+        // object until the phone reboots (FINDINGS §9). Only when the server would destroy the
+        // content anyway (vd_destroy_content=true, our default).
+        if !inner.ended.load(Ordering::SeqCst) {
+            match remove_display_tasks(&inner.adb, &inner.serial, inner.display_id) {
+                Ok(0) => {}
+                Ok(n) => crate::debug!("removed {n} root task(s) from display {}", inner.display_id),
+                Err(e) => crate::warn!("could not close the display's apps before stopping: {e}"),
+            }
+        }
+        // Interrupt the sockets (C/server.c:1131-1146).
+        let _ = inner.video.shutdown(Shutdown::Both);
+        let _ = inner.control.shutdown(Shutdown::Both);
+
+        // Give the server 1 s, then kill it (C/server.c:1149-1162).
+        let server_exited_cleanly = match lock(&inner.process).as_mut() {
+            Some(child) => match crate::process::wait_timeout(child, SERVER_EXIT_WAIT) {
+                Ok(Some(status)) => {
+                    crate::debug!("server exited: {status}");
+                    true
+                }
+                _ => {
+                    crate::warn!("the server did not exit within 1 s; killing it");
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    false
+                }
+            },
+            None => true,
+        };
+        let server_gone = Instant::now();
+
+        for handle in [&inner.reader, &inner.drain] {
+            let handle = lock(handle).take();
+            if let Some(h) = handle.filter(|h| h.thread().id() != me) {
+                let _ = h.join();
+            }
+        }
+        inner.emit_ended(EndReason::Stopped);
+
+        let settings_restored = restore(&inner.adb, &inner.serial, &inner.device_id, inner.state_dir.as_deref(), &inner.changed);
+        let display_removed = display_removed(&inner.adb, &inner.serial, server_gone + DISPLAY_GONE_WAIT);
+        let report = StopReport { server_exited_cleanly, display_removed, settings_restored };
+        crate::info!("session stopped: {report:?}");
+        *slot = Some(report.clone());
+        Ok(report)
+    }
+}
+
+/// Launch the server with `codec` and read the codec id from the video socket.
+fn connect(adb: &Adb, resources: &Resources, serial: &str, options: &SessionOptions, codec: VideoCodec) -> Result<(crate::server::Connection, Demuxer<BufReader<TcpStream>>)> {
+    let params = ServerParams {
+        scid: crate::server::random_scid(),
+        preset: options.preset,
+        codec,
+        bit_rate: options.bit_rate,
+        max_fps: options.max_fps,
+        keep_active: options.keep_active,
+        vd_destroy_content: true,
+        tunnel_forward: false,
+    };
+    let mut conn = crate::server::launch(adb, resources, serial, &params, options.tunnel, options.tunnel_host.as_deref())?;
+    // The codec id is the first thing on the video stream after the device name.
+    let demuxer = (|| -> Result<Demuxer<BufReader<TcpStream>>> {
+        conn.video.set_read_timeout(Some(CODEC_ID_TIMEOUT))?;
+        let reader = BufReader::with_capacity(256 * 1024, conn.video.try_clone()?);
+        let demuxer = Demuxer::with_epoch(reader, options.nal_format, Instant::now());
+        conn.video.set_read_timeout(None)?;
+        demuxer
+    })();
+    match demuxer {
+        Ok(d) => Ok((conn, d)),
+        Err(e) => {
+            let exited = matches!(conn.process.try_wait(), Ok(Some(_)));
+            let _ = conn.video.shutdown(Shutdown::Both);
+            let _ = conn.control.shutdown(Shutdown::Both);
+            if !matches!(crate::process::wait_timeout(&mut conn.process, SERVER_EXIT_WAIT), Ok(Some(_))) {
+                let _ = conn.process.kill();
+                let _ = conn.process.wait();
+            }
+            thread::sleep(Duration::from_millis(100)); // let the output threads catch up
+            let tail = conn.log_tail();
+            Err(match e {
+                Error::ServerConfiguration { .. } => Error::ServerConfiguration { log_tail: tail },
+                Error::Protocol(_) | Error::Io(_) if exited || tail.contains("ERROR") => Error::ServerExited { log_tail: tail },
+                Error::Io(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                    Error::Timeout("the video stream to start")
+                }
+                e => e,
+            })
+        }
+    }
+}
+
+/// The server's "Could not create default video encoder for <codec>" (`S/video/SurfaceEncoder.java:305`).
+fn no_encoder(log_tail: &str, codec: &str) -> bool {
+    log_tail.contains(&format!("Could not create default video encoder for {codec}"))
+}
+
+impl Inner {
+    fn emit_ended(&self, reason: EndReason) {
+        if !self.ended.swap(true, Ordering::SeqCst) {
+            self.listener.on_event(SessionEvent::Ended(reason));
+        }
+    }
+}
+
+fn video_thread(inner: Arc<Inner>, mut demuxer: Demuxer<BufReader<TcpStream>>, jitter_ms: u32) {
+    inner.listener.on_event(SessionEvent::Connected { device_name: inner.device_name.clone(), display_id: inner.display_id });
+    let listener = inner.listener.clone();
+    let pacer = Pacer::new(
+        jitter_ms,
+        Box::new(move |event| {
+            listener.on_event(match event {
+                VideoEvent::Config(c) => SessionEvent::VideoConfig(c),
+                VideoEvent::Frame(f) => SessionEvent::VideoFrame(f),
+            })
+        }),
+    );
+    let reason = loop {
+        match demuxer.next() {
+            Ok(Some(event)) => {
+                if let VideoEvent::Config(c) = &event {
+                    crate::info!("video config {}x{} ({} parameter sets)", c.width, c.height, c.parameter_sets.len());
+                }
+                pacer.push(event);
+            }
+            Ok(None) => break EndReason::Disconnected,
+            Err(e) => break EndReason::Error(e.to_string()),
+        }
+    };
+    pacer.close();
+    let reason = if inner.stopping.load(Ordering::SeqCst) { EndReason::Stopped } else { reason };
+    if reason != EndReason::Stopped {
+        crate::warn!("session on {} ended: {reason:?}", inner.device_id);
+        let tail = inner.log_tail.text();
+        if !tail.is_empty() {
+            crate::info!("server output before the end:\n{tail}");
+        }
+    }
+    inner.emit_ended(reason);
+}
+
+fn control_thread(inner: Arc<Inner>, mut control: BufReader<TcpStream>) {
+    loop {
+        match read_device_message(&mut control) {
+            // Never log clipboard contents.
+            Ok(Some(DeviceMessage::Clipboard(text))) => crate::debug!("device clipboard changed ({} bytes)", text.len()),
+            Ok(Some(message)) => crate::debug!("device message: {message:?}"),
+            Ok(None) => break,
+            Err(e) => {
+                if !inner.stopping.load(Ordering::SeqCst) {
+                    crate::debug!("control socket: {e}");
+                }
+                break;
+            }
+        }
+    }
+}
+
+/// Put back the settings this session changed. True if all of them were restored.
+fn restore(adb: &Adb, serial: &str, device_id: &str, state_dir: Option<&Path>, changed: &[Changed]) -> bool {
+    let mut all = true;
+    for c in changed {
+        match adb.settings_put(serial, &c.namespace, &c.key, c.previous.as_deref()) {
+            Ok(()) => {
+                crate::debug!("restored {} {} = {}", c.namespace, c.key, c.previous.as_deref().unwrap_or("null"));
+                if let Some(dir) = state_dir {
+                    let entry = JournalEntry { device: device_id.into(), namespace: c.namespace.clone(), key: c.key.clone(), previous: c.previous.clone() };
+                    if let Err(e) = journal_remove(dir, &entry) {
+                        crate::warn!("could not update the settings journal: {e}");
+                    }
+                }
+            }
+            Err(e) => {
+                crate::warn!("could not restore {} {}: {e} (kept in the journal for the next launch)", c.namespace, c.key);
+                all = false;
+            }
+        }
+    }
+    all
+}
+
+/// Poll `dumpsys display` until no scrcpy display is left or `deadline` passes.
+/// `None` if the phone can't be asked.
+fn display_removed(adb: &Adb, serial: &str, deadline: Instant) -> Option<bool> {
+    let command = format!("dumpsys display | grep -c '{SCRCPY_DISPLAY_UNIQUE_ID_PREFIX}' || true");
+    loop {
+        let count: usize = match adb.shell(serial, &command) {
+            Ok(out) => out.stdout.trim().parse().ok()?,
+            Err(e) => {
+                crate::debug!("display check: {e}");
+                return None;
+            }
+        };
+        if count == 0 {
+            return Some(true);
+        }
+        if Instant::now() >= deadline {
+            crate::warn!("a scrcpy virtual display is still listed on {serial}");
+            return Some(false);
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+// ---- settings journal ------------------------------------------------------------------------
+// One line per changed setting: `<device id>\t<namespace>\t<key>\t<previous value or null>`.
+
+/// One journalled setting: what to put back, on which phone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalEntry {
+    /// `ro.serialno` of the phone.
+    pub device: String,
+    pub namespace: String,
+    pub key: String,
+    /// The value before Phonestra changed it; `None` = the setting did not exist.
+    pub previous: Option<String>,
+}
+
+impl JournalEntry {
+    fn same_setting(&self, other: &JournalEntry) -> bool {
+        self.device == other.device && self.namespace == other.namespace && self.key == other.key
+    }
+
+    fn to_line(&self) -> String {
+        format!("{}\t{}\t{}\t{}", self.device, self.namespace, self.key, self.previous.as_deref().unwrap_or("null"))
+    }
+
+    fn parse(line: &str) -> Option<JournalEntry> {
+        let mut parts = line.splitn(4, '\t');
+        let (device, namespace, key, previous) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+        if device.is_empty() || namespace.is_empty() || key.is_empty() {
+            return None;
+        }
+        Some(JournalEntry {
+            device: device.into(),
+            namespace: namespace.into(),
+            key: key.into(),
+            previous: if previous == "null" { None } else { Some(previous.into()) },
+        })
+    }
+}
+
+/// Serialises journal updates within the process.
+static JOURNAL_LOCK: Mutex<()> = Mutex::new(());
+
+fn read_journal(dir: &Path) -> Result<Vec<JournalEntry>> {
+    let text = match std::fs::read_to_string(dir.join(JOURNAL_FILE)) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    Ok(text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| {
+            let entry = JournalEntry::parse(l);
+            if entry.is_none() {
+                crate::warn!("ignoring a malformed settings journal line: {l:?}");
+            }
+            entry
+        })
+        .collect())
+}
+
+/// Replace the journal atomically (write + fsync a temporary file, then rename).
+fn write_journal(dir: &Path, entries: &[JournalEntry]) -> Result<()> {
+    let path = dir.join(JOURNAL_FILE);
+    if entries.is_empty() {
+        return match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        };
+    }
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!("{JOURNAL_FILE}.tmp"));
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        for e in entries {
+            writeln!(f, "{}", e.to_line())?;
+        }
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+/// Record a setting before changing it. An existing entry for the same setting wins: it holds
+/// the value from before any Phonestra session.
+fn journal_add(dir: &Path, entry: &JournalEntry) -> Result<()> {
+    let _guard = lock(&JOURNAL_LOCK);
+    let mut entries = read_journal(dir)?;
+    if !entries.iter().any(|e| e.same_setting(entry)) {
+        entries.push(entry.clone());
+        write_journal(dir, &entries)?;
+    }
+    Ok(())
+}
+
+fn journal_remove(dir: &Path, entry: &JournalEntry) -> Result<()> {
+    let _guard = lock(&JOURNAL_LOCK);
+    let mut entries = read_journal(dir)?;
+    let before = entries.len();
+    entries.retain(|e| !e.same_setting(entry));
+    if entries.len() != before {
+        write_journal(dir, &entries)?;
+    }
+    Ok(())
+}
+
+/// Restore every journalled setting of `device_id` through `serial`. Returns how many were put back.
+fn repair_device(adb: &Adb, serial: &str, device_id: &str, dir: &Path) -> Result<usize> {
+    repair_with(dir, |entry| (entry.device == device_id).then(|| adb.settings_put(serial, &entry.namespace, &entry.key, entry.previous.as_deref())))
+}
+
+/// Core of the repair: `apply(entry)` is `None` to skip the entry (phone not connected),
+/// `Some(result)` after trying to restore it. Restored entries leave the journal.
+fn repair_with(dir: &Path, mut apply: impl FnMut(&JournalEntry) -> Option<Result<()>>) -> Result<usize> {
+    let _guard = lock(&JOURNAL_LOCK);
+    let entries = read_journal(dir)?;
+    if entries.is_empty() {
+        return Ok(0);
+    }
+    let mut kept = Vec::new();
+    let mut restored = 0;
+    for entry in entries {
+        match apply(&entry) {
+            Some(Ok(())) => {
+                crate::info!("restored {} {} = {} on {}", entry.namespace, entry.key, entry.previous.as_deref().unwrap_or("null"), entry.device);
+                restored += 1;
+            }
+            Some(Err(e)) => {
+                crate::warn!("could not restore {} {} on {}: {e}", entry.namespace, entry.key, entry.device);
+                kept.push(entry);
+            }
+            None => kept.push(entry),
+        }
+    }
+    if restored > 0 {
+        write_journal(dir, &kept)?;
+    }
+    Ok(restored)
+}
+
+/// Restore settings a crashed session left changed, for every device in the journal that is
+/// connected now. Hosts call it at launch; [`Session::start`] calls it for its own device.
+/// Returns how many settings were restored.
+pub fn repair_settings(adb: &Adb, state_dir: &std::path::Path) -> Result<usize> {
+    if read_journal(state_dir)?.is_empty() {
+        return Ok(0);
+    }
+    let devices = crate::device::discover(adb)?;
+    repair_with(state_dir, |entry| {
+        let device = devices.iter().find(|d| d.id == entry.device)?;
+        let endpoint = device.preferred_endpoint()?;
+        Some(adb.settings_put(&endpoint.serial, &entry.namespace, &entry.key, entry.previous.as_deref()))
+    })
+}
+
+/// The journalled settings not restored yet (for diagnostics and the CLI's `repair`).
+pub fn pending_repairs(state_dir: &Path) -> Result<Vec<JournalEntry>> {
+    read_journal(state_dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("phonestra-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn entry(device: &str, previous: Option<&str>) -> JournalEntry {
+        JournalEntry { device: device.into(), namespace: "secure".into(), key: "mirror_built_in_display".into(), previous: previous.map(String::from) }
+    }
+
+    #[test]
+    fn detects_missing_encoder() {
+        let tail = "[server] INFO: Device: x\n[server] ERROR: Could not create default video encoder for h265\nList of video encoders:";
+        assert!(no_encoder(tail, "h265"));
+        assert!(!no_encoder(tail, "h264"));
+        assert!(!no_encoder("[server] ERROR: Capture/encoding error", "h265"));
+    }
+
+    #[test]
+    fn journal_line_format() {
+        let e = entry("R5CX00TEST01", Some("1"));
+        assert_eq!(e.to_line(), "R5CX00TEST01\tsecure\tmirror_built_in_display\t1");
+        assert_eq!(JournalEntry::parse(&e.to_line()), Some(e));
+        let n = entry("X", None);
+        assert_eq!(n.to_line(), "X\tsecure\tmirror_built_in_display\tnull");
+        assert_eq!(JournalEntry::parse(&n.to_line()), Some(n));
+        assert_eq!(JournalEntry::parse("garbage"), None);
+    }
+
+    #[test]
+    fn journal_add_keeps_first_value_and_repair_restores_connected_only() {
+        let dir = temp_dir("journal");
+        journal_add(&dir, &entry("A", Some("1"))).unwrap();
+        journal_add(&dir, &entry("A", Some("0"))).unwrap(); // a crashed session's 0 must not win
+        journal_add(&dir, &entry("B", None)).unwrap();
+        let text = std::fs::read_to_string(dir.join(JOURNAL_FILE)).unwrap();
+        assert_eq!(text, "A\tsecure\tmirror_built_in_display\t1\nB\tsecure\tmirror_built_in_display\tnull\n");
+
+        // Only A is connected; B stays for later.
+        let mut applied = Vec::new();
+        let n = repair_with(&dir, |e| {
+            (e.device == "A").then(|| {
+                applied.push(e.previous.clone());
+                Ok(())
+            })
+        })
+        .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(applied, vec![Some("1".to_string())]);
+        assert_eq!(pending_repairs(&dir).unwrap(), vec![entry("B", None)]);
+
+        // A failed restore keeps the entry.
+        let n = repair_with(&dir, |_| Some(Err(Error::Timeout("test")))).unwrap();
+        assert_eq!(n, 0);
+        assert_eq!(pending_repairs(&dir).unwrap().len(), 1);
+
+        journal_remove(&dir, &entry("B", None)).unwrap();
+        assert!(!dir.join(JOURNAL_FILE).exists(), "an empty journal is removed");
+        assert_eq!(repair_with(&dir, |_| unreachable!()).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// `am stack remove` every non-home root task on `display_id` (one `am stack list`, one batched
+/// remove). Returns how many were removed.
+fn remove_display_tasks(adb: &Adb, serial: &str, display_id: u32) -> Result<usize> {
+    let list = adb.shell(serial, "am stack list")?.stdout;
+    let ids = root_tasks_on_display(&list, display_id);
+    if !ids.is_empty() {
+        let cmd = ids.iter().map(|id| format!("am stack remove {id}")).collect::<Vec<_>>().join("; ");
+        adb.shell(serial, &cmd)?;
+    }
+    Ok(ids.len())
+}
+
+/// Parse `am stack list`: `RootTask id=<N> … displayId=<D> …`, followed by a ` configuration={…
+/// mActivityType=<type> …}` line. Returns the ids on `display_id` whose type is not `home`.
+fn root_tasks_on_display(list: &str, display_id: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut pending: Option<u32> = None;
+    let want = format!("displayId={display_id}");
+    for line in list.lines() {
+        if let Some(rest) = line.strip_prefix("RootTask id=") {
+            if let Some(id) = pending.take() {
+                out.push(id); // no configuration line seen: not home as far as we know
+            }
+            let on_display = line.split_whitespace().any(|w| w == want);
+            pending = rest.split_whitespace().next().and_then(|v| v.parse().ok()).filter(|_| on_display);
+        } else if line.trim_start().starts_with("configuration=")
+            && let Some(id) = pending.take()
+            && !line.contains("mActivityType=home")
+        {
+            out.push(id);
+        }
+    }
+    if let Some(id) = pending {
+        out.push(id);
+    }
+    out
+}
+
+#[cfg(test)]
+mod display_task_tests {
+    use super::root_tasks_on_display;
+
+    #[test]
+    fn parses_am_stack_list() {
+        let list = "RootTask id=802 bounds=[0,0][1080,2340] displayId=0 userId=0\n configuration={… mActivityType=standard …}\n  taskId=802: a/b\n\n\
+RootTask id=918 bounds=[0,0][1920,1200] displayId=31 userId=0\n configuration={… mActivityType=home …}\n  taskId=919: launcher\n\n\
+RootTask id=920 bounds=[0,0][1920,1200] displayId=31 userId=0\n configuration={… mWindowingMode=freeform mActivityType=undefined …}\n  taskId=922: phonestra.spike/.AnimActivity\n\n\
+RootTask id=921 bounds=[0,0][1920,1200] displayId=31 userId=0\n configuration={… mActivityType=undefined …}\n\n\
+RootTask id=931 bounds=[0,0][1920,1200] displayId=310 userId=0\n configuration={… mActivityType=standard …}\n";
+        assert_eq!(root_tasks_on_display(list, 31), vec![920, 921]);
+        assert_eq!(root_tasks_on_display(list, 0), vec![802]);
+        assert!(root_tasks_on_display(list, 5).is_empty());
+    }
+}

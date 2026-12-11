@@ -14,8 +14,7 @@ require_device
 
 OUT="$(out_dir readme-screenshot)"
 DEST="$REPO_ROOT/docs/screenshots"
-SERVER="$TOOLS_DIR/scrcpy-server-$SCRCPY_VERSION-pr7055"
-[ -f "$SERVER" ] || "$P0_DIR/spike/build-server-pr7055.sh"
+SERVER="$REPO_ROOT/$(manifest_get scrcpy_server_patched binary)"   # D-013, third_party/scrcpy/
 export SCRCPY_SERVER_PATH="$SERVER"
 
 orig_mirror="$(ashell settings get secure mirror_built_in_display | tr -d '\r')"

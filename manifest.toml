@@ -14,11 +14,12 @@ linux_x86_64_sha256 = "9f969d30cc574816077edecda65719c1c70b0aee1df1ba5fa00779ac0
 signing_key = "456958E85A185DD5C2D1E4E80C822B298461FA03"
 
 # D-013: official 5.0.1 server source + upstream PR #7055 (merged 2026-12-10, unreleased), built by
-# phase0/spike/build-server-pr7055.sh (Gradle build in Phase 1). Drop once a release contains it.
+# third_party/scrcpy/build-server.sh; the binary is committed. Drop once a release contains it.
 [scrcpy_server_patched]
 base_tag = "v5.0.1"
 upstream_pr = "https://github.com/Genymobile/scrcpy/pull/7055"
-patch = "phase0/spike/scrcpy-5.0.1-pr7055.patch"
+patch = "third_party/scrcpy/scrcpy-5.0.1-pr7055.patch"
+binary = "third_party/scrcpy/scrcpy-server-v5.0.1-pr7055"
 patch_sha256 = "edeee0814e1e4fa39f7858f4708f1b5a8380f76b74b25f2d2555f7d6c8061feb"
-# Build output is not byte-reproducible across JDK/build-tools versions; recorded for this build only.
+# Rebuilt byte-identical with JDK 17.0.21 + build-tools 36.0.0 (checked 2026-12-11).
 built_sha256 = "45bf908efd05d08a23a3f9529af317763fe6d901271dde772c11f640273c1936"

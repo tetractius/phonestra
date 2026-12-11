@@ -1,6 +1,7 @@
 # Phase 0 findings
 
-Status: **complete for Phase 0** (2026-12-11). The verdict and the open items, each with the phase that
+Status: **complete for Phase 0** (2026-12-11). Phase 1 corrections and results are marked
+**[Phase 1]**; §11 holds the new measurements. The verdict and the open items, each with the phase that
 settles it, are in §10. The Linux check is deferred (§7, D-014).
 Raw data: `phase0/out/<step>/` (gitignored; recordings can contain notifications, don't commit them).
 Device: SM-S928B, Android 17 / One UI 9.0 (not 8.5 as planned), scrcpy 5.0.1, USB unless stated, Mac M4 Max / macOS 26.7.3.
@@ -55,7 +56,7 @@ What a scrcpy virtual display gets on One UI 9.0:
   - Dead ends: DeX quick-settings tile ("Wireless DeX: No compatible display found"),
     `force_desktop_mode_on_external_displays=1` (no effect without reboot), overlay display
     (`overlay_display_devices`): mirrors the phone, shell may not start apps on it.
-  - **Works**: server 5.0.1 + PR #7055 (`phase0/spike/build-server-pr7055.sh`) **and**
+  - **Works**: server 5.0.1 + PR #7055 (`third_party/scrcpy/build-server.sh`) **and**
     `settings put secure mirror_built_in_display 0` (Android's "Mirror built-in display" for
     external displays; this phone had 1). The display then hosts DeX `SecondaryLauncher`, Notes
     and My Files open as `freeform` windows with title bars (minimize/maximize/fullscreen/close),
@@ -69,11 +70,18 @@ What a scrcpy virtual display gets on One UI 9.0:
     on the Notes caption moved the window by exactly the commanded (−300, +150) px (bounds
     441,131–1479,911 → 141,281–1179,1061). A touch swipe did not. So scrcpy-style sdk (absolute)
     mouse injection is enough for window management; a UHID mouse with pointer capture is not required.
-- **Live preset switching without restart works** (`26-auto-windows.sh`, PR #7055 server, no flex):
-  `wm size 1920x1080 -d <id>` switched the recorded stream to 1920x1080 at t=24.2 s and
-  `wm size reset` back to 1920x1200 at t=28.6 s (the server re-configures its encoder by itself);
-  `wm density 160 -d <id>` re-laid out DeX smaller and `reset` restored it. The open Notes
-  window stayed a freeform window throughout.
+- **Live preset switching without restart works, but not with `wm size`** **[Phase 1
+  correction]**.
+  - Phase 0 (`26-auto-windows.sh`) saw `wm size 1920x1080 -d <id>` switch the stream to
+    1920x1080, with the Notes window surviving, and called that a success.
+  - Looking at the picture in Phase 1 showed it was wrong. `wm size` only overrides the
+    display's *logical* size; the virtual display's buffer stays 1920x1200. The 1080-line stream
+    showed a black band at the top and **the DeX taskbar cut off**.
+  - **The fix**, now in the core (D-012 revised): start the display as a *flex* display
+    (`flex_display=true`). A preset switch is then `wm density <dpi> -d <id>` plus the protocol's
+    RESIZE_DISPLAY message, which really resizes the display (PROTOCOL.md §7).
+  - Verified on the phone: the full desktop and taskbar at 1920x1080 and back, windows survive,
+    the switch takes ~1 s.
 - **Frame rate: 60 fps when nobody is using it, up to 120 fps while you use it** (corrects an
   earlier "fixed at 60 Hz"). `dumpsys display` lists one mode for the virtual display,
   `fps=60.0`, but that is not a cap.
@@ -81,10 +89,17 @@ What a scrcpy virtual display gets on One UI 9.0:
   - The sessions where you were using mouse and keyboard ran at 110–120 fps for long
     stretches: `25-windows` (≈ 50 s at 117–122 fps) and `60-wireless` (median 111–117 fps).
   - Likely cause: virtual displays are composed in step with the phone's own panel, and One UI
-    raises the panel to 120 Hz on input. That is not yet proven; Phase 1 repeats the test with
-    a recording, with and without injected input.
+    raises the panel to 120 Hz on input.
+  - **[Phase 1]** It is not only input. With no input at all, every `KEYCODE_WAKEUP`, activity
+    start, window change or display resize was followed by ~3–4 s at 120 fps, then 60 again,
+    even with the test animation running at 120 app fps. One UI's refresh-rate policy boosts on
+    events and settles to 60.
   - Consequence: the core, the decoders and the bitrate must budget for 120 fps. `max_fps`
     becomes a per-transport setting.
+- **DeX "desk" race [Phase 1]**: right after a new display appears, DeX takes ~0.4 s to create
+  its `Desk` container. An activity started before that is moved into `MinimizedDesk_N` and
+  stopped ~3 s later (the CLI's `--launch` waits for the desk). Users won't hit this, since they
+  start apps from the DeX launcher.
 - Samsung's own external-display density is `screen_zoom_on_external_desktop_display=160`.
 - Teardown is clean: scrcpy's display (`uniqueId virtual:com.android.shell,2000,scrcpy,…`) is
   present during the session and gone 1 s after exit, every run.
@@ -215,6 +230,11 @@ Not verified in Phase 0: stock scrcpy showing DeX on Linux, VA-API HEVC/H.264 de
 GStreamer `va`/`gtk4paintablesink` elements, Wayland shortcut inhibition and clipboard behaviour.
 `phase0/50-linux-check.sh` is ready; run it before Phase 5 starts. Phase 5 must not begin on
 assumptions. The phone side is OS-independent: everything in §2–§6 holds for a Linux client too.
+**[Phase 1]** `scripts/test-linux.sh --device` checks what can be checked from the Mac:
+- `phonestra-core` and `phonestra-cli` build, lint clean and pass their tests on aarch64 Linux
+  (Debian bookworm container, Rust 1.100.1);
+- the Linux CLI streamed from the phone through the Mac's adb server, over the forward tunnel:
+  1920x1200 HEVC, ~100 fps, clean stop.
 
 ## 8. Wireless (60-wireless.sh, stock 5.0.1 server, 1920x1200/200, HEVC 8 Mbps, `--max-fps=120`)
 fps = median of the last ~27 one-second samples. "Skipped" = frames decoded but replaced before
@@ -253,7 +273,8 @@ probably covered the animation, and fps counts only frames that changed.
     must only offer paired TLS services whose `ro.serialno` is known, and never auto-connect to
     `_adb._tcp`.
 - **Forward tunnel over Wi-Fi (C2): not verified.** It ran while the phone was asleep. The core
-  implements both directions anyway (D-006), and Phase 1 tests both.
+  implements both directions anyway (D-006). **[Phase 1]** The forward tunnel works over USB,
+  and from the Linux container through the Mac's adb server. Over Wi-Fi it comes in Phase 4b.
 - **Locked phone (C3): blank window, but confounded.** After the power button the phone was
   Dozing (always-on display) with the keyguard showing. So C3 repeated the "no wake, no frames"
   case (§5). It doesn't show what DeX on the virtual display does when the phone is **awake on
@@ -268,10 +289,18 @@ probably covered the animation, and fps counts only frames that changed.
   - Preset switches don't restart the session (D-012), so this only matters for reconnects.
 
 ## 9. Gotchas
-- **Window-manager display leak (stock server)**: opening *Settings* on the virtual display
-  leaves an empty display object in WM/AM after the session (DisplayManager is clean). Tested
-  on fresh sessions: nothing open → clean, Notes → clean, Settings → leaked. 13 had accumulated
-  (ids 7, 11–23); a reboot clears them. Not seen with the PR #7055 server so far (1 run).
+- **Window-manager display leak (any server): cause found and fixed [Phase 1]**.
+  - Opening *Settings* on the virtual display left an empty display object in WM/AM after the
+    session; DisplayManager was clean. On fresh sessions: nothing open → clean, Notes → clean,
+    Settings → leaked. 13 had accumulated (ids 7, 11–23) before a reboot cleared them.
+  - It happens with the PR #7055 server too.
+  - **Cause**: Android reuses the *existing* Settings task from the phone and moves it onto our
+    display, inside a DeX `Desk`. Being an old task, it isn't destroyed with the display, and the
+    Desk keeps the display object alive.
+  - **Fix**: just before stopping, the core removes the display's non-home root tasks
+    (`am stack list` → `am stack remove`). After that, a Settings session leaves nothing behind,
+    and the removal also released the older leaked displays (6, 7, 32) without a reboot. Stop
+    takes ~0.3 s longer.
 - `screencap -d <id>` rejects scrcpy's virtual display ids ("Display Id '6' is not valid");
   use frames from a recording instead (that's what the scripts do).
 - `pm list packages` as shell errors on secondary users (Secure Folder / work profile ids 11, 150);
@@ -302,7 +331,7 @@ probably covered the animation, and fps counts only frames that changed.
 - Wi-Fi, including keeping the phone awake on battery.
 
 Inputs to Phase 1 (PROTOCOL.md and the core API):
-- The stream can change size mid-session (`wm size`, D-012). The core must handle the
+- The stream can change size mid-session (preset switch, D-012). The core must handle the
   session/config packets for that.
 - Frame rate runs from 60 to 120 fps. Budget for 120.
 - Tunnel direction is an enum, with both directions tested.
@@ -322,8 +351,21 @@ Open items, each with the phase that settles it:
 | Chrome image and screenshot clips; EXIF/GPS policy | not covered (§6.2) | Phase 3 |
 | UK layout via uhid; Mac-UK vs PC-UK | layout not set on the phone (§4) | Phase 2 |
 | Alt+Tab / app switcher | did nothing (§4) | Phase 2 |
-| 60 vs 120 fps mechanism | inferred, not proven (§2) | Phase 1 (recorded test) |
-| Forward tunnel over Wi-Fi | ran while the phone slept (§8) | Phase 1 (core tests) |
+| ~~60 vs 120 fps mechanism~~ | **[Phase 1]** answered: event-driven boost to 120 for ~3–4 s, else 60 (§2) | done |
+| Forward tunnel over Wi-Fi | **[Phase 1]** works over USB and from Linux; Wi-Fi still untested (§8) | Phase 4b |
 | Lock screen on the virtual display with the phone awake; bringing windows back after a reconnect | confounded / untested (§8 C3, C4) | Phase 4b |
-| WM display leak with Settings | seen with the stock server only, 1 clean run with PR #7055 (§9) | Phase 1, with the patched server |
-| Linux | no machine (§7) | before Phase 5 |
+| ~~WM display leak with Settings~~ | **[Phase 1]** cause found, fixed in the core (§9) | done |
+| Linux GUI, decode, Wayland | no machine (§7). The core and CLI are verified on Linux in a container | before Phase 5 |
+| An Android "Just once / Always" chooser seen once on the DeX desktop after a preset switch | **[Phase 1]** not reproduced (same steps, 3 tries) | watch in Phase 2 |
+
+## 11. Phase 1 measurements (USB, 1920x1200/200, HEVC 8 Mbps, phone unlocked)
+| What | Result |
+|---|---|
+| Connect (CLI or app → first config) | 0.76–1.04 s. The server jar is pushed only when the phone's cached copy is stale (PROTOCOL.md §2.1) |
+| Frame rate | 60 fps steady with a moving test animation; 120 fps for ~3–4 s after any event (§2) |
+| Live preset switch (RESIZE_DISPLAY) | new config ~1 s after the request; correct picture; windows survive |
+| Decode error → recovery | the app asks for a key frame (RESET_VIDEO); a new config arrives ~0.2 s later, instead of waiting up to 10 s for the encoder's next I-frame |
+| FFI frame path (D-019) | Swift's `onVideoFrame` (UniFFI copy + sample buffer + enqueue) averages 50–80 µs per frame, max ~9 ms on the first key frame. No zero-copy C path is needed |
+| Stop | 0.35–0.7 s; the display is gone 0.3–0.7 s after a stop or a `kill -9`; settings restored (`repair` after a crash) |
+| Release app | 823 KB zip; ad-hoc signed, hardened runtime |
+

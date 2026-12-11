@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Phase 0 / step 2b (interactive): real DeX windows on One UI 9.
-# Uses scrcpy-server 5.0.1 + upstream PR #7055 (phase0/spike/build-server-pr7055.sh) and turns
+# Uses scrcpy-server 5.0.1 + upstream PR #7055 (third_party/scrcpy/) and turns
 # Android's "Mirror built-in display" off for the duration (restored on exit).
 # Two runs: --mouse=sdk (absolute, no pointer capture) and --mouse=uhid (real HID mouse; scrcpy
 # captures the pointer, press Right-Ctrl to release it). Keyboard is uhid in both.
@@ -13,8 +13,7 @@ require_device
 OUT="$(out_dir 25-windows)"
 PRESET="${PRESET:-1920x1200/200}"
 NOTES="$OUT/answers.txt"
-SERVER="$TOOLS_DIR/scrcpy-server-$SCRCPY_VERSION-pr7055"
-[ -f "$SERVER" ] || "$P0_DIR/spike/build-server-pr7055.sh"
+SERVER="$REPO_ROOT/$(manifest_get scrcpy_server_patched binary)"   # D-013, third_party/scrcpy/
 export SCRCPY_SERVER_PATH="$SERVER"
 echo "# $(date) preset=$PRESET server=pr7055 transport=$PHONESTRA_TRANSPORT_ACTUAL" >>"$NOTES"
 

@@ -1,0 +1,322 @@
+import AppKit
+import PhonestraKit
+
+/// Owns the stream source and the session state; the only place that starts and stops sessions.
+/// Main thread. Blocking source calls run on a global queue; source callbacks come back through
+/// `ListenerBridge`.
+@MainActor
+final class SessionController {
+    enum State: Equatable {
+        case idle, connecting, streaming, stopping
+    }
+
+    private(set) var state: State = .idle
+    private let renderer: VideoRenderer
+    private let window: MainWindowController
+    private let makeSource: () throws -> StreamSource
+
+    /// Created on first connect and reused (the core locates adb and repairs settings once).
+    private var source: StreamSource?
+    /// Bumped per connect; callbacks and completions of older sessions are ignored.
+    private var generation = 0
+    private var cancelRequested = false
+    private var stopWaiters: [() -> Void] = []
+
+    private var statsTimer: Timer?
+    private var subtitleSampler = RateSampler()
+    private var logSampler = RateSampler()
+    private var ticks = 0
+    static let statsLogInterval = 5 // seconds
+
+    init(renderer: VideoRenderer, window: MainWindowController, makeSource: @escaping () throws -> StreamSource) {
+        self.renderer = renderer
+        self.window = window
+        self.makeSource = makeSource
+        renderer.onNeedsKeyFrame = { [weak self] in
+            onMainRunLoop {
+                guard let self, self.state == .streaming, let source = self.source else { return }
+                DispatchQueue.global(qos: .userInitiated).async { source.requestKeyFrame() }
+            }
+        }
+    }
+
+    var fileSource: FileStreamSource? { source as? FileStreamSource }
+    /// The current session's bridge (debug: corrupt frames from any source).
+    private(set) var bridge: ListenerBridge?
+
+    // MARK: - Connect / disconnect
+
+    /// `userInitiated: false` (launch): "no phone" stays a quiet placeholder instead of an alert.
+    func connect(userInitiated: Bool) {
+        guard state == .idle else { return }
+        generation += 1
+        let gen = generation
+        cancelRequested = false
+        state = .connecting
+        window.showConnecting()
+        let preset = Settings.preset
+        let bridge = ListenerBridge(renderer: renderer) { [weak self] event in
+            // Ordered hops to the main thread (a Task per event would not keep the order).
+            onMainRunLoop { self?.handle(event, generation: gen) }
+        }
+        self.bridge = bridge
+        let existing = source
+        let makeSource = makeSource
+        Log.shared.info("connecting (preset \(preset))", tag: "session")
+        DispatchQueue.global(qos: .userInitiated).async {
+            var created: StreamSource? = existing
+            let result: Result<Void, Error> = Result {
+                let source = try existing ?? makeSource()
+                created = source
+                try source.start(preset: preset, listener: bridge)
+            }
+            onMainRunLoop { self.started(result, source: created, generation: gen, userInitiated: userInitiated) }
+        }
+    }
+
+    /// Stops the session (off the main thread); `completion` runs once it has ended.
+    func disconnect(completion: (() -> Void)? = nil) {
+        if let completion { stopWaiters.append(completion) }
+        switch state {
+        case .idle:
+            flushStopWaiters()
+        case .connecting:
+            // start() is still blocking; started() stops the session it returns.
+            cancelRequested = true
+            state = .stopping
+            window.showDisconnecting()
+        case .streaming:
+            state = .stopping
+            window.showDisconnecting()
+            stopSource(generation: generation)
+        case .stopping:
+            break
+        }
+    }
+
+    func selectPreset(_ preset: Preset) {
+        guard preset != Settings.preset else { return }
+        Settings.preset = preset
+        Log.shared.info("preset: \(preset)", tag: "session")
+        switch state {
+        case .streaming:
+            guard let source else { return }
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    try source.setPreset(preset)
+                } catch {
+                    onMainRunLoop {
+                        Log.shared.error("preset switch failed: \(error)", tag: "session")
+                        ErrorAlert.present(error, title: "Couldn't switch to \(preset.sizeLabel)", window: self.window.window, retry: nil)
+                    }
+                }
+            }
+        case .idle:
+            window.setIdlePixels(preset.pixelSize)
+        case .connecting, .stopping:
+            break // the next session uses it
+        }
+    }
+
+    // MARK: - Source events
+
+    private func started(_ result: Result<Void, Error>, source created: StreamSource?, generation gen: Int, userInitiated: Bool) {
+        if let created { source = created }
+        guard gen == generation else { return }
+        switch result {
+        case .success:
+            if cancelRequested {
+                Log.shared.info("started after cancel; stopping", tag: "session")
+                stopSource(generation: gen)
+                return
+            }
+            // The session may already have ended (onEnded overtook this completion).
+            guard state == .connecting else { return }
+            state = .streaming
+            Log.shared.info("started (\(source?.kind ?? "?"))", tag: "session")
+            startStatsTimer()
+        case .failure(let error):
+            Log.shared.error("start failed: \(error)", tag: "session")
+            let wasCancelled = cancelRequested
+            sessionEnded()
+            window.showMessage(wasCancelled ? MainWindowController.connectHint : Self.message(for: error))
+            let quiet = wasCancelled || (!userInitiated && Self.isNoDevice(error))
+            if !quiet {
+                ErrorAlert.present(error, title: nil, window: window.window) { [weak self] in self?.connect(userInitiated: true) }
+            }
+        }
+    }
+
+    private func handle(_ event: ListenerBridge.Event, generation gen: Int) {
+        guard gen == generation else { return }
+        switch event {
+        case .connected(let name, let displayId):
+            Log.shared.info("connected to \(name), display \(displayId)", tag: "session")
+            window.setDeviceName(name)
+        case .config(let codec, let width, let height):
+            guard state == .connecting || state == .streaming else { return }
+            window.setVideoSize(width: width, height: height)
+            window.showVideo()
+            Log.shared.info("window follows video \(codec.rawValue) \(width)×\(height)", tag: "ui")
+        case .configFailed(let message):
+            Log.shared.error("config rejected: \(message)", tag: "video")
+        case .ended(let reason):
+            Log.shared.info("ended (\(reason))", tag: "session")
+            guard state != .idle else { return }
+            sessionEnded()
+            switch reason {
+            case EndReason.stopped:
+                window.showMessage(MainWindowController.connectHint)
+            case EndReason.disconnected:
+                window.showMessage("The phone disconnected.\n" + MainWindowController.connectHint)
+            default:
+                window.showMessage("The session ended: \(reason)")
+                ErrorAlert.present(StreamError.failed(message: reason), title: "The session ended", window: window.window) { [weak self] in
+                    self?.connect(userInitiated: true)
+                }
+            }
+        }
+    }
+
+    private func stopSource(generation gen: Int) {
+        guard let source else {
+            sessionEnded()
+            return
+        }
+        Log.shared.info("stopping", tag: "session")
+        DispatchQueue.global(qos: .userInitiated).async {
+            source.stop() // blocks up to ~3 s; onEnded("stopped") arrives before it returns
+            onMainRunLoop {
+                // Normally onEnded already got us here; this covers a source that didn't call it.
+                guard gen == self.generation, self.state != .idle else { return }
+                self.sessionEnded()
+                self.window.showMessage(MainWindowController.connectHint)
+            }
+        }
+    }
+
+    private func sessionEnded() {
+        state = .idle
+        cancelRequested = false
+        stopStatsTimer()
+        renderer.clear()
+        window.reset(idlePixels: Settings.preset.pixelSize)
+        flushStopWaiters()
+    }
+
+    private func flushStopWaiters() {
+        let waiters = stopWaiters
+        stopWaiters = []
+        waiters.forEach { $0() }
+    }
+
+    // MARK: - Stats
+
+    private func startStatsTimer() {
+        stopStatsTimer()
+        subtitleSampler.reset()
+        logSampler.reset()
+        ticks = 0
+        let now = ProcessInfo.processInfo.systemUptime
+        _ = subtitleSampler.sample(renderer.snapshot(), at: now)
+        _ = logSampler.sample(renderer.snapshot(resetMax: true), at: now)
+        statsTimer = scheduleOnMain(after: 1, repeats: true) { [weak self] _ in self?.tick() }
+    }
+
+    private func stopStatsTimer() {
+        statsTimer?.invalidate()
+        statsTimer = nil
+    }
+
+    private func tick() {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let rates = subtitleSampler.sample(renderer.snapshot(), at: now) {
+            window.setSubtitle(WindowTitle.fps(rates.fps))
+        }
+        ticks += 1
+        guard ticks % Self.statsLogInterval == 0 else { return }
+        let stats = renderer.snapshot(resetMax: true)
+        if let r = logSampler.sample(stats, at: now) {
+            Log.shared.info(String(format: "%.1f fps, %.0f kbit/s, frames %llu (key %llu), dropped %llu, recoveries %llu, onVideoFrame avg %.0f µs max %.0f µs, renderer %@",
+                                   r.fps, r.kbitPerSecond, stats.frames, stats.keyFrames, r.dropped, r.recoveries,
+                                   r.averageCallbackMicros, Double(stats.maxCallbackNanos) / 1000, renderer.statusDescription),
+                            tag: "video")
+        }
+    }
+
+    // MARK: - Error text
+
+    static func isNoDevice(_ error: Error) -> Bool {
+        if case .deviceNotFound = error as? StreamError { return true }
+        return false
+    }
+
+    static func message(for error: Error) -> String {
+        switch error as? StreamError {
+        case .adbNotFound?: "adb is not installed. Install it with:\nbrew install --cask android-platform-tools"
+        case .deviceUnauthorized?: "Tap Allow on the phone's “Allow USB debugging?” prompt, then connect again."
+        case .deviceNotFound?: MainWindowController.connectHint
+        default: "Couldn't connect: \((error as? StreamError)?.message ?? error.localizedDescription)"
+        }
+    }
+}
+
+/// Adapts source callbacks (any thread) to the renderer (same thread, synchronously, so frames
+/// that follow a config never race its flush) and to main-thread UI events.
+final class ListenerBridge: StreamListener, @unchecked Sendable {
+    enum Event {
+        case connected(String, UInt32)
+        case config(VideoCodec, Int, Int)
+        case configFailed(String)
+        case ended(String)
+    }
+
+    private let renderer: VideoRenderer
+    private let post: (Event) -> Void
+    private let corruptLock = NSLock()
+    private var framesToCorrupt = 0
+
+    /// Debug: garble the next `count` frames (keeping NAL headers) to exercise decode-error
+    /// recovery with any source, the phone included.
+    func corruptNextFrames(_ count: Int) {
+        corruptLock.withLock { framesToCorrupt = count }
+    }
+
+    init(renderer: VideoRenderer, post: @escaping (Event) -> Void) {
+        self.renderer = renderer
+        self.post = post
+    }
+
+    func onConnected(deviceName: String, displayId: UInt32) {
+        post(.connected(deviceName, displayId))
+    }
+
+    func onVideoConfig(codec: VideoCodec, width: Int, height: Int, parameterSets: [Data]) {
+        do {
+            try renderer.configure(codec: codec, width: width, height: height, parameterSets: parameterSets)
+            post(.config(codec, width, height))
+        } catch {
+            post(.configFailed("\(error)"))
+        }
+    }
+
+    func onVideoFrame(data: Data, ptsUs: UInt64, keyFrame: Bool) {
+        let corrupt = corruptLock.withLock { () -> Bool in
+            guard framesToCorrupt > 0 else { return false }
+            framesToCorrupt -= 1
+            return true
+        }
+        guard corrupt, let units = NALUnits.split(lengthPrefixed: data) else {
+            renderer.enqueue(data: data, ptsUs: ptsUs, keyFrame: keyFrame)
+            return
+        }
+        let noisy = units.map { unit in
+            Data(unit.prefix(2)) + Data((2..<max(2, unit.count)).map { _ in UInt8.random(in: 0...255) })
+        }
+        renderer.enqueue(data: NALUnits.lengthPrefixed(noisy), ptsUs: ptsUs, keyFrame: keyFrame)
+    }
+
+    func onEnded(reason: String) {
+        post(.ended(reason))
+    }
+}

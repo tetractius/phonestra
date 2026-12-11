@@ -1,0 +1,33 @@
+name: Build
+
+# Every push and pull request: the portable core on Linux and macOS (plan: "from Phase 1 on, a
+# script builds and tests phonestra-core + phonestra-cli on both macOS and Linux"), and the Mac
+# app bundle.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  core-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable && rustup component add clippy
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }   # CFBundleVersion = commit count
+      - run: rustup update stable && rustup default stable && rustup component add clippy
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: apps/macos/build-app.sh --release --zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Phonestra-mac-arm64
+          path: build/Phonestra-*-mac-arm64.zip
