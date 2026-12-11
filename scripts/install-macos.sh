@@ -58,7 +58,10 @@ ditto -xk "$ZIP" "$TMP" || die "Could not unpack the zip; the download may be in
 ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$TMP/$APP_NAME/Contents/Info.plist" 2>/dev/null || true)"
 [ "$ID" = "$BUNDLE_ID" ] || die "That app is not Phonestra (bundle id '$ID')."
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$TMP/$APP_NAME/Contents/Info.plist")"
-file -b "$TMP/$APP_NAME/Contents/MacOS/Phonestra" | grep -q arm64 || die "That build is not for Apple Silicon."
+case "$(file -b "$TMP/$APP_NAME/Contents/MacOS/Phonestra")" in
+  *arm64*) ;;
+  *) die "That build is not for Apple Silicon." ;;
+esac
 # The release build is ad-hoc signed by CI: check it arrived intact before we re-sign it.
 codesign --verify --strict "$TMP/$APP_NAME" 2>/dev/null ||
   die "The download's signature does not verify; it is probably damaged. Download it again."
@@ -93,14 +96,16 @@ step "Signing with this Mac's certificate"
 # Our certificate is self-signed, so macOS lists it as "not trusted". codesign can still use it
 # (tested, D-016), and nothing needs to trust it: only the signature's stability matters.
 find_identity() {
+  # awk reads to the end (no early exit): under pipefail a SIGPIPE in `security` would abort.
   security find-identity -p codesigning 2>/dev/null |
-    awk -v n="\"$IDENTITY\"" 'index($0, n) { print $2; exit }'
+    awk -v n="\"$IDENTITY\"" 'index($0, n) && !found { print $2; found = 1 }'
 }
 SHA1="$(find_identity)"
 if [ -z "$SHA1" ]; then
   say "Creating \"$IDENTITY\" in your login keychain (first install only)."
   CERT_DIR="$TMP/cert"; mkdir -m 700 "$CERT_DIR"
-  PASS="$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 24)"
+  # (Not `tr </dev/urandom | head`: under pipefail, tr's SIGPIPE would abort the script.)
+  PASS="$(/usr/bin/openssl rand -hex 16)"
   /usr/bin/openssl req -x509 -newkey rsa:2048 -sha256 -days 3650 -nodes \
     -keyout "$CERT_DIR/key.pem" -out "$CERT_DIR/cert.pem" \
     -subj "/CN=$IDENTITY/O=Phonestra (this Mac only)" \
@@ -136,7 +141,7 @@ for c in "$(command -v adb 2>/dev/null || true)" \
   if [ -n "$c" ] && [ -x "$c" ]; then ADB="$c"; break; fi
 done
 if [ -n "$ADB" ]; then
-  say "Found $ADB ($("$ADB" version 2>/dev/null | head -1))."
+  say "Found $ADB ($("$ADB" version 2>/dev/null | sed -n 1p))."
 else
   say "adb was not found. Phonestra needs it to talk to the phone. Install it with Homebrew:"
   say "    brew install --cask android-platform-tools"

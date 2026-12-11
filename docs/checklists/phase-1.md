@@ -35,6 +35,11 @@ ffprobe -v error -show_entries stream=codec_name,width,height -of compact build/
 scripts/test-linux.sh --device   # Linux build + CLI against the Mac's adb server (needs `colima start`)
 ```
 
+## If you see "Complete action using … Just once / Always" on the desktop
+On a phone with a Work profile, Android sometimes asks which app is the desktop's home. Choose
+**One UI Home → Always** once (with the mouse from 0.2 on; or tap it with
+`adb shell input -d <display id> tap X Y`). It doesn't come back.
+
 ## Known limits in Phase 1
 - No keyboard, mouse or clipboard from the Mac yet (Phase 2): use the phone itself to open apps.
 - Image clipboard: Phase 3. Menu bar icon, plug-in detection and system shortcuts: Phase 4. Wi-Fi: Phase 4b.

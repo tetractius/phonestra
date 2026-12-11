@@ -21,6 +21,10 @@ final class SessionController {
     private var generation = 0
     private var cancelRequested = false
     private var stopWaiters: [() -> Void] = []
+    /// Background `source.stop()` calls that haven't returned. The core's stop restores the
+    /// phone's settings *after* it has delivered `onEnded`, so quit/disconnect waiters wait for
+    /// these, not for `onEnded` (otherwise a quit could exit mid-restore).
+    private var stopsInFlight = 0
 
     private var statsTimer: Timer?
     private var subtitleSampler = RateSampler()
@@ -163,7 +167,11 @@ final class SessionController {
         case .ended(let reason):
             Log.shared.info("ended (\(reason))", tag: "session")
             guard state != .idle else { return }
+            // Ended by the phone side (cable pulled, server gone): still run the core's stop so it
+            // restores what it can and releases the session. Idempotent in the core.
+            let endedByPhone = state == .streaming
             sessionEnded()
+            if endedByPhone { stopSource(generation: generation) }
             switch reason {
             case EndReason.stopped:
                 window.showMessage(MainWindowController.connectHint)
@@ -184,13 +192,18 @@ final class SessionController {
             return
         }
         Log.shared.info("stopping", tag: "session")
+        stopsInFlight += 1
         DispatchQueue.global(qos: .userInitiated).async {
-            source.stop() // blocks up to ~3 s; onEnded("stopped") arrives before it returns
+            source.stop() // blocks up to ~3.5 s; onEnded arrives before it returns
             onMainRunLoop {
+                self.stopsInFlight -= 1
+                Log.shared.info("stop finished", tag: "session")
                 // Normally onEnded already got us here; this covers a source that didn't call it.
-                guard gen == self.generation, self.state != .idle else { return }
-                self.sessionEnded()
-                self.window.showMessage(MainWindowController.connectHint)
+                if gen == self.generation, self.state != .idle {
+                    self.sessionEnded()
+                    self.window.showMessage(MainWindowController.connectHint)
+                }
+                if self.stopsInFlight == 0 { self.flushStopWaiters() }
             }
         }
     }
@@ -201,7 +214,7 @@ final class SessionController {
         stopStatsTimer()
         renderer.clear()
         window.reset(idlePixels: Settings.preset.pixelSize)
-        flushStopWaiters()
+        if stopsInFlight == 0 { flushStopWaiters() }
     }
 
     private func flushStopWaiters() {

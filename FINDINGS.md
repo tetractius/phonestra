@@ -356,7 +356,7 @@ Open items, each with the phase that settles it:
 | Lock screen on the virtual display with the phone awake; bringing windows back after a reconnect | confounded / untested (§8 C3, C4) | Phase 4b |
 | ~~WM display leak with Settings~~ | **[Phase 1]** cause found, fixed in the core (§9) | done |
 | Linux GUI, decode, Wayland | no machine (§7). The core and CLI are verified on Linux in a container | before Phase 5 |
-| An Android "Just once / Always" chooser seen once on the DeX desktop after a preset switch | **[Phase 1]** not reproduced (same steps, 3 tries) | watch in Phase 2 |
+| ~~"Complete action using … Just once / Always" chooser on the DeX desktop~~ | **[Phase 1]** cause found. System UI sometimes starts the desktop's home (`SECONDARY_HOME`) without naming an app, and a phone with a **Work profile** offers a second candidate, so Android asks. Choosing One UI Home → Always once fixes it for good (done on this phone over adb on 2026-12-11; reversible in Settings › Apps › Default apps) | done (documented in the checklist) |
 
 ## 11. Phase 1 measurements (USB, 1920x1200/200, HEVC 8 Mbps, phone unlocked)
 | What | Result |
@@ -368,4 +368,6 @@ Open items, each with the phase that settles it:
 | FFI frame path (D-019) | Swift's `onVideoFrame` (UniFFI copy + sample buffer + enqueue) averages 50–80 µs per frame, max ~9 ms on the first key frame. No zero-copy C path is needed |
 | Stop | 0.35–0.7 s; the display is gone 0.3–0.7 s after a stop or a `kill -9`; settings restored (`repair` after a crash) |
 | Release app | 823 KB zip; ad-hoc signed, hardened runtime |
+| Install (v0.1.0 zip + fixed installer) | installs, creates "Phonestra Local Signing", signs **with no keychain prompt** (`-T /usr/bin/codesign`); designated requirement = `identifier "io.filtri.phonestra" and certificate root = H"…"`, stable across updates; app connects |
+| Bugs found by the end-to-end run, fixed in 0.1.1 | (1) the installer stopped silently before creating the certificate (`tr \| head` under `pipefail`); (2) quitting with the window open exited before the core had restored `mirror_built_in_display` (the journal repaired it). The app now waits for the core's stop |
 
