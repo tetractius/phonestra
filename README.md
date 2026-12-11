@@ -12,7 +12,12 @@ clipboard (text and images) drive it. Works with Samsung DeX.
 > ([findings](FINDINGS.md)); the first release comes at the end of Phase 1
 > ([roadmap](ROADMAP.md)). Design choices are logged in [DECISIONS.md](DECISIONS.md).
 
-Screenshots will be added with the first release.
+![The phone's DeX desktop at 1920x1200 / 200 dpi with three overlapping windows: Settings, Clock and Calculator](docs/screenshots/desktop.png)
+
+*The phone's desktop as Phonestra receives it: DeX at 1920x1200, 200 dpi, with three freeform
+windows. This is a frame of the video stream. It was captured with the Phase 0 setup
+([`scripts/readme-screenshot.sh`](scripts/readme-screenshot.sh)), since the app itself doesn't
+exist yet.*
 
 ## How it works
 
@@ -71,6 +76,7 @@ A `.dmg` with Developer ID signing and a Linux AppImage come later (Phase 6).
 | `phase0/` | Feasibility scripts that produced FINDINGS.md ([how to run](phase0/README.md)) |
 | `phase0/spike/` | Throwaway Android spike: a clipboard probe and the build of the patched scrcpy-server |
 | `assets/icon/` | App icon source (SVG) and generated `.icns` |
+| `scripts/` | Repo tooling (README screenshot; later the installer and release scripts) |
 | `manifest.toml` | Pinned versions and checksums of every third-party artefact |
 
 ## Licence
