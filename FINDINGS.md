@@ -410,3 +410,6 @@ for app names and icons.
 | APK lifecycle | installed on first use; skipped when current; updated; downgrade or different key → uninstall and install |
 | Keyboard layout | the helper sets "Phonestra Keyboard" to the app's Phone Layout (US/UK) at session start and on change; no visit to phone Settings needed |
 | Not tested yet by hand | pasting into real apps (Samsung Notes, Gmail), and copying from the DeX Gallery into Preview: `docs/checklists/phase-3.md` |
+
+**Phase 3 accepted (2026-12-12)**: "it works great". You tested by hand: a Mac screenshot pasted
+into DeX apps, and a phone image pasted on the Mac.
