@@ -538,6 +538,10 @@ hiccups (intervals more than twice the median), stalls (> 200 ms) and pacer re-a
   the lock screen then doesn't cover it, so DeX may be usable from the Mac while the phone is
   locked. Checklist 4b asks you to confirm this; One UI may differ.
 
+**Phase 4b accepted (2026-12-12)**: you have been using Phonestra over Wi-Fi and asked for the
+roadmap to be updated. Checklist 4b wasn't reported item by item: the "phone locked on the desk"
+case in the "done when" is still unconfirmed by hand.
+
 ## 16. Phase 4c measurements (adb download, Phones on Wi-Fi; 2026-12-12)
 - **adb download** (dev build with `PHONESTRA_IGNORE_INSTALLED_ADB=1`): Platform-Tools 37.0.3,
   16.6 MB from dl.google.com, plus the checksum checks and unzip, took 1.5 s on this
@@ -552,6 +556,10 @@ hiccups (intervals more than twice the median), stalls (> 200 ms) and pacer re-a
   restored after the final disconnect.
 - `phonestra phones` (CLI) on this network: 0.34 s, one phone. The neighbour's open adb port
   was advertised at the time and left out.
+
+**Phase 4c accepted (2026-12-12)**, on Claude's live runs above. From checklist 4c, the download
+dialog and its terms link, the pairing-code state, a second phone and turning Wireless debugging
+off weren't tried by hand.
 
 ## 17. Phase 4d measurements (sound; 2026-12-12)
 The test sound was generated beeps (`scripts/sound-tone.sh`: 200 ms at 660 or 880 Hz,
@@ -588,3 +596,6 @@ latency was 12 ms)
   dropped, not played late.
 - Turning Device › Play Phone Sound on This Mac off or on reconnects in about 2 s.
 
+**Phase 4d accepted (2026-12-12)**: "works both over wifi and over usb" (you, by ear). From
+checklist 4d, the headphone switch on the Mac and the effect of the phone's own volume weren't
+reported.
