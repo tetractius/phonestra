@@ -172,6 +172,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     @objc func toggleCaptureSystemShortcuts(_ sender: Any?) {
+        // On but not permitted (the title says "Allow Phonestra in Accessibility"): the click
+        // means "take me there", not "turn it off".
+        if Settings.captureSystemShortcuts, !SystemShortcutCapture.isTrusted {
+            SystemShortcutCapture.openAccessibilitySettings()
+            waitForTrust()
+            return
+        }
         Settings.captureSystemShortcuts.toggle()
         Log.shared.info("capture system shortcuts: \(Settings.captureSystemShortcuts ? "on" : "off")", tag: "ui")
         if Settings.captureSystemShortcuts, !SystemShortcutCapture.isTrusted {

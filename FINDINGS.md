@@ -429,3 +429,9 @@ into DeX apps, and a phone image pasted on the Mac.
 | One UI live icons (Clock) | fall back to the static icon: their loader reads a setting the shell user can't |
 | Push (drag and drop) | small files 216–366 ms (three adb round trips); 50 MB in 437 ms (~114 MB/s); without SCAN_FILE the MediaStore row stays unscanned |
 | Names the phone refuses | `" * : < > ? \ |` fail with "Operation not permitted"; `name.` is stored as `name` |
+
+**Phase 4 accepted (2026-12-12)**: "everything seems to work". The user checked by hand:
+- the switcher, ⌘Tab and ⌘Space (with the Accessibility permission);
+- the screen off while connected;
+- file drop;
+- unplug and replug, which reconnected by itself in about 10 s.
