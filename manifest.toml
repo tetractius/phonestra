@@ -31,8 +31,8 @@ built_sha256 = "45bf908efd05d08a23a3f9529af317763fe6d901271dde772c11f640273c1936
 # The APK signing key stays on the build Mac (android/build.sh says where); apk_signing_cert_sha256
 # identifies it.
 [phone_helper]
-helper_version = "1"
-protocol_version = "1"
+helper_version = "2"
+protocol_version = "2"
 apk_package = "io.filtri.phonestra.clipboard"
 apk_version_code = "1"
 apk_version_name = "1.0"
@@ -41,6 +41,6 @@ platform = "35"
 build_tools = "36.0.0"
 helper = "android/out/phonestra-helper.jar"
 apk = "android/out/phonestra-clipboard.apk"
-helper_sha256 = "8873cf3c032c79863cae35a066fc115b67941efb4a5fd84a03df95f4804ac706"
+helper_sha256 = "08d465f3771d4edbcfb517b62da48fe86b2e294469b953f866730ea5aa6272cf"
 apk_sha256 = "2463a540ccdb913bf1b11ea9019033535df126c125bbdf9d233dbfe408c1bdb3"
 apk_signing_cert_sha256 = "4380ced0d13717eadfb8b05bedc6dce7206dc1d06899ead83816da20268c7eb9"

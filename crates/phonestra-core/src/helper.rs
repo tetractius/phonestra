@@ -6,7 +6,9 @@
 //!    SHA-256); on a signature mismatch or a downgrade, uninstall and install (it holds no data);
 //! 2. push the helper jar to a cache named after its SHA-256 (only when missing), copy it to
 //!    [`DEVICE_HELPER_PATH`] (as for the server, PROTOCOL.md §2.1);
-//! 3. start `adb shell CLASSPATH=… app_process / io.filtri.phonestra.helper.Main <version> <socket>`;
+//! 3. start `adb shell CLASSPATH=… app_process / io.filtri.phonestra.helper.Main <version> <socket>
+//!    [--no-clipboard]` (the flag when the session wants app info but not the image clipboard; the
+//!    APK is then not installed either);
 //! 4. `adb forward tcp:0 localabstract:phonestra_helper_<scid>`, connect, read HELLO (retrying for
 //!    up to 5 s: adb accepts a forward connection even before the helper listens), then remove the
 //!    forward; the connection survives that, as scrcpy's do (`C/server.c:716-718`).
@@ -30,14 +32,19 @@ use crate::resources::{APK_PACKAGE, APK_SHA256, APK_VERSION_CODE, DEVICE_HELPER_
 use crate::{Error, Result};
 
 /// PROTOCOL.md §8, carried in HELLO. Must equal the helper's `Main.PROTOCOL_VERSION`
-/// (manifest.toml `[phone_helper] protocol_version`; unit-tested).
-pub const PROTOCOL_VERSION: u32 = 1;
+/// (manifest.toml `[phone_helper] protocol_version`; unit-tested). 2 = Phase 4: APP_INFO and the
+/// `--no-clipboard` argument.
+pub const PROTOCOL_VERSION: u32 = 2;
 /// Largest image either way (D-021). The helper skips bigger phone clips with a RESULT error.
 pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 /// How long [`crate::session::Session::set_clipboard_image`] waits for the helper's RESULT once
 /// the image is written: the paste key travels on scrcpy's socket, so it must not overtake the
 /// image on ours.
 pub const SET_CLIP_IMAGE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long [`Link::app_info`] waits for the helper's answer (cold icon loads take ~0.1–0.5 s).
+pub const APP_INFO_TIMEOUT: Duration = Duration::from_secs(5);
+/// Most packages in one APP_INFO request (u16 count on the wire; far more than any display holds).
+pub const APP_INFO_MAX_PACKAGES: usize = 256;
 
 // Frame types (PROTOCOL.md §8).
 pub(crate) const HELLO: u8 = 1;
@@ -45,10 +52,14 @@ pub(crate) const CLIP_IMAGE: u8 = 2;
 pub(crate) const SET_CLIP_IMAGE: u8 = 3;
 pub(crate) const SET_KEYBOARD_LAYOUT: u8 = 4;
 pub(crate) const RESULT: u8 = 5;
+pub(crate) const APP_INFO: u8 = 6;
+pub(crate) const APP_INFO_REPLY: u8 = 7;
 
 /// An image plus its mime header; larger frames are a protocol error.
 const MAX_FRAME: usize = MAX_IMAGE_BYTES + 1 + 255;
 const HELPER_CLASS: &str = "io.filtri.phonestra.helper.Main";
+/// Third helper argument: don't watch the phone's clipboard (PROTOCOL.md §8, protocol 2).
+const NO_CLIPBOARD_ARG: &str = "--no-clipboard";
 /// Connect + HELLO, retried (PROTOCOL.md §8).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(100);
@@ -69,9 +80,10 @@ pub fn socket_name(scid: u32) -> String {
     format!("phonestra_helper_{scid:08x}")
 }
 
-/// The argument vector after `adb` that starts the helper (PROTOCOL.md §8).
-pub fn adb_args(serial: &str, socket_name: &str) -> Vec<String> {
-    [
+/// The argument vector after `adb` that starts the helper (PROTOCOL.md §8). Without `clipboard`
+/// the helper doesn't watch the phone's clipboard (it then only answers requests).
+pub fn adb_args(serial: &str, socket_name: &str, clipboard: bool) -> Vec<String> {
+    let mut args: Vec<String> = [
         "-s",
         serial,
         "shell",
@@ -84,7 +96,67 @@ pub fn adb_args(serial: &str, socket_name: &str) -> Vec<String> {
     ]
     .iter()
     .map(|s| s.to_string())
-    .collect()
+    .collect();
+    if !clipboard {
+        args.push(NO_CLIPBOARD_ARG.into());
+    }
+    args
+}
+
+/// One app's label and icon, from APP_INFO (PROTOCOL.md §8). `label` is empty and `icon_png`
+/// empty for a package the phone doesn't know (or whose icon failed to draw).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AppInfo {
+    pub package: String,
+    pub label: String,
+    /// PNG, square, the requested size, transparent outside the icon's shape.
+    pub icon_png: Vec<u8>,
+}
+
+/// APP_INFO's payload: `u16 icon size, u16 count, count × (u8 length, package)`.
+pub(crate) fn encode_app_info_request(packages: &[String], icon_px: u16) -> Result<Vec<u8>> {
+    if packages.len() > APP_INFO_MAX_PACKAGES {
+        return Err(Error::InvalidArgument(format!("{} packages in one APP_INFO request (at most {APP_INFO_MAX_PACKAGES})", packages.len())));
+    }
+    let mut out = Vec::with_capacity(4 + packages.iter().map(|p| 1 + p.len()).sum::<usize>());
+    out.extend_from_slice(&icon_px.to_be_bytes());
+    out.extend_from_slice(&(packages.len() as u16).to_be_bytes());
+    for p in packages {
+        if p.is_empty() || p.len() > 255 {
+            return Err(Error::InvalidArgument(format!("package name {p:?} is empty or too long")));
+        }
+        out.push(p.len() as u8);
+        out.extend_from_slice(p.as_bytes());
+    }
+    Ok(out)
+}
+
+/// APP_INFO reply payload: `u16 count, count × (u8 package length, package, u16 label length,
+/// label, u32 icon length, PNG)`.
+pub(crate) fn parse_app_info_reply(payload: &[u8]) -> Result<Vec<AppInfo>> {
+    let bad = |what: &str| Error::Protocol(format!("helper APP_INFO reply: {what}"));
+    let mut at = 0usize;
+    let mut take = |n: usize| -> Result<&[u8]> {
+        let end = at.checked_add(n).filter(|&e| e <= payload.len()).ok_or_else(|| bad("cut off"))?;
+        let part = &payload[at..end];
+        at = end;
+        Ok(part)
+    };
+    let count = u16::from_be_bytes(take(2)?.try_into().expect("2 bytes")) as usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let n = take(1)?[0] as usize;
+        let package = String::from_utf8_lossy(take(n)?).into_owned();
+        let n = u16::from_be_bytes(take(2)?.try_into().expect("2 bytes")) as usize;
+        let label = String::from_utf8_lossy(take(n)?).into_owned();
+        let n = u32::from_be_bytes(take(4)?.try_into().expect("4 bytes")) as usize;
+        let icon_png = take(n)?.to_vec();
+        out.push(AppInfo { package, label, icon_png });
+    }
+    if at != payload.len() {
+        return Err(bad("trailing bytes"));
+    }
+    Ok(out)
 }
 
 /// A cheap fingerprint for echo suppression: length + SipHash with fixed keys (stable within the
@@ -116,9 +188,11 @@ pub fn check_image(mime: &str, data: &[u8]) -> Result<()> {
 pub(crate) enum Frame {
     Hello { protocol: u32, version: String },
     ClipImage { mime: String, data: Vec<u8> },
-    /// `request` is the type it answers (SET_CLIP_IMAGE, SET_KEYBOARD_LAYOUT, or CLIP_IMAGE for a
-    /// phone image that was skipped).
+    /// `request` is the type it answers (SET_CLIP_IMAGE, SET_KEYBOARD_LAYOUT, APP_INFO when the
+    /// whole request failed, or CLIP_IMAGE for a phone image that was skipped).
     Result { request: u8, ok: bool, message: String },
+    /// The answer to APP_INFO, in the request's order.
+    AppInfo(Vec<AppInfo>),
     /// A type this core doesn't know: its payload was skipped (PROTOCOL.md §8).
     Unknown(u8),
 }
@@ -172,6 +246,11 @@ pub(crate) fn read_frame<R: Read>(r: &mut R) -> Result<Option<Frame>> {
             r.read_exact(&mut data)?;
             Ok(Some(Frame::ClipImage { mime: String::from_utf8_lossy(&mime).into_owned(), data }))
         }
+        APP_INFO_REPLY => {
+            let mut payload = vec![0u8; len];
+            r.read_exact(&mut payload)?;
+            Ok(Some(Frame::AppInfo(parse_app_info_reply(&payload)?)))
+        }
         HELLO | RESULT => {
             let mut payload = vec![0u8; len];
             r.read_exact(&mut payload)?;
@@ -213,6 +292,9 @@ struct Results {
     /// RESULTs received for SET_CLIP_IMAGE so far, and the latest one.
     image_answers: u64,
     image_answer: Option<(bool, String)>,
+    /// Answers to APP_INFO so far (a reply, or a failed RESULT), and the latest one.
+    app_answers: u64,
+    app_answer: Option<std::result::Result<Vec<AppInfo>, String>>,
     /// The reader has stopped: nothing more will be answered.
     closed: bool,
 }
@@ -224,6 +306,8 @@ pub(crate) struct Link {
     /// One SET_CLIP_IMAGE in flight: the next SET_CLIP_IMAGE RESULT is its answer (the helper
     /// handles them in order).
     image_request: Mutex<()>,
+    /// One APP_INFO in flight, likewise.
+    app_request: Mutex<()>,
     shared: Arc<Shared>,
     reader: Mutex<Option<JoinHandle<()>>>,
     reader_id: ThreadId,
@@ -240,7 +324,7 @@ impl Link {
             move || reader_thread(reader_stream, shared, on_image)
         })?;
         let reader_id = handle.thread().id();
-        Ok(Link { stream, writer: Mutex::new(writer), image_request: Mutex::new(()), shared, reader: Mutex::new(Some(handle)), reader_id })
+        Ok(Link { stream, writer: Mutex::new(writer), image_request: Mutex::new(()), app_request: Mutex::new(()), shared, reader: Mutex::new(Some(handle)), reader_id })
     }
 
     /// The thread that calls the [`ImageSink`].
@@ -276,6 +360,40 @@ impl Link {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(Error::Timeout("the phone to take the clipboard image"));
+            }
+            r = self.shared.changed.wait_timeout(r, left).unwrap_or_else(|p| p.into_inner()).0;
+        }
+    }
+
+    /// APP_INFO for `packages` (icons `icon_px` square), then wait up to `timeout` for the reply.
+    /// The helper answers every package, with an empty label and icon for unknown ones.
+    pub(crate) fn app_info(&self, packages: &[String], icon_px: u16, timeout: Duration) -> Result<Vec<AppInfo>> {
+        let payload = encode_app_info_request(packages, icon_px)?;
+        let _one = lock(&self.app_request);
+        let before = {
+            let r = lock(&self.shared.results);
+            if r.closed {
+                return Err(Error::Helper("the connection to the phone helper is closed".into()));
+            }
+            r.app_answers
+        };
+        self.write(APP_INFO, &[&payload])?;
+        let deadline = Instant::now() + timeout;
+        let mut r = lock(&self.shared.results);
+        loop {
+            if r.app_answers > before {
+                return match r.app_answer.take() {
+                    Some(Ok(apps)) => Ok(apps),
+                    Some(Err(message)) => Err(Error::Helper(format!("the phone could not list app info: {message}"))),
+                    None => unreachable!("an answer was counted"),
+                };
+            }
+            if r.closed {
+                return Err(Error::Helper("the phone helper closed the connection before answering".into()));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Error::Timeout("the phone to send app labels and icons"));
             }
             r = self.shared.changed.wait_timeout(r, left).unwrap_or_else(|p| p.into_inner()).0;
         }
@@ -332,6 +450,20 @@ fn reader_thread(stream: TcpStream, shared: Arc<Shared>, on_image: ImageSink) {
                 let mut r = lock(&shared.results);
                 r.image_answers += 1;
                 r.image_answer = Some((ok, message));
+                shared.changed.notify_all();
+            }
+            Ok(Some(Frame::AppInfo(apps))) => {
+                crate::debug!("helper: APP_INFO reply, {} app(s)", apps.len());
+                let mut r = lock(&shared.results);
+                r.app_answers += 1;
+                r.app_answer = Some(Ok(apps));
+                shared.changed.notify_all();
+            }
+            Ok(Some(Frame::Result { request: APP_INFO, message, .. })) => {
+                crate::debug!("helper: APP_INFO failed: {message}");
+                let mut r = lock(&shared.results);
+                r.app_answers += 1;
+                r.app_answer = Some(Err(message));
                 shared.changed.notify_all();
             }
             Ok(Some(Frame::Result { request: SET_KEYBOARD_LAYOUT, ok, message })) => {
@@ -409,12 +541,14 @@ impl Drop for StartGuard<'_> {
 
 impl Helper {
     /// See the module docs. `cancelled` is checked between steps (the session is stopping).
+    /// `apk`: install/update the companion APK and let the helper watch the clipboard (the image
+    /// clipboard); `None`: neither (app info only).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn start(
         adb: &Adb,
         serial: &str,
         jar: &Path,
-        apk: &Path,
+        apk: Option<&Path>,
         scid: u32,
         tunnel_host: Option<&str>,
         cancelled: &dyn Fn() -> bool,
@@ -422,15 +556,17 @@ impl Helper {
     ) -> Result<Helper> {
         let t0 = Instant::now();
         let check = || if cancelled() { Err(Error::Helper("cancelled: the session is stopping".into())) } else { Ok(()) };
-        ensure_apk(adb, serial, apk)?;
-        check()?;
+        if let Some(apk) = apk {
+            ensure_apk(adb, serial, apk)?;
+            check()?;
+        }
         let cache = crate::resources::device_helper_cache_path();
         adb.push_if_changed(serial, jar, HELPER_SHA256, &cache)?;
         adb.shell(serial, &format!("cp {} {}", shell_quote(&cache), shell_quote(DEVICE_HELPER_PATH)))?;
         check()?;
 
         let socket = socket_name(scid);
-        let args = adb_args(serial, &socket);
+        let args = adb_args(serial, &socket, apk.is_some());
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let mut child = adb.spawn(&arg_refs)?;
         let tail = Arc::new(Mutex::new(VecDeque::new()));
@@ -466,6 +602,10 @@ impl Helper {
 
     pub(crate) fn set_keyboard_layout(&self, device_name: &str, descriptor: &str) -> Result<()> {
         self.link.set_keyboard_layout(device_name, descriptor)
+    }
+
+    pub(crate) fn app_info(&self, packages: &[String], icon_px: u16, timeout: Duration) -> Result<Vec<AppInfo>> {
+        self.link.app_info(packages, icon_px, timeout)
     }
 
     /// Close the connection; the helper exits by itself.
@@ -669,10 +809,11 @@ mod tests {
     fn command_line_and_socket_name() {
         assert_eq!(socket_name(0x1234abcd), "phonestra_helper_1234abcd");
         assert_eq!(socket_name(5), "phonestra_helper_00000005");
-        assert_eq!(
-            adb_args("R5CX", "phonestra_helper_00000005"),
-            ["-s", "R5CX", "shell", "CLASSPATH=/data/local/tmp/phonestra/helper.jar", "app_process", "/", "io.filtri.phonestra.helper.Main", "1", "phonestra_helper_00000005"]
-        );
+        let base = ["-s", "R5CX", "shell", "CLASSPATH=/data/local/tmp/phonestra/helper.jar", "app_process", "/", "io.filtri.phonestra.helper.Main", HELPER_VERSION, "phonestra_helper_00000005"];
+        assert_eq!(adb_args("R5CX", "phonestra_helper_00000005", true), base);
+        let mut no_clip = base.to_vec();
+        no_clip.push("--no-clipboard");
+        assert_eq!(adb_args("R5CX", "phonestra_helper_00000005", false), no_clip);
     }
 
     #[test]
@@ -704,6 +845,78 @@ mod tests {
         let cut = &encode_frame(RESULT, &[&[3, 1], b"ok"])[..6];
         assert!(matches!(read_frame(&mut &cut[..]), Err(Error::Io(_))));
         assert!(matches!(read_frame(&mut &encode_frame(HELLO, &[&[0, 1]])[..]), Err(Error::Protocol(_))));
+    }
+
+    fn app_reply(apps: &[(&str, &str, &[u8])]) -> Vec<u8> {
+        let mut p = (apps.len() as u16).to_be_bytes().to_vec();
+        for (package, label, icon) in apps {
+            p.push(package.len() as u8);
+            p.extend_from_slice(package.as_bytes());
+            p.extend_from_slice(&(label.len() as u16).to_be_bytes());
+            p.extend_from_slice(label.as_bytes());
+            p.extend_from_slice(&(icon.len() as u32).to_be_bytes());
+            p.extend_from_slice(icon);
+        }
+        p
+    }
+
+    #[test]
+    fn app_info_framing() {
+        let request = encode_app_info_request(&["com.a".into(), "org.b.c".into()], 96).unwrap();
+        assert_eq!(request, b"\x00\x60\x00\x02\x05com.a\x07org.b.c");
+        assert!(encode_app_info_request(&[String::new()], 96).is_err());
+        assert!(encode_app_info_request(&["x".repeat(256)], 96).is_err());
+        assert!(encode_app_info_request(&vec!["a".to_string(); APP_INFO_MAX_PACKAGES + 1], 96).is_err());
+        assert_eq!(encode_app_info_request(&[], 64).unwrap(), b"\x00\x40\x00\x00");
+
+        let reply = app_reply(&[("com.a", "Notes ✓", b"\x89PNG"), ("gone.app", "", b"")]);
+        let frame = encode_frame(APP_INFO_REPLY, &[&reply]);
+        assert_eq!(
+            read_frame(&mut &frame[..]).unwrap(),
+            Some(Frame::AppInfo(vec![
+                AppInfo { package: "com.a".into(), label: "Notes ✓".into(), icon_png: b"\x89PNG".to_vec() },
+                AppInfo { package: "gone.app".into(), label: String::new(), icon_png: vec![] },
+            ]))
+        );
+        assert_eq!(parse_app_info_reply(&[0, 0]).unwrap(), vec![]);
+        assert!(matches!(parse_app_info_reply(&reply[..reply.len() - 1]), Err(Error::Protocol(_))), "cut off");
+        let mut long = reply.clone();
+        long.push(0);
+        assert!(matches!(parse_app_info_reply(&long), Err(Error::Protocol(_))), "trailing bytes");
+        assert!(matches!(parse_app_info_reply(&[0, 1, 5, b'a']), Err(Error::Protocol(_))));
+    }
+
+    #[test]
+    fn app_info_request_waits_for_the_reply_and_reports_failures() {
+        let (link, mut fake) = link_pair(no_images());
+        let helper = thread::spawn(move || {
+            let mut header = [0u8; 5];
+            fake.read_exact(&mut header).unwrap();
+            let mut payload = vec![0u8; u32::from_be_bytes(header[1..].try_into().unwrap()) as usize];
+            fake.read_exact(&mut payload).unwrap();
+            assert_eq!(header[0], APP_INFO);
+            assert_eq!(payload, encode_app_info_request(&["com.a".into()], 96).unwrap());
+            thread::sleep(Duration::from_millis(200));
+            // A keyboard RESULT first: not the answer.
+            fake.write_all(&encode_frame(RESULT, &[&[SET_KEYBOARD_LAYOUT, 1], b"layout set"])).unwrap();
+            fake.write_all(&encode_frame(APP_INFO_REPLY, &[&app_reply(&[("com.a", "A", b"png")])])).unwrap();
+            read_frame(&mut fake).unwrap();
+            fake.write_all(&encode_frame(RESULT, &[&[APP_INFO, 0], b"no package manager"])).unwrap();
+            read_frame(&mut fake).unwrap();
+            fake // never answers the third
+        });
+        let t = Instant::now();
+        let apps = link.app_info(&["com.a".into()], 96, Duration::from_secs(2)).unwrap();
+        assert!(t.elapsed() >= Duration::from_millis(200));
+        assert_eq!(apps, vec![AppInfo { package: "com.a".into(), label: "A".into(), icon_png: b"png".to_vec() }]);
+        let r = link.app_info(&["com.b".into()], 96, Duration::from_secs(2));
+        assert!(matches!(&r, Err(Error::Helper(m)) if m.contains("no package manager")), "{r:?}");
+        let r = link.app_info(&["com.c".into()], 96, Duration::from_millis(300));
+        assert!(matches!(r, Err(Error::Timeout(_))), "{r:?}");
+        let _fake = helper.join().unwrap();
+        link.shutdown();
+        link.join();
+        assert!(matches!(link.app_info(&["com.a".into()], 96, Duration::from_secs(1)), Err(Error::Helper(_))), "closed");
     }
 
     #[test]

@@ -50,6 +50,28 @@ enum DevActions {
         case let a where a.hasPrefix("clickAt:"):
             let xy = a.dropFirst("clickAt:".count).split(separator: "/").compactMap { Double($0) }
             if xy.count == 2 { SyntheticInput.click(nx: xy[0], ny: xy[1]) }
+        // Phase 4: hold ⌥ (`optionDown`), press Tab (`tab`, `shiftTab`), release (`optionUp`):
+        // the visual switcher. `capturedCommandTab`: ⌘ down and a ⌘Tab as the system-shortcut tap
+        // delivers it; `commandUp` releases ⌘. `capturedCommandSpace`: ⌘Space the same way.
+        case "optionDown": SyntheticInput.flags(0x3A, [.option])
+        case "optionUp": SyntheticInput.flags(0x3A, [])
+        case "tab": SyntheticInput.key(0x30, "\t", [.option])
+        case "shiftTab": SyntheticInput.key(0x30, "\t", [.option, .shift])
+        case "capturedCommandTab":
+            SyntheticInput.flags(0x37, [.command])
+            SyntheticInput.captured(0x30, "\t", [.command])
+        case "capturedCommandSpace":
+            SyntheticInput.flags(0x37, [.command])
+            SyntheticInput.captured(0x31, " ", [.command])
+        case "commandUp": SyntheticInput.flags(0x37, [])
+        case "escape": SyntheticInput.key(0x35, "\u{1b}", [.option])
+        // `drop:/a,/b` is not possible (commas split actions): `drop:/path` drops one file.
+        case let a where a.hasPrefix("drop:"): app.devDrop([URL(fileURLWithPath: String(a.dropFirst("drop:".count)))])
+        case "screenOffToggle": app.toggleScreenOff(nil)
+        // `switcherDemo`: the switcher over the idle window with generated icons (no phone content),
+        // for a look at its layout. `switcherDemoHide` removes it.
+        case "switcherDemo": app.devSwitcherDemo(true)
+        case "switcherDemoHide": app.devSwitcherDemo(false)
         case "quit": NSApp.terminate(nil)
         case let preset where preset.hasPrefix("preset"):
             if let n = Int(preset.dropFirst("preset".count)) { app.selectPreset(index: n - 1) }
@@ -112,6 +134,37 @@ enum SyntheticInput {
                              windowNumber: window.windowNumber, context: nil, characters: chars, charactersIgnoringModifiers: chars,
                              isARepeat: false, keyCode: code)
                 .map { type == .keyDown ? NSApp.sendEvent($0) : window.sendEvent($0) }
+        }
+    }
+
+    static func flags(_ code: UInt16, _ flags: NSEvent.ModifierFlags) {
+        guard let window = NSApp.windows.first(where: { $0.isVisible && videoView(in: $0) != nil }) else { return }
+        NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
+                         windowNumber: window.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "",
+                         isARepeat: false, keyCode: code)
+            .map(window.sendEvent)
+    }
+
+    /// A key-down and key-up with `flags` held, key-downs through NSApp like real keys.
+    static func key(_ code: UInt16, _ chars: String, _ flags: NSEvent.ModifierFlags) {
+        guard let window = NSApp.windows.first(where: { $0.isVisible && videoView(in: $0) != nil }) else { return }
+        for type in [NSEvent.EventType.keyDown, .keyUp] {
+            NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
+                             windowNumber: window.windowNumber, context: nil, characters: chars, charactersIgnoringModifiers: chars,
+                             isARepeat: false, keyCode: code)
+                .map { type == .keyDown ? NSApp.sendEvent($0) : window.sendEvent($0) }
+        }
+    }
+
+    /// As SystemShortcutCapture hands a captured key to the view.
+    static func captured(_ code: UInt16, _ chars: String, _ flags: NSEvent.ModifierFlags) {
+        guard let window = NSApp.windows.first(where: { $0.isVisible && videoView(in: $0) != nil }),
+              let view = videoView(in: window) else { return }
+        for type in [NSEvent.EventType.keyDown, .keyUp] {
+            NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
+                             windowNumber: window.windowNumber, context: nil, characters: chars, charactersIgnoringModifiers: chars,
+                             isARepeat: false, keyCode: code)
+                .map(view.handleCapturedKey)
         }
     }
 

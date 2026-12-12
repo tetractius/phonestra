@@ -42,6 +42,7 @@ pub mod resources;
 pub mod server;
 pub mod session;
 pub mod video;
+pub mod watcher;
 
 mod helper;
 mod process;

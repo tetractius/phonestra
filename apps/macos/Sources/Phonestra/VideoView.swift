@@ -51,11 +51,15 @@ final class VideoView: NSView {
 
     private var keyDownMonitor: Any?
 
+    /// Files dropped on the picture while streaming (Phase 4, D-022).
+    var onDropFiles: (([URL]) -> Void)?
+
     init(displayLayer: AVSampleBufferDisplayLayer) {
         self.displayLayer = displayLayer
         super.init(frame: NSRect(x: 0, y: 0, width: 960, height: 600))
         wantsLayer = true
         layerContentsRedrawPolicy = .never
+        registerForDraggedTypes([.fileURL])
         // AppKit never calls keyUp: while ⌘ is held (NSApplication swallows it), so a ⌘C would
         // leave C held on the phone and Android would auto-repeat it. A local monitor sees those
         // key-ups before AppKit drops them.
@@ -139,6 +143,16 @@ final class VideoView: NSView {
         }
     }
 
+    /// A key the system-shortcut capture took from macOS (⌘Tab, ⌘Space, ⌃ arrows; D-022).
+    func handleCapturedKey(_ event: NSEvent) {
+        guard capturing else { return }
+        switch event.type {
+        case .keyDown: forwardKeyDown(event)
+        case .keyUp: forwardKeyUp(event)
+        default: break
+        }
+    }
+
     private func forwardKeyDown(_ event: NSEvent) {
         guard let key = KeyEventMapping.keyEvent(from: event) else { return }
         pressedKeys.insert(key.code)
@@ -148,6 +162,39 @@ final class VideoView: NSView {
     private func forwardKeyUp(_ event: NSEvent) {
         guard capturing, pressedKeys.remove(event.keyCode) != nil, let key = KeyEventMapping.keyEvent(from: event) else { return }
         input?.inputKey(key, keyboardType: KeyboardShape.keyboardType(of: event))
+    }
+
+    // MARK: - Drag and drop (files → the phone's Download folder)
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        draggingUpdated(sender)
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard capturing, onDropFiles != nil, !fileURLs(sender).isEmpty else { return [] }
+        setDropHighlight(true)
+        return .copy
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        setDropHighlight(false)
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        setDropHighlight(false)
+        let urls = fileURLs(sender)
+        guard capturing, !urls.isEmpty, let onDropFiles else { return false }
+        onDropFiles(urls)
+        return true
+    }
+
+    private func fileURLs(_ info: NSDraggingInfo) -> [URL] {
+        info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+    }
+
+    private func setDropHighlight(_ on: Bool) {
+        layer?.borderColor = NSColor.controlAccentColor.cgColor
+        layer?.borderWidth = on ? 4 : 0
     }
 
     // MARK: - Pointer

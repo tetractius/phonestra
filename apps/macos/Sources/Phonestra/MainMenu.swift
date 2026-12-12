@@ -29,6 +29,9 @@ enum MainMenu {
         let device = submenu(in: main, title: "Device")
         item(in: device, "Connect", #selector(AppDelegate.connect(_:)), "k", target: target)
         item(in: device, "Disconnect", #selector(AppDelegate.disconnect(_:)), "k", extra: .shift, target: target)
+        device.addItem(.separator())
+        device.addItem(withTitle: "Connect Automatically", action: #selector(AppDelegate.toggleConnectAutomatically(_:)), keyEquivalent: "").target = target
+        device.addItem(withTitle: "Turn Phone Screen Off While Connected", action: #selector(AppDelegate.toggleScreenOff(_:)), keyEquivalent: "").target = target
 
         let presets = submenu(in: main, title: "Preset")
         for (index, preset) in Preset.builtin.enumerated() {
@@ -40,6 +43,10 @@ enum MainMenu {
         item(in: view, "Fit to Screen", #selector(AppDelegate.fitToScreen(_:)), "9", target: target)
 
         let keyboard = submenu(in: main, title: "Keyboard")
+        // Phase 4 (D-022). The title is set in validateMenuItem (permission hint).
+        keyboard.addItem(withTitle: "Capture System Shortcuts", action: #selector(AppDelegate.toggleCaptureSystemShortcuts(_:)), keyEquivalent: "").target = target
+        keyboard.addItem(withTitle: "Press ⌃⌥⌘Esc to give them back to the Mac at once", action: nil, keyEquivalent: "")
+        keyboard.addItem(.separator())
         let layouts = NSMenu(title: "Phone Layout")
         keyboard.addItem(withTitle: "Phone Layout", action: nil, keyEquivalent: "").submenu = layouts
         for layout in PhoneLayout.allCases {

@@ -802,6 +802,13 @@ impl Keyboard {
         self.command_alone = false;
     }
 
+    /// Forget a pending lone-⌘ tap: the ⌘ now held was used for something the host handled itself
+    /// (e.g. ⌘Tab running the Mac app's own switcher, whose Tab never reaches the core), so its
+    /// key-up must not send a Meta tap (the DeX app drawer). Sends nothing.
+    pub fn cancel_command_tap(&mut self) {
+        self.command_alone = false;
+    }
+
     /// Release everything (window lost focus, session stopping).
     pub fn release_all(&mut self) -> Vec<ControlMessage> {
         self.command_alone = false;
@@ -1799,6 +1806,24 @@ mod meta_and_switch_tests {
         k.note_pointer_input(); // ⌘-click
         let r = reports(&k.handle(&ev(CMD, false, Modifiers::default())));
         assert!(r.iter().all(|r| r[0] & keymap::MOD_LMETA == 0), "{r:?}");
+    }
+
+    #[test]
+    fn a_cancelled_command_tap_sends_no_meta() {
+        // ⌘Tab handled by the Mac app: the core sees ⌘ down, the cancel, ⌘ up.
+        let mut k = kb();
+        let cmd = Modifiers { command: true, ..Default::default() };
+        let down = reports(&k.handle(&ev(CMD, true, cmd)));
+        assert_eq!(down.last().unwrap()[0], keymap::MOD_LCTRL, "⌘ is still Ctrl while held: {down:?}");
+        k.cancel_command_tap();
+        let r = reports(&k.handle(&ev(CMD, false, Modifiers::default())));
+        assert!(r.iter().all(|r| r[0] & keymap::MOD_LMETA == 0), "no Meta: {r:?}");
+        assert_eq!(r.last().unwrap()[0], 0, "Ctrl released: {r:?}");
+        // Cancelling sends nothing and only affects that one press: the next lone tap works.
+        k.cancel_command_tap();
+        k.handle(&ev(CMD, true, cmd));
+        let r = reports(&k.handle(&ev(CMD, false, Modifiers::default())));
+        assert!(r.iter().any(|r| r[0] & keymap::MOD_LMETA != 0), "{r:?}");
     }
 
 }

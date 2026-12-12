@@ -1,7 +1,8 @@
 //! Control socket (PROTOCOL.md §6). A thread drains device messages (the server must never block
 //! on a full socket) and logs them. Phase 1 writes two control messages: RESIZE_DISPLAY (preset
 //! switch, D-012) and RESET_VIDEO (ask for a fresh key frame after a decode error). Phase 2 adds
-//! input, clipboard and UHID messages.
+//! input, clipboard and UHID messages; Phase 4 SET_DISPLAY_POWER (phone screen off) and SCAN_FILE
+//! (files dropped on the window).
 
 use std::io::{self, Read};
 
@@ -126,11 +127,13 @@ const TYPE_INJECT_TOUCH_EVENT: u8 = 2; // :12
 const TYPE_INJECT_SCROLL_EVENT: u8 = 3; // :13
 const TYPE_GET_CLIPBOARD: u8 = 8; // :18
 const TYPE_SET_CLIPBOARD: u8 = 9; // :19
+const TYPE_SET_DISPLAY_POWER: u8 = 10; // :20
 const TYPE_UHID_CREATE: u8 = 12; // :22
 const TYPE_UHID_INPUT: u8 = 13; // :23
 const TYPE_UHID_DESTROY: u8 = 14; // :24
 const TYPE_RESET_VIDEO: u8 = 17; // :27
 const TYPE_RESIZE_DISPLAY: u8 = 21; // :31
+const TYPE_SCAN_FILE: u8 = 22; // :32
 
 /// Largest control message (`SC_CONTROL_MSG_MAX_SIZE`, `C/control_msg.h:15`).
 pub const CONTROL_MSG_MAX_SIZE: usize = 1 << 18;
@@ -140,6 +143,10 @@ pub const INJECT_TEXT_MAX_LENGTH: usize = 300;
 /// SET_CLIPBOARD text limit: type 1 + sequence 8 + paste 1 + length 4 bytes (`C/control_msg.h:18-19`;
 /// server `S/control/ControlMessageReader.java:16`).
 pub const SET_CLIPBOARD_TEXT_MAX_LENGTH: usize = CONTROL_MSG_MAX_SIZE - 14;
+/// SCAN_FILE path limit in bytes (`SC_CONTROL_MSG_SCAN_FILE_PATH_MAX_LENGTH`, `C/control_msg.h:21`).
+/// The C client cuts longer paths (`C/control_msg.c:193-194`), which would scan the wrong file,
+/// so [`crate::session::Session::push_file`] picks names that keep the whole path within it.
+pub const SCAN_FILE_PATH_MAX_LENGTH: usize = 256;
 /// UHID_CREATE name limit (`write_string_tiny(…, 127)`, `C/control_msg.c:163`).
 pub const UHID_NAME_MAX_LENGTH: usize = 127;
 /// Pointer id of the mouse (`SC_POINTER_ID_MOUSE` = -1, `C/control_msg.h:23`; server
@@ -210,6 +217,15 @@ pub enum ControlMessage {
     GetClipboard { copy_key: u8 },
     /// Type 9: u64 sequence (0 = no ACK), u8 paste, u32 length + UTF-8 (`C/control_msg.c:148-153`).
     SetClipboard { sequence: u64, paste: bool, text: String },
+    /// Type 10: u8 on (`C/control_msg.c:154-156`; server `S/control/ControlMessageReader.java:147-150`).
+    /// The server powers the *physical* panel(s) on or off below the power manager
+    /// (`S/control/Controller.java:857-870`, `S/device/Device.java:138-186`). With a new virtual
+    /// display (our case, `displayId == DISPLAY_ID_NONE`) it targets the main display and does not
+    /// re-apply "off" after a power key (`keepDisplayPowerOff` stays false, `:863`). After an
+    /// "off", the server's CleanUp process turns the panel back on when the server ends, even if
+    /// it is killed (`S/control/Controller.java:865-868`, `S/CleanUp.java:257-266`), but only if
+    /// the phone is still interactive then (`S/CleanUp.java:259`).
+    SetDisplayPower { on: bool },
     /// Type 12 (`C/control_msg.c:157-172`): name at most 127 bytes.
     UhidCreate { id: u16, vendor: u16, product: u16, name: String, report_descriptor: Vec<u8> },
     /// Type 13: u16 id, u16 size, data (`C/control_msg.c:173-177`).
@@ -224,6 +240,10 @@ pub enum ControlMessage {
     /// `S/control/ControlMessageReader.java:182-184`). Resizes a flex virtual display
     /// (`S/control/Controller.java:413-414`, `:879-882`; `S/video/NewDisplayCapture.java:329-342`).
     ResizeDisplay { width: u16, height: u16 },
+    /// Type 22: u32 length + UTF-8 path, at most [`SCAN_FILE_PATH_MAX_LENGTH`] bytes
+    /// (`C/control_msg.c:192-196`; server `S/control/ControlMessageReader.java:188-191`). The
+    /// server broadcasts `ACTION_MEDIA_SCANNER_SCAN_FILE` for it (`S/control/Controller.java:884-892`).
+    ScanFile { path: String },
 }
 
 impl ControlMessage {
@@ -301,6 +321,8 @@ impl ControlMessage {
                 b.extend_from_slice(data);
                 b
             }
+            // :154-156
+            &ControlMessage::SetDisplayPower { on } => vec![TYPE_SET_DISPLAY_POWER, u8::from(on)],
             // :178-180
             ControlMessage::UhidDestroy { id } => {
                 let mut b = vec![TYPE_UHID_DESTROY];
@@ -312,6 +334,12 @@ impl ControlMessage {
                 let mut b = vec![TYPE_RESIZE_DISPLAY];
                 b.extend_from_slice(&width.to_be_bytes());
                 b.extend_from_slice(&height.to_be_bytes());
+                b
+            }
+            // :192-196
+            ControlMessage::ScanFile { path } => {
+                let mut b = vec![TYPE_SCAN_FILE];
+                write_string(&mut b, path, SCAN_FILE_PATH_MAX_LENGTH);
                 b
             }
         }
@@ -328,6 +356,28 @@ mod control_message_tests {
     #[test]
     fn serialize_reset_video() {
         assert_eq!(ControlMessage::ResetVideo.serialize(), vec![17]);
+    }
+
+    #[test]
+    fn serialize_set_display_power() {
+        // test_control_msg_serialize.c:292
+        assert_eq!(ControlMessage::SetDisplayPower { on: true }.serialize(), vec![10, 0x01]);
+        assert_eq!(ControlMessage::SetDisplayPower { on: false }.serialize(), vec![10, 0x00]);
+    }
+
+    #[test]
+    fn serialize_scan_file() {
+        // test_control_msg_serialize.c:519
+        let mut want = vec![22, 0x00, 0x00, 0x00, 0x10];
+        want.extend_from_slice(b"/sdcard/Download");
+        assert_eq!(ControlMessage::ScanFile { path: "/sdcard/Download".into() }.serialize(), want);
+        assert_eq!(want.len(), 21);
+        // Cut at 256 bytes, on a character boundary, as the C client does.
+        let long = format!("/sdcard/Download/{}é", "a".repeat(238));
+        assert_eq!(long.len(), 257);
+        let b = ControlMessage::ScanFile { path: long }.serialize();
+        assert_eq!(b[1..5], 255u32.to_be_bytes());
+        assert_eq!(b.len(), 5 + 255);
     }
 
     #[test]

@@ -17,20 +17,21 @@ import java.util.concurrent.Executors;
 /**
  * Phonestra's phone helper (Phase 3, D-021). Runs as the shell user, next to scrcpy-server:
  *
- *   CLASSPATH=/data/local/tmp/phonestra/helper.jar app_process / io.filtri.phonestra.helper.Main <version> <socket name>
+ *   CLASSPATH=/data/local/tmp/phonestra/helper.jar app_process / io.filtri.phonestra.helper.Main <version> <socket name> [--no-clipboard]
  *
  * It listens on localabstract:<socket name>, accepts one connection from the computer (through
  * `adb forward`), and speaks PROTOCOL.md §8: it sends the phone's clipboard images, puts the
- * computer's images on the phone's clipboard through the companion APK's provider, and sets the
- * keyboard layout of "Phonestra Keyboard". It exits when the connection closes. Every output line
- * starts with "[helper] ".
+ * computer's images on the phone's clipboard through the companion APK's provider, sets the
+ * keyboard layout of "Phonestra Keyboard", and (Phase 4) answers app labels and icons. With
+ * --no-clipboard it doesn't watch the clipboard. It exits when the connection closes. Every output
+ * line starts with "[helper] ".
  */
 public final class Main {
 
     /** The helper's version: the core passes the one it expects (resources::HELPER_VERSION). */
-    public static final String VERSION = "1";
-    /** PROTOCOL.md §8 (the core's helper::PROTOCOL_VERSION). */
-    public static final int PROTOCOL_VERSION = 1;
+    public static final String VERSION = "2";
+    /** PROTOCOL.md §8 (the core's helper::PROTOCOL_VERSION). 2: APP_INFO, --no-clipboard. */
+    public static final int PROTOCOL_VERSION = 2;
 
     // Frame types (PROTOCOL.md §8).
     static final int HELLO = 1;
@@ -38,6 +39,8 @@ public final class Main {
     static final int SET_CLIP_IMAGE = 3;
     static final int SET_KEYBOARD_LAYOUT = 4;
     static final int RESULT = 5;
+    static final int APP_INFO = 6;
+    static final int APP_INFO_REPLY = 7;
 
     /** Images larger than this are not sent or accepted (D-021). */
     static final int MAX_IMAGE_BYTES = 20 * 1024 * 1024;
@@ -51,13 +54,16 @@ public final class Main {
     private static volatile boolean connected;
     /** SET_KEYBOARD_LAYOUT waits for the keyboard to appear: one at a time, off the reader thread. */
     private static final ExecutorService KEYBOARD = Executors.newSingleThreadExecutor();
+    /** APP_INFO loads icons (tens to hundreds of ms): one at a time, off the reader thread. */
+    private static final ExecutorService APPS = Executors.newSingleThreadExecutor();
+    private static final String NO_CLIPBOARD = "--no-clipboard";
 
     private Main() {
     }
 
     public static void main(String[] args) {
-        if (args.length != 2) {
-            log("ERROR: usage: app_process / io.filtri.phonestra.helper.Main <version> <socket name>");
+        if (args.length < 2 || args.length > 3 || (args.length == 3 && !NO_CLIPBOARD.equals(args[2]))) {
+            log("ERROR: usage: app_process / io.filtri.phonestra.helper.Main <version> <socket name> [" + NO_CLIPBOARD + "]");
             System.exit(2);
         }
         if (!VERSION.equals(args[0])) {
@@ -72,7 +78,7 @@ public final class Main {
             }
         });
         try {
-            run(args[1]);
+            run(args[1], args.length < 3);
         } catch (Throwable e) {
             log("ERROR: " + e);
             System.exit(1);
@@ -80,7 +86,7 @@ public final class Main {
     }
 
     @SuppressWarnings("deprecation") // Looper.prepareMainLooper: still how an app_process main gets a main Looper
-    private static void run(String socketName) throws Exception {
+    private static void run(String socketName, boolean clipboard) throws Exception {
         // ActivityThread (Workarounds) needs a Looper; the clipboard listener runs on this one.
         Looper.prepareMainLooper();
         Workarounds.apply();
@@ -116,7 +122,11 @@ public final class Main {
         send(HELLO, hello);
         log("connected (helper " + VERSION + ", protocol " + PROTOCOL_VERSION + ")");
 
-        Clipboard.start();
+        if (clipboard) {
+            Clipboard.start();
+        } else {
+            log("not watching the clipboard (" + NO_CLIPBOARD + ")");
+        }
 
         Thread reader = new Thread(new Runnable() {
             @Override
@@ -159,6 +169,12 @@ public final class Main {
                     byte[] payload = new byte[length];
                     in.readFully(payload);
                     onSetKeyboardLayout(payload);
+                    break;
+                }
+                case APP_INFO: {
+                    byte[] payload = new byte[length];
+                    in.readFully(payload);
+                    onAppInfo(payload);
                     break;
                 }
                 default: {
@@ -218,6 +234,24 @@ public final class Main {
                     Throwable cause = e.getCause() != null ? e.getCause() : e;
                     log("ERROR: could not set the keyboard layout: " + cause);
                     result(SET_KEYBOARD_LAYOUT, false, String.valueOf(cause));
+                }
+            }
+        });
+    }
+
+    /** APP_INFO: answered with APP_INFO_REPLY, or RESULT(APP_INFO, false) if the request is bad. */
+    private static void onAppInfo(final byte[] payload) {
+        APPS.execute(new Runnable() {
+            @Override
+            public void run() {
+                long start = System.nanoTime();
+                try {
+                    byte[] reply = AppInfo.reply(payload);
+                    send(APP_INFO_REPLY, reply);
+                    debug("APP_INFO answered in " + (System.nanoTime() - start) / 1000000 + " ms (" + reply.length + " bytes)");
+                } catch (Throwable e) {
+                    log("ERROR: APP_INFO: " + e);
+                    result(APP_INFO, false, String.valueOf(e));
                 }
             }
         });

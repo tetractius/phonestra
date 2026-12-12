@@ -9,6 +9,36 @@ enum Settings {
     private static let imageClipboardKey = "imageClipboard"
     private static let stripImageLocationKey = "stripImageLocation"
 
+    private static let connectAutomaticallyKey = "connectAutomatically"
+    private static let turnScreenOffKey = "turnPhoneScreenOff"
+    private static let captureSystemShortcutsKey = "captureSystemShortcuts"
+    private static let askedForAccessibilityKey = "askedForAccessibility"
+
+    /// Connect when a phone is plugged in (Phase 4, D-022). Default on.
+    static var connectAutomatically: Bool {
+        get { UserDefaults.standard.object(forKey: connectAutomaticallyKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: connectAutomaticallyKey) }
+    }
+
+    /// The phone's own screen off while connected (plan, Phase 4). Default on.
+    static var turnScreenOff: Bool {
+        get { UserDefaults.standard.object(forKey: turnScreenOffKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: turnScreenOffKey) }
+    }
+
+    /// Keyboard ▸ Capture System Shortcuts (⌘Tab, ⌘Space, ⌃ arrows). Default on; needs the
+    /// Accessibility permission.
+    static var captureSystemShortcuts: Bool {
+        get { UserDefaults.standard.object(forKey: captureSystemShortcutsKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: captureSystemShortcutsKey) }
+    }
+
+    /// macOS's Accessibility prompt was shown once (never nag).
+    static var askedForAccessibility: Bool {
+        get { UserDefaults.standard.bool(forKey: askedForAccessibilityKey) }
+        set { UserDefaults.standard.set(newValue, forKey: askedForAccessibilityKey) }
+    }
+
     /// Clipboard ▸ Share Images (Phase 3, D-021). Default on.
     static var imageClipboard: Bool {
         get { UserDefaults.standard.object(forKey: imageClipboardKey) as? Bool ?? true }

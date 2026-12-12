@@ -9,6 +9,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var terminating = false
     /// Set once the app really quits (AppKit then closes the window; that's not a "disconnect").
     private var quitting = false
+    /// Phase 4 (D-022).
+    private var statusItem: StatusItemController!
+    private var shortcutCapture: SystemShortcutCapture!
+    private var trustTimer: Timer?
+    /// The core's `adb track-devices` watcher; nil without the core.
+    private var deviceWatcher: AnyObject?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Log.shared.open()
@@ -31,11 +37,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
 
         NSApp.mainMenu = MainMenu.build(target: self, debugMenu: SourceFactory.usesDevFiles)
+        statusItem = StatusItemController(target: self)
+        statusItem.statusLine = { [weak self] in self?.session.statusLine ?? "" }
+        shortcutCapture = SystemShortcutCapture(
+            deliver: { [weak self] event in self?.windowController.keyboardView.handleCapturedKey(event) },
+            onEscape: { [weak self] in self?.escapeHotkey() })
+        session.onStateChange = { [weak self] in self?.sessionStateChanged() }
+        for name in [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.updateShortcutCapture() }
+            }
+        }
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
+            NotificationCenter.default.addObserver(forName: name, object: windowController.window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.updateShortcutCapture() }
+            }
+        }
         windowController.showWindow(nil)
         NSApp.activate()
 
-        // Connect right away; with no phone this quietly stays on the placeholder.
-        if SourceFactory.usesDevFiles || SourceFactory.hasCore {
+        // Plug-in → connected: the watcher's first report connects to a phone that is already
+        // there. Without it (no core, recordings), connect right away; with no phone this quietly
+        // stays on the placeholder.
+        deviceWatcher = SourceFactory.makeDeviceWatcher(
+            onChange: { [weak self] devices in onMainRunLoop { self?.session.devicesChanged(devices) } },
+            onFailure: { [weak self] _ in
+                guard let self else { return }
+                deviceWatcher = nil
+                session.connect(userInitiated: false)
+            })
+        if deviceWatcher == nil, SourceFactory.usesDevFiles || SourceFactory.hasCore {
             session.connect(userInitiated: false)
         }
         DevActions.scheduleIfRequested(for: self)
@@ -129,6 +160,95 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         Log.shared.info("remove location from phone photos: \(Settings.stripImageLocation ? "on" : "off")", tag: "ui")
     }
 
+    // MARK: - Phase 4 (D-022)
+
+    @objc func toggleConnectAutomatically(_ sender: Any?) {
+        Settings.connectAutomatically.toggle()
+        Log.shared.info("connect automatically: \(Settings.connectAutomatically ? "on" : "off")", tag: "ui")
+    }
+
+    @objc func toggleScreenOff(_ sender: Any?) {
+        session.setScreenOff(!Settings.turnScreenOff)
+    }
+
+    @objc func toggleCaptureSystemShortcuts(_ sender: Any?) {
+        Settings.captureSystemShortcuts.toggle()
+        Log.shared.info("capture system shortcuts: \(Settings.captureSystemShortcuts ? "on" : "off")", tag: "ui")
+        if Settings.captureSystemShortcuts, !SystemShortcutCapture.isTrusted {
+            Settings.askedForAccessibility = true
+            SystemShortcutCapture.requestTrust()
+            SystemShortcutCapture.openAccessibilitySettings()
+            waitForTrust()
+        }
+        updateShortcutCapture()
+    }
+
+    func devSwitcherDemo(_ on: Bool) {
+        guard on else { return windowController.hideSwitcherDemo() }
+        let apps = [("Calculator", "plus.forwardslash.minus"), ("Settings", "gearshape.fill"), ("Notes", "note.text"),
+                    ("Gallery", "photo.fill"), ("My Files", "folder.fill")]
+        let windows = apps.enumerated().map { i, app in
+            let image = NSImage(systemSymbolName: app.1, accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 64, weight: .regular).applying(.init(paletteColors: [.systemOrange])))
+            let png = image?.tiffRepresentation.flatMap { NSBitmapImageRep(data: $0)?.representation(using: .png, properties: [:]) } ?? Data()
+            return PhoneWindow(taskId: Int32(i), package: "demo.\(i)", component: "demo.\(i)/.Main", label: app.0, icon: png)
+        }
+        windowController.showSwitcherDemo(windows, selected: 1)
+        Log.shared.info("switcher demo in window \(windowController.window?.windowNumber ?? 0)", tag: "dev")
+    }
+
+    /// Dev action `drop:/path` (drag and drop can't be scripted).
+    func devDrop(_ urls: [URL]) {
+        session.pushFiles(urls)
+    }
+
+    private func sessionStateChanged() {
+        statusItem.update(connected: session.state == .streaming, phoneAvailable: session.phoneAvailable)
+        updateShortcutCapture()
+    }
+
+    /// Arms the capture only while the phone has the keyboard; installs the tap once permitted.
+    /// Asks for the Accessibility permission once, on the first session that would use it.
+    private func updateShortcutCapture() {
+        let wanted = Settings.captureSystemShortcuts && session.state == .streaming
+        if wanted, !shortcutCapture.isInstalled {
+            if SystemShortcutCapture.isTrusted {
+                shortcutCapture.install()
+            } else if !Settings.askedForAccessibility {
+                Settings.askedForAccessibility = true
+                Log.shared.info("system shortcuts: asking for the Accessibility permission", tag: "ui")
+                SystemShortcutCapture.requestTrust()
+                waitForTrust()
+            }
+        }
+        shortcutCapture.armed = wanted && NSApp.isActive && windowController.hasPhoneKeyboard
+    }
+
+    /// Installs the tap as soon as the permission is granted (checked every 2 s for 3 minutes).
+    private func waitForTrust() {
+        trustTimer?.invalidate()
+        var checks = 0
+        trustTimer = scheduleOnMain(after: 2, repeats: true) { [weak self] timer in
+            checks += 1
+            guard let self else { return timer.invalidate() }
+            if SystemShortcutCapture.isTrusted {
+                Log.shared.info("system shortcuts: Accessibility permission granted", tag: "ui")
+                timer.invalidate()
+                self.updateShortcutCapture()
+            } else if checks >= 90 {
+                timer.invalidate()
+            }
+        }
+    }
+
+    /// ⌃⌥⌘Esc: system shortcuts are the Mac's again, until turned back on in the menu.
+    private func escapeHotkey() {
+        Settings.captureSystemShortcuts = false
+        shortcutCapture.armed = false
+        Log.shared.info("system shortcuts: released by ⌃⌥⌘Esc", tag: "ui")
+        windowController.showNotice("System shortcuts are the Mac's again (Keyboard ▸ Capture System Shortcuts)", seconds: 6)
+    }
+
     @objc func actualSize(_ sender: Any?) { windowController.actualSize(sender) }
     @objc func fitToScreen(_ sender: Any?) { windowController.fitToScreen(sender) }
 
@@ -157,6 +277,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         case #selector(selectPreset(_:)):
             item.state = Preset.builtin.indices.contains(item.tag) && Preset.builtin[item.tag] == Settings.preset ? .on : .off
             return session.state != .stopping
+        case #selector(toggleConnectAutomatically(_:)):
+            item.state = Settings.connectAutomatically ? .on : .off
+            return deviceWatcher != nil
+        case #selector(toggleScreenOff(_:)):
+            item.state = Settings.turnScreenOff ? .on : .off
+            return true
+        case #selector(toggleCaptureSystemShortcuts(_:)):
+            item.state = Settings.captureSystemShortcuts ? .on : .off
+            item.title = "Capture System Shortcuts (⌘Tab, ⌘Space, ⌃Arrows)"
+                + (Settings.captureSystemShortcuts && !SystemShortcutCapture.isTrusted ? ": Allow Phonestra in Accessibility" : "")
+            return true
         case #selector(toggleImageClipboard(_:)):
             item.state = Settings.imageClipboard ? .on : .off
             return true

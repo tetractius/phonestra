@@ -18,6 +18,11 @@ enum SourceFactory {
 
     static var usesDevFiles: Bool { !devFiles.isEmpty }
 
+    #if PHONESTRA_CORE
+    private static let coreLock = NSLock()
+    nonisolated(unsafe) private static var coreSource: CoreStreamSource?
+    #endif
+
     static var hasCore: Bool {
         #if PHONESTRA_CORE
         true
@@ -36,13 +41,31 @@ enum SourceFactory {
         usesDevFiles ? "file (\(devFiles.map(\.lastPathComponent).joined(separator: ", ")))" : (hasCore ? "core" : "none (built without the core)")
     }
 
+    /// The core's device watcher (`adb track-devices`, D-022), calling `onChange` on its own thread
+    /// with every phone list. Nil without the core, with recordings, or if adb can't be found.
+    static func makeDeviceWatcher(onChange: @escaping @Sendable ([PhoneDevice]) -> Void,
+                                  onFailure: @escaping @MainActor (Error) -> Void) -> AnyObject? {
+        guard !usesDevFiles else { return nil }
+        #if PHONESTRA_CORE
+        return CoreDeviceWatcher.start(onChange: onChange, onFailure: onFailure)
+        #else
+        return nil
+        #endif
+    }
+
     /// May block (the core locates adb): call off the main thread.
     static func make() throws -> StreamSource {
         if usesDevFiles {
             return FileStreamSource(files: devFiles)
         }
         #if PHONESTRA_CORE
-        return try CoreStreamSource(stateDir: Log.defaultDirectory, bundleResourcesDir: bundleResourcesDir)
+        // One core per app: the device watcher and the sessions share it.
+        return try coreLock.withLock {
+            if let coreSource { return coreSource }
+            let made = try CoreStreamSource(stateDir: Log.defaultDirectory, bundleResourcesDir: bundleResourcesDir)
+            coreSource = made
+            return made
+        }
         #else
         throw StreamError.failed(message: "This build has no phone core (built with build-app.sh --dev). Set PHONESTRA_DEV_FILE=/path/to/recording.mp4 to play a recording instead.")
         #endif

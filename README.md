@@ -8,10 +8,10 @@ clipboard (text and images) drive it. Works with Samsung DeX.
 
 *Phonestra* = phone + *finestra*, Italian for "window".
 
-> **Status: preview (0.3).** The Mac app shows the phone's DeX desktop live (up to 120 fps over
-> USB), switches presets without losing windows, takes your Mac keyboard and trackpad, and
-> shares the clipboard both ways, text and images. Menu-bar icon and Wi-Fi come next
-> ([roadmap](ROADMAP.md)).
+> **Status: preview (0.4).** The Mac app shows the phone's DeX desktop live (up to 120 fps over
+> USB), switches presets without losing windows, takes your Mac keyboard and trackpad, shares
+> the clipboard both ways (text and images), connects when you plug the phone in, and lives in
+> the menu bar. Wi-Fi comes next ([roadmap](ROADMAP.md)).
 > Measurements are in [FINDINGS.md](FINDINGS.md), design choices in [DECISIONS.md](DECISIONS.md).
 
 ![The phone's DeX desktop at 1920x1200 / 200 dpi with three overlapping windows: Settings, Clock and Calculator](docs/screenshots/desktop.png)
@@ -47,6 +47,13 @@ no drivers, no kernel extensions, no virtual display on the Mac.
   - Images on the clipboard both ways (0.3): Mac screenshots paste into phone apps, and phone
     images paste on the Mac, with location data removed by default. A tiny companion app is
     installed on the phone automatically.
+  - Everyday use (0.4):
+    - connects when you plug the phone in, and has a menu-bar icon;
+    - ⌥Tab (and ⌘Tab) switches phone apps with a panel of their icons, and ⌘Space opens the
+      phone's app drawer (⌘Tab and ⌘Space need the Accessibility permission; ⌃⌥⌘Esc gives them
+      back to the Mac);
+    - the phone's screen is off while connected;
+    - files dropped on the window go to the phone's Download folder.
   - Presets 1920x1200, 1920x1080, 1280x720 and 3840x2160, switched live without losing open
     windows.
   - Connects in about a second.

@@ -8,28 +8,36 @@
 //! 4. launch the server ([`crate::server::launch`]);
 //! 5. start the reader threads (video → pacer → listener; control → clipboard, ACKs, LEDs);
 //! 6. if `options.keyboard`: UHID_CREATE "Phonestra Keyboard" (D-020);
-//! 7. if `options.image_clipboard`: on a background thread, so the video isn't delayed, install or
-//!    update the companion APK, start the phone helper and connect to it (D-021, PROTOCOL.md §8;
-//!    [`crate::helper`]). Then it sets the keyboard's layout on the phone. If that fails, the session
-//!    goes on with the text clipboard only (a warning is logged).
+//! 7. if `options.image_clipboard` or `options.app_info`: on a background thread, so the video
+//!    isn't delayed, install or update the companion APK (image clipboard only), start the phone
+//!    helper and connect to it (D-021, PROTOCOL.md §8; [`crate::helper`]). Then it sets the
+//!    keyboard's layout on the phone. If that fails, the session goes on with the text clipboard
+//!    only and without app icons (a warning is logged).
+//!
+//! Video (Phase 4): with `options.hide_startup_mirror`, the first capture is dropped, because
+//! Android mirrors the phone's own screen onto a new display until DeX draws on it (see
+//! [`SessionOptions::hide_startup_mirror`]). With `options.screen_off`, the phone's screen goes
+//! off once the first frame is delivered (SET_DISPLAY_POWER; scrcpy's CleanUp turns it back on
+//! when the server ends).
 //!
 //! Stop: release held keys and UHID_DESTROY the keyboard, close the sockets (the helper's too),
 //! wait up to 1 s for the server process and the helper, kill them if needed (PROTOCOL.md §4),
 //! restore the journalled settings, and check that the display is gone.
 
+use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, Write};
 use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
-use crate::adb::Adb;
-use crate::control::{ControlMessage, DeviceMessage, read_device_message};
+use crate::adb::{Adb, shell_quote};
+use crate::control::{ControlMessage, DeviceMessage, SCAN_FILE_PATH_MAX_LENGTH, read_device_message};
 use crate::device::{Endpoint, EndpointState};
-use crate::helper::{Helper, ImageSink, image_fingerprint};
+use crate::helper::{AppInfo, Helper, ImageSink, image_fingerprint};
 use crate::input::{KEYBOARD_NAME, KEYBOARD_UHID_ID, KeyEvent, Keyboard, KeyboardConfig, Mouse, MouseButton, PhoneLayout};
 use crate::jitter::Pacer;
 use crate::preset::Preset;
@@ -55,6 +63,23 @@ const DISPLAY_GONE_WAIT: Duration = Duration::from_millis(2500);
 const CODEC_ID_TIMEOUT: Duration = Duration::from_secs(5);
 /// The largest image [`Session::set_clipboard_image`] sends, and the phone sends (D-021).
 pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = crate::helper::MAX_IMAGE_BYTES;
+/// Where [`Session::push_file`] puts files: the phone's Download folder, as scrcpy's file pusher
+/// (`DEFAULT_PUSH_TARGET`, `C/file_pusher.c:12`).
+pub const PUSH_DIR: &str = "/sdcard/Download";
+/// The longest name [`Session::push_file`] gives a file: `PUSH_DIR/<name>` must fit SCAN_FILE's
+/// 256 bytes (`C/control_msg.h:21`), which is also under ext4's 255-byte name limit.
+pub const PUSH_NAME_MAX_BYTES: usize = SCAN_FILE_PATH_MAX_LENGTH - PUSH_DIR.len() - 1;
+/// Side of the square app icons [`Session::windows`] returns, in pixels (48 pt at 2×).
+pub const APP_ICON_PX: u16 = 96;
+/// The startup-mirror gate gives up waiting for DeX's content after this long (and lets the
+/// stream through, with a warning).
+const STARTUP_GATE_TIMEOUT: Duration = Duration::from_secs(3);
+// Startup-mirror gate states (`Inner::gate`).
+const GATE_OPEN: u8 = 0;
+/// Dropping frames; waiting for our display to have content of its own.
+const GATE_WAITING: u8 = 1;
+/// RESET_VIDEO sent: dropping frames until the new capture's VideoConfig.
+const GATE_RESET_SENT: u8 = 2;
 
 #[derive(Debug, Clone)]
 pub struct SessionOptions {
@@ -89,6 +114,26 @@ pub struct SessionOptions {
     /// ways. Needs `Resources::helper` and `Resources::apk`. Default false. The helper also sets
     /// the keyboard's layout on the phone ([`crate::input::PhoneLayout`]).
     pub image_clipboard: bool,
+    /// Phase 4 (D-022): turn the phone's own screen off once the first video frame is delivered
+    /// (SET_DISPLAY_POWER off; [`Session::set_screen_off`] changes it later). `keep_active` keeps
+    /// the phone awake meanwhile (FINDINGS §5). scrcpy's CleanUp turns the screen back on when the
+    /// server ends, also when the computer side dies (`S/CleanUp.java:257-266`; measured: back on
+    /// within 0.4 s of a `kill -9`). Default false.
+    pub screen_off: bool,
+    /// Phase 4: start the phone helper for app labels and icons ([`Session::windows`]) even
+    /// without `image_clipboard`; it then neither watches the phone's clipboard nor needs the
+    /// companion APK. Needs `Resources::helper`. Default false.
+    pub app_info: bool,
+    /// Phase 4 (privacy): don't deliver the first capture. A new display has no content until DeX
+    /// draws on it, and until then Android **mirrors the phone's own screen** onto it (WindowManager
+    /// "Content Recording … mirror content from displayId=0"), because PR #7055's display can't
+    /// be `OWN_CONTENT_ONLY` (D-013). The first one or two frames showed it (measured). With this
+    /// option the session drops frames until `dumpsys display` reports content on our display,
+    /// then asks for a fresh capture (RESET_VIDEO, which reuses the display) and delivers from its
+    /// VideoConfig. The first picture comes ~0.45–0.75 s later than without (measured: 1.37–1.61 s
+    /// after the start instead of 0.85–0.99 s). Only with `desktop_mode` (without it the display
+    /// mirrors the phone by design). Default true.
+    pub hide_startup_mirror: bool,
 }
 
 impl Default for SessionOptions {
@@ -109,8 +154,26 @@ impl Default for SessionOptions {
             keyboard: None,
             clipboard_sync: false,
             image_clipboard: false,
+            screen_off: false,
+            app_info: false,
+            hide_startup_mirror: true,
         }
     }
+}
+
+/// One app window on the session's display, for a visual app switcher (Phase 4, D-022): see
+/// [`Session::windows`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowInfo {
+    /// The window's task id (`am stack list`'s `taskId`, `dumpsys activity`'s `#id`).
+    pub task_id: i32,
+    pub package: String,
+    /// The task's activity, `package/class` (started when the app has no launcher activity).
+    pub component: String,
+    /// The app's name as the phone shows it; the package name while unknown (no helper).
+    pub label: String,
+    /// A [`APP_ICON_PX`]-square PNG, transparent around the icon's shape; empty while unknown.
+    pub icon_png: Vec<u8>,
 }
 
 /// Why a session ended.
@@ -233,6 +296,17 @@ struct Inner {
     helper_thread: OnceLock<ThreadId>,
     /// The phone layout last sent with SET_KEYBOARD_LAYOUT. Its lock also orders those sends.
     layout_sent: Mutex<Option<PhoneLayout>>,
+    // ---- Phase 4 (D-022) ----
+    /// The phone's screen should be off (SessionOptions::screen_off, Session::set_screen_off).
+    screen_off: AtomicBool,
+    /// A SET_DISPLAY_POWER off went out (so an "on" is worth sending).
+    power_off_sent: AtomicBool,
+    /// The first frame was delivered: screen power changes are sent at once from then on.
+    first_frame: AtomicBool,
+    /// Startup-mirror gate: GATE_OPEN, GATE_WAITING or GATE_RESET_SENT.
+    gate: AtomicU8,
+    /// App labels and icons by package, kept for the session (APP_INFO answers).
+    apps: Mutex<HashMap<String, AppInfo>>,
 }
 
 struct InputState {
@@ -348,6 +422,29 @@ impl Session {
         };
         let log_tail = conn.log_tail_handle();
         let crate::server::Connection { scid, video, control, device_name, display_id, process, tunnel, .. } = conn;
+        // Step 7's plan: the helper runs for the image clipboard (with the companion APK) and/or
+        // for app info (without it).
+        let helper_plan: Option<(PathBuf, Option<PathBuf>)> = if options.image_clipboard || options.app_info {
+            let apk = match (options.image_clipboard, &resources.apk) {
+                (true, Some(apk)) => Some(apk.clone()),
+                (true, None) => {
+                    crate::warn!("image clipboard unavailable (text only): the companion APK was not found");
+                    None
+                }
+                (false, _) => None,
+            };
+            match &resources.helper {
+                Some(jar) if apk.is_some() || options.app_info => Some((jar.clone(), apk)),
+                Some(_) => None,
+                None => {
+                    crate::warn!("image clipboard and app icons unavailable: the phone helper jar was not found");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let image_clipboard = helper_plan.as_ref().is_some_and(|(_, apk)| apk.is_some());
         crate::info!("session on {device_id} ({serial}): {device_name}, display {display_id}, {:?}", demuxer.codec());
 
         let inner = Arc::new(Inner {
@@ -380,11 +477,16 @@ impl Session {
             event_lock: Mutex::new(()),
             scid,
             tunnel_host: options.tunnel_host.clone(),
-            image_clipboard: options.image_clipboard,
+            image_clipboard,
             helper: Mutex::new(None),
             helper_setup: Mutex::new(None),
             helper_thread: OnceLock::new(),
             layout_sent: Mutex::new(None),
+            screen_off: AtomicBool::new(options.screen_off),
+            power_off_sent: AtomicBool::new(false),
+            first_frame: AtomicBool::new(false),
+            gate: AtomicU8::new(if options.hide_startup_mirror && options.desktop_mode { GATE_WAITING } else { GATE_OPEN }),
+            apps: Mutex::new(HashMap::new()),
         });
 
         // 5. Threads: video -> pacer -> listener; control -> log.
@@ -420,16 +522,11 @@ impl Session {
             crate::info!("keyboard \"{}\" created ({:?} layout expected on the phone)", crate::input::KEYBOARD_NAME, options.keyboard.map(|k| k.phone_layout));
         }
         // 7. The phone helper (D-021), in the background: the video is already flowing.
-        if options.image_clipboard {
-            match (&resources.helper, &resources.apk) {
-                (Some(jar), Some(apk)) => {
-                    let (inner, jar, apk) = (session.inner.clone(), jar.clone(), apk.clone());
-                    match thread::Builder::new().name("phonestra-helper-setup".into()).spawn(move || helper_setup(inner, jar, apk)) {
-                        Ok(handle) => *lock(&session.inner.helper_setup) = Some(handle),
-                        Err(e) => crate::warn!("image clipboard unavailable (text only): {e}"),
-                    }
-                }
-                _ => crate::warn!("image clipboard unavailable (text only): the helper jar or the companion APK was not found"),
+        if let Some((jar, apk)) = helper_plan {
+            let inner = session.inner.clone();
+            match thread::Builder::new().name("phonestra-helper-setup".into()).spawn(move || helper_setup(inner, jar, apk)) {
+                Ok(handle) => *lock(&session.inner.helper_setup) = Some(handle),
+                Err(e) => crate::warn!("image clipboard and app icons unavailable: {e}"),
             }
         }
         Ok(session)
@@ -571,36 +668,182 @@ impl Session {
     }
 
     /// Bring the window `presses` places behind the front one to the front (wrapping; negative
-    /// = from the back), on a background thread. Front-to-back order comes from the window
-    /// manager (`dumpsys activity activities`, our display's section); `am stack list` gives each
-    /// task's component but is not in z-order. Starting the app's launcher activity brings its
-    /// existing task to the front ("its current task has been brought to the front", measured);
-    /// apps without one get their task's own activity. `am stack move-task` doesn't reorder DeX
-    /// windows (measured).
+    /// = from the back), on a background thread: the "blind" ⌥Tab switcher of the CLI and Linux,
+    /// built on [`Session::windows`]' list and [`Session::activate_window`]'s activation (no
+    /// labels or icons needed).
     fn switch_window(&self, presses: isize) {
-        let (adb, serial, display) = (self.inner.adb.clone(), self.inner.serial.clone(), self.inner.display_id);
+        let inner = self.inner.clone();
         let _ = thread::Builder::new().name("phonestra-switcher".into()).spawn(move || {
-            let script = "dumpsys activity activities | grep -E '^Display #|\\* Task\\{'; echo '#####'; am stack list";
-            let Ok(out) = adb.shell(&serial, script) else { return };
-            let (tasks, stacks) = out.stdout.split_once("#####").unwrap_or((&out.stdout, ""));
-            let windows = windows_front_first(tasks, stacks, display);
+            let windows = match inner.list_windows() {
+                Ok(w) => w,
+                Err(e) => return crate::warn!("switcher: {e}"),
+            };
             if windows.len() < 2 {
                 return;
             }
-            let (package, component) = &windows[presses.rem_euclid(windows.len() as isize) as usize];
-            let launcher = adb
-                .shell(&serial, &format!("cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER {package}"))
-                .ok()
-                .and_then(|o| o.stdout.lines().rev().map(str::trim).find(|l| l.starts_with(package.as_str()) && l.contains('/')).map(str::to_string));
-            let cmd = match &launcher {
-                Some(l) => format!("am start --display {display} -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 -n {l}"),
-                None => format!("am start --display {display} -f 0x10200000 -n {component}"),
-            };
-            match adb.shell(&serial, &cmd) {
-                Ok(_) => crate::debug!("switcher: {package} to the front ({presses} press(es), {} windows)", windows.len()),
+            let w = &windows[presses.rem_euclid(windows.len() as isize) as usize];
+            match inner.activate(&w.package, &w.component) {
+                Ok(()) => crate::debug!("switcher: {} to the front ({presses} press(es), {} windows)", w.package, windows.len()),
                 Err(e) => crate::warn!("switcher: {e}"),
             }
         });
+    }
+
+    // ---- Phase 4: visual app switcher, screen off, files (D-022) ------------------------------
+
+    /// The app windows on this session's display, **front first**, one per app, with the app's
+    /// label and a [`APP_ICON_PX`]-square PNG icon, for a visual app switcher. Blocks (call it
+    /// off the UI thread).
+    ///
+    /// The order comes from the window manager (`dumpsys activity activities`, our display's
+    /// section, which is in z-order) and each task's component from `am stack list` (one adb
+    /// round trip). DeX desks, the home task and the launcher (its desktop overview included)
+    /// are left out. Labels and icons come from the phone helper's APP_INFO (PackageManager as the
+    /// shell user) and are kept for the session, so only apps not seen before cost a helper round
+    /// trip. Without the helper (not started, see [`SessionOptions::app_info`], or still starting
+    /// in the session's first second), labels are the package names and icons are empty; those
+    /// aren't kept, so a later call fills them in.
+    pub fn windows(&self) -> Result<Vec<WindowInfo>> {
+        self.check_running()?;
+        let inner = &self.inner;
+        let raw = inner.list_windows()?;
+        let missing: Vec<String> = {
+            let apps = lock(&inner.apps);
+            let mut missing: Vec<String> = raw.iter().map(|w| w.package.clone()).filter(|p| !apps.contains_key(p)).collect();
+            missing.dedup();
+            missing
+        };
+        if !missing.is_empty()
+            && let Some(helper) = lock(&inner.helper).clone()
+        {
+            let t = Instant::now();
+            match helper.app_info(&missing, APP_ICON_PX, crate::helper::APP_INFO_TIMEOUT) {
+                Ok(infos) => {
+                    crate::debug!("APP_INFO: {} app(s) in {} ms", infos.len(), t.elapsed().as_millis());
+                    let mut apps = lock(&inner.apps);
+                    for info in infos {
+                        apps.insert(info.package.clone(), info);
+                    }
+                }
+                Err(e) => crate::warn!("no app labels and icons from the phone: {e}"),
+            }
+        }
+        let apps = lock(&inner.apps);
+        Ok(raw
+            .into_iter()
+            .map(|w| {
+                let (label, icon_png) = match apps.get(&w.package) {
+                    Some(info) if !info.label.is_empty() => (info.label.clone(), info.icon_png.clone()),
+                    Some(info) => (w.package.clone(), info.icon_png.clone()),
+                    None => (w.package.clone(), Vec::new()),
+                };
+                WindowInfo { task_id: w.task_id, package: w.package, component: w.component, label, icon_png }
+            })
+            .collect())
+    }
+
+    /// Bring `window` (from [`Session::windows`]) to the front. Blocks for one adb round trip.
+    ///
+    /// Starting the app's launcher activity brings its existing task to the front ("its current
+    /// task has been brought to the front", measured); apps without one get their task's own
+    /// activity. `am stack move-task` doesn't reorder DeX windows (measured, FINDINGS §12).
+    pub fn activate_window(&self, window: &WindowInfo) -> Result<()> {
+        self.check_running()?;
+        self.inner.activate(&window.package, &window.component)
+    }
+
+    /// Turn the phone's own screen off (`true`) or back on (`false`) while connected
+    /// (SET_DISPLAY_POWER, `S/control/Controller.java:857-870`). Before the first frame this only
+    /// records the wish ([`SessionOptions::screen_off`]). "On" is sent only after an "off".
+    /// Cheap (one control message).
+    ///
+    /// The server cuts the panel's power below Android's power manager, which still sees the
+    /// screen as on: the phone stays awake (`keep_active`) and DeX keeps its frame rate (measured:
+    /// 60 fps steady; SurfaceFlinger's `powerMode=OFF`, power manager `Awake`). From the source
+    /// (not tried): for a new display the server doesn't re-apply "off" after a power key
+    /// (`S/control/Controller.java:863`), so the phone's power button acts as Android's normal
+    /// "screen off": the first press puts the phone to sleep (the dark screen stays dark, the
+    /// stream stops until it is woken), the next one wakes it with the screen on. The touch screen
+    /// presumably stays live while dark (Android still sees the screen as on; not tried).
+    pub fn set_screen_off(&self, off: bool) -> Result<()> {
+        self.check_running()?;
+        self.inner.screen_off.store(off, Ordering::SeqCst);
+        if self.inner.first_frame.load(Ordering::SeqCst) {
+            self.inner.apply_screen_power()?;
+        }
+        Ok(())
+    }
+
+    /// Copy a local file to the phone's Download folder ([`PUSH_DIR`]) and have the media scanner
+    /// index it, so it shows in Gallery and My Files. Returns the name it got on the phone.
+    /// **Blocks** for the whole transfer (call it on a background thread). Measured over USB:
+    /// ~0.25 s for a small file (three adb round trips), 50 MB in 0.44 s.
+    ///
+    /// Nothing is overwritten: a name already in the folder (compared without case, as the
+    /// phone's storage does) gets " (2)", " (3)", … before its extension. The name is reserved
+    /// atomically on the phone first (an exclusive create), so concurrent pushes never collide.
+    /// Characters the phone's storage refuses (`" * : < > ? \ |` and control characters) become
+    /// `_`, and very long names are shortened so the path fits SCAN_FILE (`C/control_msg.h:21`).
+    /// Then `adb push`, then SCAN_FILE (`C/control_msg.c:192-196`): without it the MediaStore row
+    /// stays unscanned (no size or dimensions; measured). A failed push removes the reserved name
+    /// again. Folders are refused.
+    pub fn push_file(&self, local: &Path) -> Result<String> {
+        self.check_running()?;
+        let inner = &self.inner;
+        let meta = std::fs::metadata(local)?;
+        if !meta.is_file() {
+            return Err(Error::InvalidArgument(format!("{} is not a file (folders can't be sent to the phone)", local.display())));
+        }
+        let Some(name) = local.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            return Err(Error::InvalidArgument(format!("{} has no file name", local.display())));
+        };
+        let t = Instant::now();
+        let listing = inner.adb.shell(&inner.serial, &format!("mkdir -p {PUSH_DIR} && ls -1A {PUSH_DIR}"))?.stdout;
+        let mut taken: HashSet<String> = listing.lines().map(str::to_lowercase).collect();
+        let mut reserved = None;
+        for _ in 0..8 {
+            let candidate = unique_push_name(&name, |c| taken.contains(&c.to_lowercase()));
+            let remote = format!("{PUSH_DIR}/{candidate}");
+            // `set -C` (noclobber): the redirection fails if the file exists (O_EXCL).
+            match inner.adb.shell(&inner.serial, &format!("set -C; : > {}", shell_quote(&remote))) {
+                Ok(_) => {
+                    reserved = Some((candidate, remote));
+                    break;
+                }
+                Err(e) if e.to_string().contains("File exists") => {
+                    crate::debug!("push: a file took that name meanwhile; trying the next one");
+                    taken.insert(candidate.to_lowercase());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let Some((remote_name, remote)) = reserved else {
+            return Err(Error::InvalidArgument(format!("could not reserve a name in {PUSH_DIR} on the phone")));
+        };
+        let local_text = local.to_string_lossy();
+        if let Err(e) = inner.adb.run(&["-s", &inner.serial, "push", &local_text, &remote], push_timeout(meta.len())) {
+            if let Err(rm) = inner.adb.shell(&inner.serial, &format!("rm -f {}", shell_quote(&remote))) {
+                crate::warn!("could not remove the unfinished file on the phone: {rm}");
+            }
+            return Err(e);
+        }
+        let pushed_ms = t.elapsed().as_millis();
+        // The media scanner (ACTION_MEDIA_SCANNER_SCAN_FILE, `S/control/Controller.java:884-892`).
+        if let Err(e) = self.send_control(ControlMessage::ScanFile { path: remote.clone() }) {
+            crate::warn!("the file is on the phone but could not be indexed for Gallery/My Files: {e}");
+        }
+        crate::info!("pushed {} bytes to the phone's Download folder in {pushed_ms} ms", meta.len());
+        Ok(remote_name)
+    }
+
+    /// Forget a pending lone-⌘ tap (see [`Keyboard::cancel_command_tap`]): call it when the host
+    /// used the ⌘ now held for something it handles itself, such as ⌘Tab in its own switcher, so
+    /// the ⌘ key-up doesn't open the DeX app drawer. Sends nothing; does nothing without a
+    /// keyboard.
+    pub fn cancel_command_tap(&self) {
+        if let Some(k) = lock(&self.inner.input).keyboard.as_mut() {
+            k.cancel_command_tap();
+        }
     }
 
     /// Remove the launcher's `RecentsActivity` (the desktop overview) from our display, after
@@ -970,6 +1213,9 @@ impl Inner {
 
     /// CLIP_IMAGE from the helper (its reader thread).
     fn on_phone_image(&self, mime: String, data: Vec<u8>) {
+        if !self.image_clipboard {
+            return; // a helper started for app info only doesn't send any
+        }
         if !self.clipboard.on_phone_image(image_fingerprint(&data)) {
             crate::debug!("phone clipboard image is the one last exchanged (echo or repeat); not forwarded");
             return;
@@ -978,6 +1224,44 @@ impl Inner {
         if !self.ended.load(Ordering::SeqCst) {
             self.listener.on_event(SessionEvent::ClipboardImage { mime, data });
         }
+    }
+
+    /// The app windows on our display, front first (one `adb shell`; see [`Session::windows`]).
+    fn list_windows(&self) -> Result<Vec<RawWindow>> {
+        let script = "dumpsys activity activities | grep -E '^Display #|\\* Task\\{'; echo '#####'; am stack list";
+        let out = self.adb.shell(&self.serial, script)?;
+        let (tasks, stacks) = out.stdout.split_once("#####").unwrap_or((&out.stdout, ""));
+        Ok(windows_front_first(tasks, stacks, self.display_id))
+    }
+
+    /// Bring `package`'s window to the front on our display (one `adb shell`): start its launcher
+    /// activity (which brings the existing task forward), or `component` if it has none.
+    fn activate(&self, package: &str, component: &str) -> Result<()> {
+        if package.is_empty() || !package.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_') {
+            return Err(Error::InvalidArgument(format!("{package:?} is not a package name")));
+        }
+        let display = self.display_id;
+        let script = format!(
+            "l=$(cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER {package} 2>/dev/null | tail -n 1); \
+             case \"$l\" in {package}/*) am start --display {display} -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 -n \"$l\";; \
+             *) am start --display {display} -f 0x10200000 -n {};; esac",
+            shell_quote(component)
+        );
+        self.adb.shell(&self.serial, &script)?;
+        Ok(())
+    }
+
+    /// Send SET_DISPLAY_POWER for the wanted screen state: "off" whenever it is wanted, "on" only
+    /// after an "off" went out.
+    fn apply_screen_power(&self) -> Result<()> {
+        let off = self.screen_off.load(Ordering::SeqCst);
+        if !off && !self.power_off_sent.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.write_messages(&[ControlMessage::SetDisplayPower { on: !off }])?;
+        self.power_off_sent.store(off, Ordering::SeqCst);
+        crate::info!("phone screen turned {}", if off { "off" } else { "on" });
+        Ok(())
     }
 
     /// SET_KEYBOARD_LAYOUT for the keyboard's current phone layout, if the helper runs and that
@@ -1000,8 +1284,9 @@ impl Inner {
     }
 }
 
-/// Session step 7 (background thread): start the helper, then hand it to the session.
-fn helper_setup(inner: Arc<Inner>, jar: PathBuf, apk: PathBuf) {
+/// Session step 7 (background thread): start the helper, then hand it to the session. `apk`:
+/// with the image clipboard (companion APK, clipboard watching); `None`: app info only.
+fn helper_setup(inner: Arc<Inner>, jar: PathBuf, apk: Option<PathBuf>) {
     let weak = Arc::downgrade(&inner);
     let on_image: ImageSink = Box::new(move |mime, data| {
         if let Some(inner) = weak.upgrade() {
@@ -1012,11 +1297,11 @@ fn helper_setup(inner: Arc<Inner>, jar: PathBuf, apk: PathBuf) {
         }
     });
     let cancelled = || inner.stopping.load(Ordering::SeqCst) || inner.ended.load(Ordering::SeqCst);
-    let helper = match Helper::start(&inner.adb, &inner.serial, &jar, &apk, inner.scid, inner.tunnel_host.as_deref(), &cancelled, on_image) {
+    let helper = match Helper::start(&inner.adb, &inner.serial, &jar, apk.as_deref(), inner.scid, inner.tunnel_host.as_deref(), &cancelled, on_image) {
         Ok(h) => Arc::new(h),
         Err(e) => {
             if !cancelled() {
-                crate::warn!("image clipboard unavailable (text only): {e}");
+                crate::warn!("phone helper unavailable (no image clipboard, no app icons): {e}");
             }
             return;
         }
@@ -1117,6 +1402,9 @@ fn video_thread(inner: Arc<Inner>, mut demuxer: Demuxer<BufReader<TcpStream>>, j
             })
         }),
     );
+    let started = Instant::now();
+    let mut gate_thread = false;
+    let mut dropped = 0u32;
     let reason = loop {
         match demuxer.next() {
             Ok(Some(event)) => {
@@ -1124,6 +1412,32 @@ fn video_thread(inner: Arc<Inner>, mut demuxer: Demuxer<BufReader<TcpStream>>, j
                     crate::info!("video config {}x{} ({} parameter sets)", c.width, c.height, c.parameter_sets.len());
                     // Input positions use this size from now on (PROTOCOL.md §6.3).
                     inner.video_size.store(u64::from(c.width) << 32 | u64::from(c.height), Ordering::SeqCst);
+                    // The startup-mirror gate (SessionOptions::hide_startup_mirror).
+                    match inner.gate.load(Ordering::SeqCst) {
+                        GATE_WAITING if !gate_thread => {
+                            gate_thread = true;
+                            let gate_inner = inner.clone();
+                            if let Err(e) = thread::Builder::new().name("phonestra-gate".into()).spawn(move || startup_gate(gate_inner)) {
+                                crate::warn!("startup gate: {e}; showing the stream as it comes");
+                                inner.gate.store(GATE_OPEN, Ordering::SeqCst);
+                            }
+                        }
+                        GATE_RESET_SENT => {
+                            inner.gate.store(GATE_OPEN, Ordering::SeqCst);
+                            crate::info!("startup mirror hidden: {dropped} frame(s) dropped; first picture {} ms after the stream started", started.elapsed().as_millis());
+                        }
+                        _ => {}
+                    }
+                }
+                if inner.gate.load(Ordering::SeqCst) != GATE_OPEN {
+                    dropped += u32::from(matches!(event, VideoEvent::Frame(_)));
+                    continue;
+                }
+                if matches!(event, VideoEvent::Frame(_))
+                    && !inner.first_frame.swap(true, Ordering::SeqCst)
+                    && let Err(e) = inner.apply_screen_power()
+                {
+                    crate::warn!("could not turn the phone's screen off: {e}");
                 }
                 pacer.push(event);
             }
@@ -1141,6 +1455,90 @@ fn video_thread(inner: Arc<Inner>, mut demuxer: Demuxer<BufReader<TcpStream>>, j
         }
     }
     inner.emit_ended(reason);
+}
+
+/// The startup-mirror gate's thread (SessionOptions::hide_startup_mirror): wait until our
+/// display has content of its own, then ask for a fresh capture. The video thread drops
+/// everything until that capture's VideoConfig.
+fn startup_gate(inner: Arc<Inner>) {
+    let t = Instant::now();
+    let command = "dumpsys display | grep -E '^  Display [0-9]+:|^    mHasContent='";
+    let mut polls = 0;
+    loop {
+        if inner.stopping.load(Ordering::SeqCst) || inner.ended.load(Ordering::SeqCst) {
+            return;
+        }
+        polls += 1;
+        match inner.adb.shell(&inner.serial, command) {
+            Ok(out) if display_has_content(&out.stdout, inner.display_id) == Some(true) => break,
+            Ok(_) => {}
+            Err(e) => crate::debug!("startup gate: {e}"),
+        }
+        if t.elapsed() >= STARTUP_GATE_TIMEOUT {
+            crate::warn!("display {} still has no content after {} s; showing the stream anyway", inner.display_id, STARTUP_GATE_TIMEOUT.as_secs());
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    crate::debug!("startup gate: display {} has content after {} ms ({polls} poll(s)); asking for a fresh capture", inner.display_id, t.elapsed().as_millis());
+    inner.gate.store(GATE_RESET_SENT, Ordering::SeqCst);
+    if let Err(e) = inner.write_messages(&[ControlMessage::ResetVideo]) {
+        crate::debug!("startup gate: RESET_VIDEO: {e}");
+        inner.gate.store(GATE_OPEN, Ordering::SeqCst);
+    }
+}
+
+/// Parse `dumpsys display`'s logical displays (`  Display <id>:` then `    mHasContent=<bool>`):
+/// whether `display` has content of its own; `None` if it isn't listed.
+fn display_has_content(dump: &str, display: u32) -> Option<bool> {
+    let header = format!("  Display {display}:");
+    let mut inside = false;
+    for line in dump.lines() {
+        if line.starts_with("  Display ") {
+            inside = line.trim_end() == header;
+        } else if inside && let Some(v) = line.trim().strip_prefix("mHasContent=") {
+            return Some(v.trim() == "true");
+        }
+    }
+    None
+}
+
+/// `adb push` time limit: 30 s plus 1 s per MB (a 1 MB/s floor; USB does ~110 MB/s, measured).
+fn push_timeout(bytes: u64) -> Duration {
+    Duration::from_secs(30 + bytes / 1_000_000)
+}
+
+/// Characters the phone's shared storage refuses in names ("Operation not permitted", measured on
+/// One UI 9: Android's FAT rules, `FileUtils.isValidFatFilenameChar`), besides control characters.
+const PUSH_NAME_INVALID: &[char] = &['"', '*', '/', ':', '<', '>', '?', '\\', '|'];
+
+/// A file name for the phone's Download folder that `taken` doesn't know: `name` itself, else
+/// `stem (2).ext`, `stem (3).ext`, … Characters the phone refuses become `_` (as Android's own
+/// `buildValidFatFilename` does); the stem is shortened (on a character boundary) so the name stays
+/// within [`PUSH_NAME_MAX_BYTES`].
+fn unique_push_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    let clean: String = name.chars().map(|c| if c.is_control() || PUSH_NAME_INVALID.contains(&c) { '_' } else { c }).collect();
+    // Trailing dots go too: MediaProvider records "name." as "name" (measured: the row then
+    // outlives the file).
+    let clean = match clean.trim().trim_end_matches(['.', ' ']) {
+        "" => "file".to_string(),
+        t => t.to_string(),
+    };
+    // The extension: from the last dot, unless the name starts with it (".profile") or it is long.
+    let (stem, ext) = match clean.rfind('.') {
+        Some(i) if i > 0 && clean.len() - i <= 16 => clean.split_at(i),
+        _ => (clean.as_str(), ""),
+    };
+    let numbered = |n: u32| {
+        let suffix = if n < 2 { String::new() } else { format!(" ({n})") };
+        let room = PUSH_NAME_MAX_BYTES - suffix.len() - ext.len();
+        let mut end = stem.len().min(room);
+        while !stem.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}{suffix}{ext}", &stem[..end])
+    };
+    (1..).map(numbered).find(|c| !taken(c)).expect("some number is free")
 }
 
 fn control_thread(inner: Arc<Inner>, mut control: BufReader<TcpStream>) {
@@ -1558,11 +1956,19 @@ const AKEYCODE_APP_SWITCH: u32 = 187;
 const AKEY_EVENT_ACTION_DOWN: u8 = 0;
 const AKEY_EVENT_ACTION_UP: u8 = 1;
 
-/// The windows on `display`, front first, one per app: `(package, component)`.
+/// A window from [`windows_front_first`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RawWindow {
+    task_id: i32,
+    package: String,
+    component: String,
+}
+
+/// The windows on `display`, front first, one per app.
 /// `tasks`: the `Display #…` and `* Task{…}` lines of `dumpsys activity activities` (z-order,
 /// front first). `stacks`: `am stack list`, which maps task ids to components. Skips tasks with
 /// no component (DeX desks), home tasks and the launcher (its recents screen included).
-fn windows_front_first(tasks: &str, stacks: &str, display: u32) -> Vec<(String, String)> {
+fn windows_front_first(tasks: &str, stacks: &str, display: u32) -> Vec<RawWindow> {
     let mut component_of = std::collections::HashMap::new();
     for line in stacks.lines() {
         if let Some(rest) = line.trim_start().strip_prefix("taskId=")
@@ -1574,7 +1980,7 @@ fn windows_front_first(tasks: &str, stacks: &str, display: u32) -> Vec<(String, 
     }
     let header = format!("Display #{display} ");
     let mut on_display = false;
-    let mut out: Vec<(String, String)> = Vec::new();
+    let mut out: Vec<RawWindow> = Vec::new();
     for line in tasks.lines() {
         if line.starts_with("Display #") {
             on_display = line.starts_with(&header);
@@ -1586,17 +1992,19 @@ fn windows_front_first(tasks: &str, stacks: &str, display: u32) -> Vec<(String, 
         let Some(id) = line.split_whitespace().find_map(|w| w.strip_prefix('#')) else { continue };
         let Some(component) = component_of.get(id) else { continue };
         let Some((package, _)) = component.split_once('/') else { continue };
-        if package == "com.sec.android.app.launcher" || out.iter().any(|(p, _)| p == package) {
+        let Ok(task_id) = id.parse::<i32>() else { continue };
+        if package == "com.sec.android.app.launcher" || out.iter().any(|w| w.package == package) {
             continue;
         }
-        out.push((package.to_string(), component.clone()));
+        out.push(RawWindow { task_id, package: package.to_string(), component: component.clone() });
     }
     out
 }
 
 #[cfg(test)]
 mod switcher_tests {
-    use super::windows_front_first;
+    use super::{RawWindow, display_has_content, push_timeout, unique_push_name, windows_front_first, PUSH_NAME_MAX_BYTES};
+    use std::time::Duration;
 
     #[test]
     fn front_first_from_the_window_manager_with_components_from_stack_list() {
@@ -1605,9 +2013,68 @@ Display #36 (activities from top to bottom):\n  * Task{b #1079 name=Desk type=un
         let stacks = "RootTask id=1079 bounds=[0,0][1920,1200] displayId=36 userId=0\n  taskId=1081: com.sec.android.app.sbrowser/.SBrowserMainActivity bounds=[1,2][3,4] userId=0\n  taskId=1085: com.sec.android.app.myfiles/.ui.MainActivity bounds=[1,2][3,4] userId=0\n  taskId=1060: com.sec.android.app.launcher/com.android.quickstep.RecentsActivity userId=0\n  taskId=802: com.other/.Main userId=0\n";
         let w = windows_front_first(tasks, stacks, 36);
         assert_eq!(w, vec![
-            ("com.sec.android.app.myfiles".to_string(), "com.sec.android.app.myfiles/.ui.MainActivity".to_string()),
-            ("com.sec.android.app.sbrowser".to_string(), "com.sec.android.app.sbrowser/.SBrowserMainActivity".to_string()),
+            RawWindow { task_id: 1085, package: "com.sec.android.app.myfiles".into(), component: "com.sec.android.app.myfiles/.ui.MainActivity".into() },
+            RawWindow { task_id: 1081, package: "com.sec.android.app.sbrowser".into(), component: "com.sec.android.app.sbrowser/.SBrowserMainActivity".into() },
         ]);
         assert!(windows_front_first(tasks, stacks, 5).is_empty());
+    }
+
+    #[test]
+    fn one_entry_per_app_front_most_task_wins() {
+        let tasks = "Display #7 (activities from top to bottom):\n  * Task{a #20 type=standard U=0}\n  * Task{b #21 type=standard U=0}\n  * Task{c #22 type=standard U=0}\n";
+        let stacks = "  taskId=20: com.a/.Second\n  taskId=21: com.b/.Main\n  taskId=22: com.a/.Main\n";
+        let w = windows_front_first(tasks, stacks, 7);
+        assert_eq!(w.iter().map(|w| (w.task_id, w.component.as_str())).collect::<Vec<_>>(), vec![(20, "com.a/.Second"), (21, "com.b/.Main")]);
+    }
+
+    #[test]
+    fn display_content_from_dumpsys_display() {
+        // `dumpsys display | grep -E '^  Display [0-9]+:|^    mHasContent='` on One UI 9.
+        let dump = "  Display 0:\n    mHasContent=true\n  Display 71:\n    mHasContent=false\n  Display 710:\n    mHasContent=true\n";
+        assert_eq!(display_has_content(dump, 0), Some(true));
+        assert_eq!(display_has_content(dump, 71), Some(false));
+        assert_eq!(display_has_content(dump, 710), Some(true));
+        assert_eq!(display_has_content(dump, 7), None);
+        assert_eq!(display_has_content("", 71), None);
+    }
+
+    #[test]
+    fn push_names_never_reuse_a_taken_name() {
+        let taken = |list: &'static [&'static str]| move |c: &str| list.iter().any(|t| t.eq_ignore_ascii_case(c));
+        assert_eq!(unique_push_name("photo.png", taken(&[])), "photo.png");
+        assert_eq!(unique_push_name("photo.png", taken(&["photo.png"])), "photo (2).png");
+        assert_eq!(unique_push_name("Photo.PNG", taken(&["photo.png", "photo (2).png"])), "Photo (3).PNG", "case-insensitive, like the phone");
+        assert_eq!(unique_push_name("archive.tar.gz", taken(&["archive.tar.gz"])), "archive.tar (2).gz");
+        assert_eq!(unique_push_name("README", taken(&["readme"])), "README (2)");
+        assert_eq!(unique_push_name(".profile", taken(&[".profile"])), ".profile (2)");
+        assert_eq!(unique_push_name("a\tb\n.txt", taken(&[])), "a_b_.txt");
+        // Refused by the phone's storage (measured): " * : < > ? \ |
+        assert_eq!(unique_push_name("a\"b*c:d<e>f?g\\h|i.txt", taken(&[])), "a_b_c_d_e_f_g_h_i.txt");
+        assert_eq!(unique_push_name("#%&'é😀~[+, ok.txt", taken(&[])), "#%&'é😀~[+, ok.txt", "accepted as they are");
+        assert_eq!(unique_push_name("  ", taken(&[])), "file");
+        assert_eq!(unique_push_name("..", taken(&["file"])), "file (2)");
+        assert_eq!(unique_push_name("notes. . ", taken(&[])), "notes");
+        assert_eq!(unique_push_name("Screenshot 2026-12-12 at 10.00.00.png", taken(&[])), "Screenshot 2026-12-12 at 10.00.00.png");
+        // A long extension-like tail is part of the name.
+        assert_eq!(unique_push_name("x.thisisnotanextension", taken(&["x.thisisnotanextension"])), "x.thisisnotanextension (2)");
+    }
+
+    #[test]
+    fn long_push_names_fit_scan_file() {
+        assert_eq!(PUSH_NAME_MAX_BYTES, 239, "256 - \"/sdcard/Download/\"");
+        let long = format!("{}.jpg", "é".repeat(200)); // 404 bytes
+        let n = unique_push_name(&long, |_| false);
+        assert!(n.len() <= PUSH_NAME_MAX_BYTES && n.ends_with(".jpg"), "{} bytes", n.len());
+        assert_eq!(n.len(), 238, "235 bytes of room for the stem, cut on a character boundary");
+        let first = n.clone();
+        let n2 = unique_push_name(&long, |c| c == first);
+        assert!(n2.ends_with(" (2).jpg") && n2.len() <= PUSH_NAME_MAX_BYTES, "{n2}");
+        assert!(format!("/sdcard/Download/{n2}").len() <= crate::control::SCAN_FILE_PATH_MAX_LENGTH);
+    }
+
+    #[test]
+    fn push_timeout_scales_with_size() {
+        assert_eq!(push_timeout(0), Duration::from_secs(30));
+        assert_eq!(push_timeout(2_000_000_000), Duration::from_secs(2030));
     }
 }

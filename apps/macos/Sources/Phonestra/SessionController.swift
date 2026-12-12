@@ -10,7 +10,11 @@ final class SessionController {
         case idle, connecting, streaming, stopping
     }
 
-    private(set) var state: State = .idle
+    private(set) var state: State = .idle {
+        didSet { if state != oldValue { onStateChange?() } }
+    }
+    /// State, device or frame-rate changes (the menu-bar icon, the shortcut capture).
+    var onStateChange: (() -> Void)?
     private let renderer: VideoRenderer
     private let window: MainWindowController
     private let makeSource: () throws -> StreamSource
@@ -41,6 +45,9 @@ final class SessionController {
         self.window = window
         self.makeSource = makeSource
         window.videoInput = input
+        input.switcherUI = window
+        window.onSwitcherChoice = { [weak self] index in self?.input.chooseWindow(at: index) }
+        window.onDropFiles = { [weak self] urls in self?.pushFiles(urls) }
         renderer.onNeedsKeyFrame = { [weak self] in
             onMainRunLoop {
                 guard let self, self.state == .streaming, let source = self.source else { return }
@@ -178,10 +185,13 @@ final class SessionController {
         case .connected(let name, let displayId):
             Log.shared.info("connected to \(name), display \(displayId)", tag: "session")
             window.setDeviceName(name)
+            deviceName = name
+            onStateChange?()
         case .config(let codec, let width, let height):
             guard state == .connecting || state == .streaming else { return }
             window.setVideoSize(width: width, height: height)
             window.showVideo()
+            videoSize = (width, height)
             Log.shared.info("window follows video \(codec.rawValue) \(width)×\(height)", tag: "ui")
         case .configFailed(let message):
             Log.shared.error("config rejected: \(message)", tag: "video")
@@ -234,6 +244,9 @@ final class SessionController {
     }
 
     private func sessionEnded() {
+        deviceName = nil
+        videoSize = nil
+        fps = nil
         state = .idle
         cancelRequested = false
         input.detach()
@@ -249,6 +262,116 @@ final class SessionController {
         let waiters = stopWaiters
         stopWaiters = []
         waiters.forEach { $0() }
+    }
+
+    // MARK: - Phones (D-022)
+
+    private var autoConnect = AutoConnect()
+    private(set) var deviceSummary: AutoConnect.Summary = .noPhone
+    private var deviceName: String?
+    private var videoSize: (width: Int, height: Int)?
+    private var fps: Double?
+
+    /// The core's device watcher reported (plug-in, unplug, authorisation).
+    func devicesChanged(_ devices: [PhoneDevice]) {
+        let (becameReady, summary) = autoConnect.update(devices)
+        let changed = summary != deviceSummary
+        deviceSummary = summary
+        if changed || becameReady {
+            Log.shared.info("phones: \(devices.isEmpty ? "none" : devices.map { "\($0.model ?? "unknown model") (\($0.state))" }.joined(separator: ", "))", tag: "session")
+        }
+        onStateChange?()
+        guard state == .idle else { return }
+        if becameReady, Settings.connectAutomatically {
+            connect(userInitiated: false)
+            return
+        }
+        guard changed else { return }
+        switch summary {
+        case .noPhone: window.showMessage(MainWindowController.connectHint)
+        case .unauthorized: window.showMessage("Tap Allow on the phone's “Allow USB debugging?” prompt.")
+        case .offline: window.showMessage("The phone is connected but not answering yet.\nUnlock it, or unplug and plug it in again.")
+        case .ready(let name): window.showMessage("\(name) is ready.")
+        }
+    }
+
+    /// One line for the menu-bar menu.
+    var statusLine: String {
+        switch state {
+        case .streaming:
+            var line = "Connected to \(deviceName ?? "the phone")"
+            if let videoSize { line += " · \(videoSize.width)×\(videoSize.height)" }
+            if let fps { line += String(format: " · %.0f fps", fps) }
+            return line
+        case .connecting: return "Connecting…"
+        case .stopping: return "Disconnecting…"
+        case .idle:
+            switch deviceSummary {
+            case .noPhone: return "No phone connected"
+            case .unauthorized: return "Allow USB debugging on the phone"
+            case .offline: return "The phone isn't answering"
+            case .ready(let name): return "\(name) ready"
+            }
+        }
+    }
+
+    var phoneAvailable: Bool {
+        if case .ready = deviceSummary { return true }
+        return false
+    }
+
+    /// Phone screen off while connected: saved; a running session follows at once.
+    func setScreenOff(_ on: Bool) {
+        Settings.turnScreenOff = on
+        Log.shared.info("phone screen off while connected: \(on ? "on" : "off")", tag: "session")
+        guard state == .streaming, let source else { return }
+        DispatchQueue.global(qos: .userInitiated).async { source.setScreenOff(on) }
+    }
+
+    // MARK: - Files (drag and drop, D-022)
+
+    private let pushQueue = DispatchQueue(label: "io.filtri.phonestra.push")
+
+    /// Copies dropped files to the phone's Download folder, one after the other.
+    func pushFiles(_ urls: [URL]) {
+        guard state == .streaming, let source else { return }
+        let files = urls.filter { (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }
+        let skipped = urls.count - files.count
+        if skipped > 0 { Log.shared.info("drop: \(skipped) folder(s) or special file(s) skipped", tag: "session") }
+        guard !files.isEmpty else {
+            window.showNotice("Only files can be copied to the phone, not folders.")
+            return
+        }
+        let total = files.count
+        window.showNotice(total == 1 ? "Copying “\(files[0].lastPathComponent)” to the phone…" : "Copying \(total) files to the phone…", seconds: 3600)
+        pushQueue.async {
+            var copied: [String] = []
+            var failed: [(String, String)] = []
+            for (i, url) in files.enumerated() {
+                if total > 1 {
+                    onMainRunLoop { self.window.showNotice("Copying \(i + 1) of \(total) to the phone…", seconds: 3600) }
+                }
+                let started = ProcessInfo.processInfo.systemUptime
+                do {
+                    let name = try source.pushFile(url)
+                    copied.append(name)
+                    let ms = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
+                    Log.shared.info("drop: copied a file to Download/\(name) in \(ms) ms", tag: "session")
+                } catch {
+                    failed.append((url.lastPathComponent, (error as? StreamError)?.message ?? error.localizedDescription))
+                    Log.shared.error("drop: copying failed: \(error)", tag: "session")
+                }
+            }
+            onMainRunLoop {
+                if failed.isEmpty {
+                    self.window.showNotice(copied.count == 1 ? "Copied “\(copied[0])” to Download" : "Copied \(copied.count) files to Download")
+                } else {
+                    self.window.showNotice("Copied \(copied.count) of \(total) files")
+                    let detail = failed.map { "\($0.0): \($0.1)" }.joined(separator: "\n")
+                    ErrorAlert.present(StreamError.failed(message: detail), title: "Couldn't copy to the phone", window: self.window.window, retry: nil)
+                }
+            }
+        }
     }
 
     // MARK: - Stats
@@ -273,6 +396,7 @@ final class SessionController {
         let now = ProcessInfo.processInfo.systemUptime
         if let rates = subtitleSampler.sample(renderer.snapshot(), at: now) {
             window.setSubtitle(WindowTitle.fps(rates.fps))
+            fps = rates.fps
         }
         ticks += 1
         guard ticks % Self.statsLogInterval == 0 else { return }

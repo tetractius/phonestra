@@ -48,7 +48,7 @@ final class CoreStreamSource: StreamSource, @unchecked Sendable {
         }
         let options = FfiSessionOptions(preset: FfiPreset(preset), codec: .h265, bitRate: 8_000_000, maxFps: 0, jitterBufferMs: 0,
                                         keyboard: FfiKeyboardConfig(input.keyboard), clipboardSync: input.clipboardSync,
-                                        imageClipboard: input.imageClipboard)
+                                        imageClipboard: input.imageClipboard, screenOff: input.screenOff, appInfo: true)
         do {
             let session = try core.startSession(deviceId: device.id, options: options, listener: ListenerAdapter(listener))
             lock.withLock { self.session = session }
@@ -103,6 +103,49 @@ final class CoreStreamSource: StreamSource, @unchecked Sendable {
         send("keyboard config") { try $0.setKeyboardConfig(config: FfiKeyboardConfig(config)) }
     }
 
+    // MARK: Phase 4 (D-022)
+
+    func windows() throws -> [PhoneWindow] {
+        guard let session = lock.withLock({ session }) else { return [] }
+        do {
+            return try session.windows().map {
+                PhoneWindow(taskId: $0.taskId, package: $0.package, component: $0.component, label: $0.label, icon: $0.iconPng)
+            }
+        } catch {
+            throw StreamError(core: error)
+        }
+    }
+
+    /// Not on the input queue: an adb round trip (~130 ms) mustn't hold up the keys behind it.
+    func activateWindow(_ window: PhoneWindow) {
+        guard let session = lock.withLock({ session }) else { return }
+        let info = FfiWindowInfo(taskId: window.taskId, package: window.package, component: window.component,
+                                 label: window.label, iconPng: window.icon)
+        DispatchQueue.global(qos: .userInteractive).async {
+            do { try session.activateWindow(window: info) } catch { Log.shared.warn("activate window: \(error)", tag: "core") }
+        }
+    }
+
+    /// On the input queue: it must reach the core before ⌘'s key-up.
+    func cancelCommandTap() {
+        send("cancel ⌘ tap") { $0.cancelCommandTap() }
+    }
+
+    func pushFile(_ url: URL) throws -> String {
+        guard let session = lock.withLock({ session }) else { throw StreamError.failed(message: "Not connected.") }
+        do { return try session.pushFile(path: url.path) } catch { throw StreamError(core: error) }
+    }
+
+    func setScreenOff(_ on: Bool) {
+        guard let session = lock.withLock({ session }) else { return }
+        do { try session.setScreenOff(off: on) } catch { Log.shared.warn("screen off: \(error)", tag: "core") }
+    }
+
+    /// The core's device watcher (`adb track-devices`), on the same core.
+    func watchDevices(_ onChange: @escaping @Sendable ([PhoneDevice]) -> Void) throws -> FfiDeviceWatcher {
+        do { return try core.watchDevices(listener: DeviceListenerAdapter(onChange)) } catch { throw StreamError(core: error) }
+    }
+
     /// Runs `call` on the input queue against the current session; nothing when none runs.
     private func send(_ what: String, _ call: @escaping (FfiSession) throws -> Void) {
         guard let session = lock.withLock({ session }) else { return }
@@ -124,6 +167,65 @@ final class CoreStreamSource: StreamSource, @unchecked Sendable {
             return self.session
         }
         session?.stop()
+    }
+}
+
+/// The phone list, as the app sees it: one entry per phone; USB-ready counts as ready (plug in →
+/// connected), Wi-Fi alone doesn't connect by itself (Phase 4b).
+private final class DeviceListenerAdapter: DeviceListener, @unchecked Sendable {
+    private let onChange: @Sendable ([PhoneDevice]) -> Void
+
+    init(_ onChange: @escaping @Sendable ([PhoneDevice]) -> Void) { self.onChange = onChange }
+
+    func onDevices(devices: [FfiDevice]) {
+        onChange(devices.map { device in
+            let states = device.endpoints.map { ($0.transport, $0.state) }
+            let state: PhoneDevice.State =
+                if states.contains(where: { $0.0 == .usb && $0.1 == "ready" }) { .ready }
+                else if states.contains(where: { $0.1 == "ready" }) { .wireless }
+                else if states.contains(where: { $0.1 == "unauthorized" }) { .unauthorized }
+                else if states.contains(where: { $0.1 == "offline" }) { .offline }
+                else { .other(states.first?.1 ?? "unknown") }
+            return PhoneDevice(serial: device.id, model: device.model.isEmpty ? nil : device.model, state: state)
+        })
+    }
+}
+
+/// Keeps the core's watcher alive (the app holds it as `AnyObject`).
+final class CoreDeviceWatcher {
+    private let lock = NSLock()
+    private var watcher: FfiDeviceWatcher?
+    private var stopped = false
+
+    /// Starts in the background (creating the core may block). `onFailure` (main thread): no
+    /// watcher (e.g. adb missing); the app then connects once, which explains the problem.
+    static func start(onChange: @escaping @Sendable ([PhoneDevice]) -> Void, onFailure: @escaping @MainActor (Error) -> Void) -> CoreDeviceWatcher {
+        let me = CoreDeviceWatcher()
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                guard let source = try SourceFactory.make() as? CoreStreamSource else { return }
+                let watcher = try source.watchDevices(onChange)
+                let keep = me.lock.withLock { () -> Bool in
+                    guard !me.stopped else { return false }
+                    me.watcher = watcher
+                    return true
+                }
+                if !keep { watcher.stop() }
+            } catch {
+                Log.shared.warn("device watcher: \(error)", tag: "core")
+                DispatchQueue.main.async { MainActor.assumeIsolated { onFailure(error) } }
+            }
+        }
+        return me
+    }
+
+    func stop() {
+        let watcher = lock.withLock { () -> FfiDeviceWatcher? in
+            stopped = true
+            defer { self.watcher = nil }
+            return self.watcher
+        }
+        watcher?.stop()
     }
 }
 

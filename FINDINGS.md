@@ -413,3 +413,19 @@ for app names and icons.
 
 **Phase 3 accepted (2026-12-12)**: "it works great". You tested by hand: a Mac screenshot pasted
 into DeX apps, and a phone image pasted on the Mac.
+
+## 14. Phase 4 measurements (everyday use; USB, One UI 9)
+| What | Result |
+|---|---|
+| `adb track-devices -l` framing | 4 lowercase hex digits for the length, then `devices -l` lines with no header; an empty list is `0000` |
+| `adb kill-server` during a watch | end seen after 34 ms; the watcher restarts the server after 0.5 s; USB goes offline → authorizing → offline → ready in about 1 s |
+| Wi-Fi endpoint | a fresh adb server adds the phone's paired Wireless-debugging endpoint by mDNS by itself. It is grouped under the same phone; USB stays preferred |
+| `adb -s <usb> reconnect` | the USB transport goes offline, then disappears until the adb server restarts (adb's own behaviour) |
+| Auto-connect through the app | launch with the phone plugged in → "phones: SM-S928B (ready)" → connected in about 1.3 s |
+| Screen off (SET_DISPLAY_POWER) | panel `powerMode=OFF` from the first frame, power manager `Awake`; no frames lost (60 fps with animation); input works; back ON at stop and within 0.4 s of a `kill -9`; runtime toggle works |
+| First-frame flash | the new display mirrors the phone's screen for 56–115 ms until DeX draws ("ContentRecordingSession … mirror content from displayId=0"). The gate drops 20–40 frames, and the first picture comes at 1.37–1.61 s instead of 0.85–0.99 s |
+| Window list for the switcher | 102–195 ms warm, 227–256 ms cold; APP_INFO ~30 ms per app cold; icons 96×96 PNG, 4–12 KB; activation 129–145 ms |
+| Visual switcher through the app | hold ⌥, Tab Tab, release → 3 windows shown (3 icons), the third came to the front; quick ⌥Tab → previous window; ⌘Tab (as the tap delivers it) → same panel |
+| One UI live icons (Clock) | fall back to the static icon: their loader reads a setting the shell user can't |
+| Push (drag and drop) | small files 216–366 ms (three adb round trips); 50 MB in 437 ms (~114 MB/s); without SCAN_FILE the MediaStore row stays unscanned |
+| Names the phone refuses | `" * : < > ? \ |` fail with "Operation not permitted"; `name.` is stored as `name` |

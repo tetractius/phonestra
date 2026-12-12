@@ -96,9 +96,19 @@ pub fn discover(adb: &Adb) -> Result<Vec<Device>> {
 
 /// Group endpoints into phones. `query(serial)` returns `(ro.serialno, ro.product.model)` of a
 /// ready endpoint; it is not called for endpoints that are not ready.
-fn group_endpoints(
+pub(crate) fn group_endpoints(
+    entries: Vec<(Endpoint, Option<String>)>,
+    query: impl FnMut(&str) -> (Option<String>, Option<String>),
+) -> Vec<Device> {
+    group_endpoints_with(entries, query, |_| None)
+}
+
+/// [`group_endpoints`], plus `known(serial)`: an identity learnt earlier for an endpoint that is
+/// not ready now (the device watcher's cache: a Wi-Fi endpoint going offline stays with its phone).
+pub(crate) fn group_endpoints_with(
     entries: Vec<(Endpoint, Option<String>)>,
     mut query: impl FnMut(&str) -> (Option<String>, Option<String>),
+    known: impl Fn(&str) -> Option<(String, Option<String>)>,
 ) -> Vec<Device> {
     let mut devices: Vec<Device> = Vec::new();
     for (endpoint, model_field) in entries {
@@ -106,6 +116,8 @@ fn group_endpoints(
             let (id, model) = query(&endpoint.serial);
             let id = id.filter(|s| !s.is_empty()).unwrap_or_else(|| endpoint.serial.clone());
             (id, model.filter(|m| !m.is_empty()).or(model_field))
+        } else if let Some((id, model)) = known(&endpoint.serial) {
+            (id, model.or(model_field))
         } else {
             (endpoint.serial.clone(), model_field)
         };

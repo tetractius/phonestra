@@ -16,6 +16,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     private let videoView: VideoView
     private let placeholder = PlaceholderView()
+    /// The visual ⌥Tab switcher, over the video (D-022).
+    private let switcher = SwitcherView()
     /// Receives the video view's keyboard and pointer events.
     var videoInput: VideoInputHandler? {
         get { videoView.input }
@@ -42,7 +44,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         let content = NSView(frame: window.contentLayoutRect)
         content.wantsLayer = true
         content.layer?.backgroundColor = NSColor.black.cgColor
-        for view in [videoView as NSView, placeholder] {
+        for view in [videoView as NSView, switcher, placeholder] {
             view.frame = content.bounds
             view.autoresizingMask = [.width, .height]
             content.addSubview(view)
@@ -65,6 +67,27 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     required init?(coder: NSCoder) { fatalError("not used") }
 
     static let connectHint = "Connect your phone with USB and allow USB debugging."
+
+    /// Tiles of the switcher clicked.
+    var onSwitcherChoice: ((Int) -> Void)? {
+        get { switcher.onChoose }
+        set { switcher.onChoose = newValue }
+    }
+
+    /// Files dropped on the video (Phase 4: copied to the phone's Download folder).
+    var onDropFiles: (([URL]) -> Void)? {
+        get { videoView.onDropFiles }
+        set { videoView.onDropFiles = newValue }
+    }
+
+    /// For the system-shortcut capture: the view that has the phone's keyboard.
+    var keyboardView: VideoView { videoView }
+
+    /// The phone's keyboard is here: streaming, window key, the video first responder.
+    var hasPhoneKeyboard: Bool {
+        guard let window, videoView.capturing else { return false }
+        return window.isKeyWindow && window.firstResponder === videoView
+    }
 
     // MARK: - States
 
@@ -129,8 +152,18 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func setSubtitle(_ text: String) {
+        if let notice, ProcessInfo.processInfo.systemUptime < notice.until { return }
+        notice = nil
         window?.subtitle = text
     }
+
+    /// A message in the subtitle for `seconds`, over the frame rate ("Copied 2 files…").
+    func showNotice(_ text: String, seconds: TimeInterval = 4) {
+        notice = (text, ProcessInfo.processInfo.systemUptime + seconds)
+        window?.subtitle = text
+    }
+
+    private var notice: (text: String, until: TimeInterval)?
 
     private func setVideoPixels(_ pixels: CGSize) {
         let aspectChanged = !WindowGeometry.sameAspect(pixels, videoPixels)
@@ -231,5 +264,33 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     /// ⌘Tab away, a sheet, another window: the phone must not keep keys or buttons held.
     func windowDidResignKey(_ notification: Notification) {
         videoView.releaseAll()
+    }
+}
+
+extension MainWindowController: SwitcherPresenting {
+    func showSwitcher(_ windows: [PhoneWindow], selected: Int) {
+        Log.shared.info("switcher: showing \(windows.count) windows (\(windows.filter { !$0.icon.isEmpty }.count) with icons), selected \(selected)", tag: "ui")
+        switcher.show(windows, selected: selected)
+    }
+
+    func selectInSwitcher(_ index: Int) {
+        Log.shared.info("switcher: selected \(index)", tag: "ui")
+        switcher.select(index)
+    }
+
+    func hideSwitcher() {
+        switcher.hide()
+    }
+
+    /// Dev: over the placeholder (normally the switcher sits under it, only shown while streaming).
+    func showSwitcherDemo(_ windows: [PhoneWindow], selected: Int) {
+        switcher.removeFromSuperview()
+        window?.contentView?.addSubview(switcher)
+        switcher.frame = window?.contentView?.bounds ?? .zero
+        switcher.show(windows, selected: selected)
+    }
+
+    func hideSwitcherDemo() {
+        switcher.hide()
     }
 }

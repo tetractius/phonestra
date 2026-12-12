@@ -29,9 +29,9 @@ pub fn device_server_cache_path() -> String {
 // Built by android/build.sh; the values come from manifest.toml [phone_helper] (unit-tested).
 
 /// The helper's version string: passed on its command line, it exits if it isn't its own.
-pub const HELPER_VERSION: &str = "1";
+pub const HELPER_VERSION: &str = "2";
 /// SHA-256 of `android/out/phonestra-helper.jar` (`[phone_helper] helper_sha256`).
-pub const HELPER_SHA256: &str = "8873cf3c032c79863cae35a066fc115b67941efb4a5fd84a03df95f4804ac706";
+pub const HELPER_SHA256: &str = "08d465f3771d4edbcfb517b62da48fe86b2e294469b953f866730ea5aa6272cf";
 /// SHA-256 of `android/out/phonestra-clipboard.apk` (`[phone_helper] apk_sha256`).
 pub const APK_SHA256: &str = "2463a540ccdb913bf1b11ea9019033535df126c125bbdf9d233dbfe408c1bdb3";
 /// The companion APK's package and versionCode (`[phone_helper] apk_package`, `apk_version_code`).

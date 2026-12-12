@@ -28,6 +28,16 @@
 //!     --save-images <dir>                  # also write them to <dir>/phone-<n>.<ext>
 //!     --set-image-at <sec>:<file>          # send <file> as the computer's clipboard image (repeatable)
 //!     --keyboard-at <sec>:uk|us            # change the phone layout mid-session (set_keyboard_config)
+//!   Phase 4 (D-022):
+//!     --screen-off                         # turn the phone's screen off after the first frame
+//!     --screen-off-at <sec>:on|off         # set_screen_off mid-session (repeatable)
+//!     --push-at <sec>:<file>               # copy <file> to the phone's Download folder (repeatable)
+//!     --app-info                           # start the phone helper for app labels/icons
+//!     --windows-at <sec>                   # print the display's windows (labels, packages, icons; timed)
+//!     --activate-at <sec>:<n>              # bring window n of the list (0 = front) to the front
+//!     --show-startup-mirror                # don't hide the first capture (measurements)
+//!   --save-images <dir> also receives the window icons (icon-<n>-<package>.png).
+//! phonestra-cli [-v] watch [--seconds <n>] # print the phone list on every change (adb track-devices)
 //! phonestra-cli [-v] repair                # restore settings left by a crashed session
 //! ```
 //! `stream` prints one line per second (`t=3s fps=60 kbps=4210 size=1920x1200`), each config
@@ -36,8 +46,10 @@
 //!
 //! `-v` logs at debug level (server output included). The settings journal lives in the same
 //! folder as the Mac app's (`~/Library/Application Support/Phonestra`; on Linux
-//! `$XDG_STATE_HOME/phonestra`), or `$PHONESTRA_STATE_DIR`. Hidden test option for `stream`:
-//! `--launch <package/activity>` starts that activity on the virtual display once connected.
+//! `$XDG_STATE_HOME/phonestra`), or `$PHONESTRA_STATE_DIR`. Hidden test options for `stream`:
+//! `--launch <package/activity>` starts that activity on the virtual display once connected;
+//! `--frame-log <n>` prints the arrival time, size and PTS of the first n delivered frames and when
+//! DeX's launcher and desk appear on the display (no picture content; first-frame investigation).
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -57,7 +69,8 @@ use phonestra_core::session::{self, EndReason, Session, SessionEvent, SessionLis
 use phonestra_core::video::{NalFormat, VideoCodec, nal_type};
 use phonestra_core::{Error, Result};
 
-const USAGE: &str = "usage: phonestra-cli [-v] <info|devices|stream|repair> [options]
+const USAGE: &str = "usage: phonestra-cli [-v] <info|devices|watch|stream|repair> [options]
+  watch options:  --seconds <n> (default: until interrupted)
   stream options: --device <id|serial> --preset <w>x<h>/<dpi> --codec h265|h264
                   --bit-rate <bps> --max-fps <n> --tunnel auto|reverse|forward
                   --tunnel-host <host> --jitter-ms <n> --seconds <n> --out <file>
@@ -66,7 +79,9 @@ const USAGE: &str = "usage: phonestra-cli [-v] <info|devices|stream|repair> [opt
                   --type-at <sec>:<text> --key-at <sec>:<combo> --click-at <sec>:<x>,<y>
                   --clipboard-at <sec>:<text> (all repeatable)
                   --image-clipboard --save-images <dir> --set-image-at <sec>:<file> (repeatable)
-                  --keyboard-at <sec>:uk|us (repeatable)";
+                  --keyboard-at <sec>:uk|us (repeatable)
+                  --screen-off --screen-off-at <sec>:on|off --push-at <sec>:<file>
+                  --app-info --windows-at <sec> --activate-at <sec>:<n> --show-startup-mirror";
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -87,6 +102,7 @@ fn main() -> ExitCode {
     let result = match command.as_str() {
         "info" => no_options(rest).and_then(|()| info()),
         "devices" => no_options(rest).and_then(|()| devices()),
+        "watch" => watch(rest),
         "stream" => StreamArgs::parse(rest).and_then(stream),
         "repair" => no_options(rest).and_then(|()| repair()),
         "-h" | "--help" | "help" => {
@@ -198,6 +214,38 @@ fn devices() -> Result<bool> {
     Ok(true)
 }
 
+/// Prints the phone list on every change until `--seconds` pass (or forever).
+fn watch(rest: &[String]) -> Result<bool> {
+    let seconds = match rest {
+        [] => None,
+        [flag, v] if flag == "--seconds" => Some(number::<f64>(flag, v)?),
+        _ => return Err(Error::InvalidArgument(format!("watch takes only --seconds <n>\n{USAGE}"))),
+    };
+    struct Print(Instant);
+    impl phonestra_core::watcher::DeviceListener for Print {
+        fn on_devices(&self, devices: Vec<Device>) {
+            let t = self.0.elapsed().as_secs_f64();
+            if devices.is_empty() {
+                println!("t={t:.3}s: no phones");
+            }
+            for d in &devices {
+                let model = if d.model.is_empty() { "?" } else { &d.model };
+                println!("t={t:.3}s: {}  {}  {}", d.id, model, endpoints_text(d));
+            }
+        }
+    }
+    let adb = Adb::new(ResourceLocator::default().locate_adb()?);
+    let watcher = phonestra_core::watcher::DeviceWatcher::start(&adb, Arc::new(Print(Instant::now())))?;
+    match seconds {
+        Some(s) => std::thread::sleep(Duration::from_secs_f64(s)),
+        None => loop {
+            std::thread::park();
+        },
+    }
+    watcher.stop();
+    Ok(true)
+}
+
 fn repair() -> Result<bool> {
     let adb = Adb::new(ResourceLocator::default().locate_adb()?);
     let dir = state_dir().ok_or_else(|| Error::InvalidArgument("no state folder (HOME unset)".into()))?;
@@ -232,6 +280,14 @@ enum Action {
     SetImage(PathBuf),
     /// `set_keyboard_config` with this phone layout.
     Layout(PhoneLayout),
+    /// `set_screen_off`.
+    ScreenOff(bool),
+    /// `push_file`.
+    Push(PathBuf),
+    /// `windows`, printed (and timed).
+    Windows,
+    /// `activate_window` with entry n of a fresh `windows` list.
+    Activate(usize),
 }
 
 struct StreamArgs {
@@ -244,6 +300,9 @@ struct StreamArgs {
     launch: Option<String>,
     /// Write received phone clipboard images here.
     save_images: Option<PathBuf>,
+    /// Hidden `--frame-log <n>`: print the arrival time, size and type of the first n frames, and
+    /// when DeX's launcher and desk appear on a virtual display (first-frame investigation).
+    frame_log: u64,
 }
 
 /// `<sec>:<rest>`; the rest may contain ':'.
@@ -254,7 +313,7 @@ fn timed<'a>(flag: &str, v: &'a str, expected: &str) -> Result<(f64, &'a str)> {
 
 impl StreamArgs {
     fn parse(args: &[String]) -> Result<StreamArgs> {
-        let mut a = StreamArgs { device: None, options: SessionOptions::default(), seconds: 10.0, out: None, actions: Vec::new(), launch: None, save_images: None };
+        let mut a = StreamArgs { device: None, options: SessionOptions::default(), seconds: 10.0, out: None, actions: Vec::new(), launch: None, save_images: None, frame_log: 0 };
         let mut it = args.iter();
         while let Some(flag) = it.next() {
             let mut value = || it.next().cloned().ok_or_else(|| Error::InvalidArgument(format!("{flag} needs a value")));
@@ -334,7 +393,35 @@ impl StreamArgs {
                     let (at, file) = timed(flag, &v, "<file>")?;
                     a.actions.push((at, Action::SetImage(PathBuf::from(file))));
                 }
+                "--screen-off" => a.options.screen_off = true,
+                "--screen-off-at" => {
+                    let v = value()?;
+                    let (at, state) = timed(flag, &v, "on|off")?;
+                    let off = match state {
+                        "off" => true,
+                        "on" => false,
+                        other => return Err(Error::InvalidArgument(format!("--screen-off-at: \"{other}\" is not on or off"))),
+                    };
+                    a.actions.push((at, Action::ScreenOff(off)));
+                }
+                "--push-at" => {
+                    let v = value()?;
+                    let (at, file) = timed(flag, &v, "<file>")?;
+                    a.actions.push((at, Action::Push(PathBuf::from(file))));
+                }
+                "--app-info" => a.options.app_info = true,
+                "--windows-at" => {
+                    let at = number(flag, &value()?)?;
+                    a.actions.push((at, Action::Windows));
+                }
+                "--activate-at" => {
+                    let v = value()?;
+                    let (at, n) = timed(flag, &v, "<n>")?;
+                    a.actions.push((at, Action::Activate(number(flag, n)?)));
+                }
+                "--show-startup-mirror" => a.options.hide_startup_mirror = false,
                 "--launch" => a.launch = Some(value()?),
+                "--frame-log" => a.frame_log = number(flag, &value()?)?,
                 "--no-desktop-mode" => a.options.desktop_mode = false,
                 "--no-wake" => a.options.wake = false,
                 other => return Err(Error::InvalidArgument(format!("unknown option \"{other}\"\n{USAGE}"))),
@@ -344,8 +431,11 @@ impl StreamArgs {
         if a.actions.iter().any(|(_, act)| matches!(act, Action::Type(_) | Action::Key(_) | Action::Layout(_))) && a.options.keyboard.is_none() {
             return Err(Error::InvalidArgument("--type-at, --key-at and --keyboard-at need --keyboard uk|us".into()));
         }
-        if (a.save_images.is_some() || a.actions.iter().any(|(_, act)| matches!(act, Action::SetImage(_)))) && !a.options.image_clipboard {
-            return Err(Error::InvalidArgument("--set-image-at and --save-images need --image-clipboard".into()));
+        if a.actions.iter().any(|(_, act)| matches!(act, Action::SetImage(_))) && !a.options.image_clipboard {
+            return Err(Error::InvalidArgument("--set-image-at needs --image-clipboard".into()));
+        }
+        if a.save_images.is_some() && !a.options.image_clipboard && !a.actions.iter().any(|(_, act)| matches!(act, Action::Windows)) {
+            return Err(Error::InvalidArgument("--save-images needs --image-clipboard or --windows-at".into()));
         }
         a.options.nal_format = NalFormat::AnnexB;
         a.options.state_dir = state_dir();
@@ -405,6 +495,7 @@ struct Printer {
     out: Mutex<Option<BufWriter<File>>>,
     started: Instant,
     save_images: Option<PathBuf>,
+    frame_log: u64,
 }
 
 impl Printer {
@@ -463,6 +554,16 @@ impl SessionListener for Printer {
                 stats.second_bytes += f.data.len() as u64;
                 stats.total_frames += 1;
                 stats.total_bytes += f.data.len() as u64;
+                if stats.total_frames <= self.frame_log {
+                    println!(
+                        "frame #{}: t={} ms, {} B, {}, pts={} us",
+                        stats.total_frames,
+                        self.started.elapsed().as_millis(),
+                        f.data.len(),
+                        if f.key_frame { "key" } else { "delta" },
+                        f.pts_us
+                    );
+                }
                 self.write(&f.data, &mut stats);
             }
             SessionEvent::ClipboardImage { mime, data } => {
@@ -512,7 +613,9 @@ fn stream(args: StreamArgs) -> Result<bool> {
         out: Mutex::new(out),
         started: Instant::now(),
         save_images: args.save_images.clone(),
+        frame_log: args.frame_log,
     });
+    let desk_poll = (args.frame_log > 0).then(|| DeskPoll::start(adb.clone(), endpoint.serial.clone(), printer.started));
     println!(
         "starting on {} via {} {} (preset {}, {:?}, {} bps)",
         endpoint.serial,
@@ -582,7 +685,7 @@ fn stream(args: StreamArgs) -> Result<bool> {
         }
         while let Some((_, action)) = actions.peek().filter(|(at, _)| Instant::now() >= begin + Duration::from_secs_f64(*at)) {
             let has_video = printer.stats.lock().unwrap().size.is_some();
-            run_action(&session, action, begin, has_video);
+            run_action(&session, action, begin, has_video, args.save_images.as_deref());
             actions.next();
         }
         if Instant::now() >= end_at {
@@ -591,6 +694,7 @@ fn stream(args: StreamArgs) -> Result<bool> {
     }
 
     let elapsed = begin.elapsed().as_secs_f64();
+    drop(desk_poll);
     let report = session.stop()?;
     drop(session);
     if let Some(Err(e)) = printer.out.lock().unwrap().as_mut().map(|w| w.flush()) {
@@ -623,7 +727,7 @@ fn stream(args: StreamArgs) -> Result<bool> {
 }
 
 /// One timeline action. Failures are warnings: the stream goes on.
-fn run_action(session: &Session, action: &Action, begin: Instant, has_video: bool) {
+fn run_action(session: &Session, action: &Action, begin: Instant, has_video: bool, save_images: Option<&std::path::Path>) {
     let t = begin.elapsed().as_secs_f64();
     // Pause between synthetic key events, like a fast typist; keeps reports distinct on the phone.
     const KEY_GAP: Duration = Duration::from_millis(12);
@@ -675,10 +779,116 @@ fn run_action(session: &Session, action: &Action, begin: Instant, has_video: boo
             println!("keyboard layout at t={t:.1}s: {layout:?}");
             session.set_keyboard_config(KeyboardConfig { phone_layout: *layout, ..KeyboardConfig::default_for(Platform::MacOs) })
         }
+        Action::ScreenOff(off) => {
+            println!("screen {} at t={t:.1}s", if *off { "off" } else { "on" });
+            session.set_screen_off(*off)
+        }
+        Action::Push(path) => {
+            let started = Instant::now();
+            session.push_file(path).map(|name| {
+                let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                println!("pushed at t={t:.1}s: {} ({size} bytes) -> {}/{name} in {} ms", path.display(), session::PUSH_DIR, started.elapsed().as_millis());
+            })
+        }
+        Action::Windows => print_windows(session, t, save_images),
+        Action::Activate(n) => (|| {
+            let windows = session.windows()?;
+            let w = windows.get(*n).ok_or_else(|| Error::InvalidArgument(format!("no window #{n} ({} windows)", windows.len())))?;
+            let started = Instant::now();
+            session.activate_window(w)?;
+            println!("activated window #{n} at t={t:.1}s: {} ({}) in {} ms", w.label, w.package, started.elapsed().as_millis());
+            Ok(())
+        })(),
     };
     if let Err(e) = result {
         eprintln!("warning: {action:?} failed: {e}");
     }
+}
+
+/// `--frame-log`: polls the activity manager and prints when DeX's home activity
+/// (`SecondaryLauncher`) and its `Desk` first appear on a display other than 0. Times share the
+/// frame log's origin (the Mac clock); resolution is one `dumpsys` round trip.
+struct DeskPoll {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DeskPoll {
+    fn start(adb: Adb, serial: String, origin: Instant) -> DeskPoll {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let thread = std::thread::spawn(move || {
+            let mut seen: Vec<(String, &str)> = Vec::new();
+            let mut polls = 0u32;
+            while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                let t = origin.elapsed().as_millis();
+                let Ok(out) = adb.shell(&serial, "dumpsys activity activities | grep -E '^Display #|SecondaryLauncher|name=Desk'") else { continue };
+                polls += 1;
+                let mut display = String::new();
+                for line in out.stdout.lines() {
+                    if let Some(rest) = line.strip_prefix("Display #") {
+                        display = rest.split_whitespace().next().unwrap_or("").to_string();
+                        continue;
+                    }
+                    if display == "0" {
+                        continue;
+                    }
+                    for kind in ["SecondaryLauncher", "name=Desk"] {
+                        if line.contains(kind) && !seen.iter().any(|(d, k)| *d == display && *k == kind) {
+                            println!("desk poll #{polls}: t={t}..{} ms: {kind} on display {display}", origin.elapsed().as_millis());
+                            seen.push((display.clone(), kind));
+                        }
+                    }
+                }
+            }
+        });
+        DeskPoll { stop, thread: Some(thread) }
+    }
+}
+
+impl Drop for DeskPoll {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// `--windows-at`: list the windows twice (the first call may fetch icons, the second uses the
+/// session's cache), print both timings and the list; write the icons to `save_images`.
+fn print_windows(session: &Session, t: f64, save_images: Option<&std::path::Path>) -> Result<()> {
+    let started = Instant::now();
+    let windows = session.windows()?;
+    let first_ms = started.elapsed().as_millis();
+    let started = Instant::now();
+    let again = session.windows()?;
+    let second_ms = started.elapsed().as_millis();
+    println!("windows at t={t:.1}s: {} (first call {first_ms} ms, second call {second_ms} ms)", windows.len());
+    if again.len() != windows.len() {
+        println!("  (the list changed between the two calls: {} windows)", again.len());
+    }
+    for (i, w) in windows.iter().enumerate() {
+        let dims = png_size(&w.icon_png).map_or("no icon".to_string(), |(x, y)| format!("{x}x{y} PNG"));
+        let mut line = format!("  #{i}: task {} {:?} {} ({}, {} bytes)", w.task_id, w.label, w.package, dims, w.icon_png.len());
+        if let Some(dir) = save_images.filter(|_| !w.icon_png.is_empty()) {
+            let path = dir.join(format!("icon-{i}-{}.png", w.package));
+            match std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&path, &w.icon_png)) {
+                Ok(()) => line.push_str(&format!(" -> {}", path.display())),
+                Err(e) => eprintln!("warning: could not save {}: {e}", path.display()),
+            }
+        }
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// Width and height from a PNG's IHDR chunk.
+fn png_size(png: &[u8]) -> Option<(u32, u32)> {
+    if png.len() < 24 || !png.starts_with(b"\x89PNG\r\n\x1a\n") || &png[12..16] != b"IHDR" {
+        return None;
+    }
+    Some((u32::from_be_bytes(png[16..20].try_into().ok()?), u32::from_be_bytes(png[20..24].try_into().ok()?)))
 }
 
 /// Poll the activity manager until display `id` has a DeX desk task (`name=Desk`).
@@ -820,12 +1030,40 @@ mod tests {
         assert_eq!(a.save_images, Some(PathBuf::from("build/p3/in")));
         assert_eq!(a.actions, vec![(1.0, Action::SetImage("x.jpg".into())), (3.0, Action::SetImage("build/p3/a:b.png".into()))]);
         assert!(args(&["--set-image-at", "1:x.png"]).is_err(), "needs --image-clipboard");
-        assert!(args(&["--save-images", "d"]).is_err(), "needs --image-clipboard");
+        assert!(args(&["--save-images", "d"]).is_err(), "needs --image-clipboard (or --windows-at)");
         assert!(!args(&[]).unwrap().options.image_clipboard);
         let a = args(&["--keyboard", "uk", "--keyboard-at", "4:us"]).unwrap();
         assert_eq!(a.actions, vec![(4.0, Action::Layout(PhoneLayout::EnglishUs))]);
         assert!(args(&["--keyboard-at", "4:us"]).is_err(), "needs --keyboard");
         assert!(args(&["--keyboard", "uk", "--keyboard-at", "4:fr"]).is_err());
+    }
+
+    #[test]
+    fn parses_phase4_options() {
+        let a = args(&[
+            "--screen-off", "--screen-off-at", "5:on", "--screen-off-at", "6:off", "--push-at", "2:build/p4/a b:c.png", "--app-info",
+            "--windows-at", "3", "--activate-at", "4:1", "--show-startup-mirror", "--save-images", "build/p4/icons",
+        ])
+        .unwrap();
+        assert!(a.options.screen_off && a.options.app_info && !a.options.hide_startup_mirror);
+        assert_eq!(
+            a.actions,
+            vec![
+                (2.0, Action::Push("build/p4/a b:c.png".into())),
+                (3.0, Action::Windows),
+                (4.0, Action::Activate(1)),
+                (5.0, Action::ScreenOff(false)),
+                (6.0, Action::ScreenOff(true)),
+            ]
+        );
+        let d = args(&[]).unwrap();
+        assert!(!d.options.screen_off && !d.options.app_info && d.options.hide_startup_mirror);
+        assert!(args(&["--screen-off-at", "1:dim"]).is_err());
+        assert!(args(&["--activate-at", "1:x"]).is_err());
+        assert!(args(&["--save-images", "d", "--windows-at", "1"]).is_ok(), "icons go to --save-images");
+        assert!(args(&["--save-images", "d"]).is_err());
+        assert_eq!(png_size(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x60\0\0\0\x60\x08\x06"), Some((96, 96)));
+        assert_eq!(png_size(b"nope"), None);
     }
 
     #[test]

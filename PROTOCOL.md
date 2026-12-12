@@ -259,12 +259,13 @@ size `1<<18` (`C/control_msg.h:15`).
 | BACK_OR_SCREEN_ON | 4 | u8 action | `:142-144` |
 | GET_CLIPBOARD | 8 | u8 copy key | `:145-147` |
 | SET_CLIPBOARD | 9 | u64 sequence, u8 paste, u32 len + UTF-8 | `:148-153` |
-| SET_DISPLAY_POWER | 10 | u8 on | `:154-156` |
+| SET_DISPLAY_POWER | 10 | u8 on (**used in Phase 4**: the phone's screen off while connected. With a virtual display it acts on the main display, and scrcpy's CleanUp turns it back on when the server ends; server `S/control/Controller.java:857-870`) | `:154-156` |
 | UHID_CREATE | 12 | u16 id, u16 vendor, u16 product, u8 len + name, u16 desc size + report descriptor | `:157-172` |
 | UHID_INPUT | 13 | u16 id, u16 size, data | `:173-177` |
 | UHID_DESTROY | 14 | u16 id | `:178-180` |
 | RESET_VIDEO | 17 | – (**used in Phase 1**: key-frame request after a decode error; server `S/control/Controller.java:337-339`, `:872-877`) | `:202` |
 | RESIZE_DISPLAY | 21 | u16 width, u16 height (flex displays only; **used in Phase 1** for presets; server `S/control/ControlMessageReader.java:182-184`, `S/control/Controller.java:413-414`, `:879-882`) | `:188-191` |
+| SCAN_FILE | 22 | u32 len + UTF-8 path (max 256 bytes, `control_msg.h:21`). **Used in Phase 4**: after a dropped file is pushed, so MediaStore indexes it. Without it, the row exists but stays unscanned (no size or dimensions) | `:192-196` |
 
 - Position = u32 x, u32 y, u16 screen width, u16 screen height (`control_msg.c:68-73`).
 - Pointer ids: mouse `-1`, generic finger `-2`, virtual finger `-3` (`control_msg.h:23-27`).
@@ -377,7 +378,8 @@ it was computed for (`C/control_msg.c:68-73`).
 Not scrcpy: this is between the core and our own helper jar, so there are no source references.
 Everything is big-endian.
 - **Start**:
-  `adb shell CLASSPATH=/data/local/tmp/phonestra/helper.jar app_process / io.filtri.phonestra.helper.Main <version> <socket name>`.
+  `adb shell CLASSPATH=/data/local/tmp/phonestra/helper.jar app_process / io.filtri.phonestra.helper.Main <version> <socket name> [--no-clipboard]`.
+  `--no-clipboard`: app info only (Phase 4); the clipboard isn't watched and the APK isn't needed.
   The helper exits if `<version>` isn't its own. It logs to stdout with the prefix `[helper] `.
 - **Socket**: the helper listens on `localabstract:phonestra_helper_<scid as %08x>`. The core runs
   `adb forward tcp:0 localabstract:…` (adb picks the port) and connects, retrying for up to 5 s.
@@ -389,8 +391,10 @@ Everything is big-endian.
 
 | Type | Dir | Payload |
 |---|---|---|
-| 1 HELLO | helper → core | u32 protocol version, UTF-8 helper version |
+| 1 HELLO | helper → core | u32 protocol version (2 since Phase 4), UTF-8 helper version |
 | 2 CLIP_IMAGE | helper → core | u8 mime length, mime (e.g. `image/jpeg`), image bytes (≤ 20 MB) |
 | 3 SET_CLIP_IMAGE | core → helper | u8 mime length, mime, image bytes |
 | 4 SET_KEYBOARD_LAYOUT | core → helper | u8 name length, device name ("Phonestra Keyboard"), UTF-8 layout descriptor |
 | 5 RESULT | helper → core | u8 request type, u8 ok, UTF-8 message (errors are for the log). Also sent unasked with request type 2 when a phone image over 20 MB was skipped |
+| 6 APP_INFO | core → helper | u16 icon size in px (16–512; the core asks for 96), u16 count, count × (u8 length, package name). A malformed request gets RESULT(6, ok=0) |
+| 7 APP_INFO reply | helper → core | u16 count, count × (u8 length, package, u16 length, UTF-8 label, u32 length, PNG icon), in request order. Unknown packages get an empty label and icon. Icons are drawn on a transparent square (adaptive icons keep their shape) |

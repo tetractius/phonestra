@@ -19,6 +19,10 @@ final class InputForwarder: VideoInputHandler {
     private var keyboardType: Int
     private(set) var keyboardConfig: KeyboardConfig
 
+    /// The visual ⌥Tab switcher (D-022) and where it is drawn.
+    private let switcher = AppSwitcher()
+    weak var switcherUI: SwitcherPresenting?
+
     /// Events handed to the source since the last activity log.
     private var counts: [String: Int] = [:]
 
@@ -33,7 +37,8 @@ final class InputForwarder: VideoInputHandler {
     func sessionOptions() -> InputOptions {
         updateKeyboardType(KeyboardShape.lastUsedKeyboardType, apply: false)
         keyboardConfig.phoneLayout = Settings.phoneLayout
-        return InputOptions(keyboard: keyboardConfig, clipboardSync: true, imageClipboard: Settings.imageClipboard)
+        return InputOptions(keyboard: keyboardConfig, clipboardSync: true, imageClipboard: Settings.imageClipboard,
+                            screenOff: Settings.turnScreenOff)
     }
 
     /// The session streams: start forwarding (and polling the pasteboard).
@@ -54,6 +59,7 @@ final class InputForwarder: VideoInputHandler {
     }
 
     func detach() {
+        perform(switcher.cancel())
         clipboardTimer?.invalidate()
         clipboardTimer = nil
         clipboardSyncOn = false
@@ -100,6 +106,9 @@ final class InputForwarder: VideoInputHandler {
     func inputKey(_ event: KeyEvent, keyboardType: Int) {
         guard let source else { return }
         updateKeyboardType(keyboardType, apply: true)
+        let (verdict, effects) = switcher.handle(event)
+        perform(effects)
+        guard verdict == .forward else { return }
         if clipboardSyncOn, KeyEventMapping.isPaste(event) {
             // Before the key, on the same ordered queue: text goes in order with the key on the
             // control socket; an image blocks the queue until the phone has it (D-021).
@@ -130,9 +139,53 @@ final class InputForwarder: VideoInputHandler {
     }
 
     func inputRelease() {
+        perform(switcher.cancel())
         guard let source else { return }
         count("release")
         source.releaseInput()
+    }
+
+    // MARK: - Switcher
+
+    /// A tile of the switcher was clicked.
+    func chooseWindow(at index: Int) {
+        perform(switcher.choose(index))
+    }
+
+    private func perform(_ effects: [AppSwitcher.Effect]) {
+        for effect in effects {
+            switch effect {
+            case .fetchWindows(let generation):
+                guard let source else { continue }
+                let started = ProcessInfo.processInfo.systemUptime
+                DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+                    let result = Result { try source.windows() }
+                    onMainRunLoop {
+                        guard let self, self.source === source else { return }
+                        let ms = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
+                        switch result {
+                        case .success(let list):
+                            Log.shared.debug("switcher: \(list.count) windows in \(ms) ms", tag: "input")
+                            self.perform(self.switcher.loaded(list, generation: generation))
+                        case .failure(let error):
+                            Log.shared.warn("switcher: listing windows failed after \(ms) ms: \(error)", tag: "input")
+                            self.perform(self.switcher.loaded([], generation: generation))
+                        }
+                    }
+                }
+            case .show(let windows, let selected):
+                switcherUI?.showSwitcher(windows, selected: selected)
+            case .select(let index):
+                switcherUI?.selectInSwitcher(index)
+            case .hide:
+                switcherUI?.hideSwitcher()
+            case .activate(let window):
+                Log.shared.info("switcher: \(window.label) to the front", tag: "input")
+                source?.activateWindow(window)
+            case .cancelCommandTap:
+                source?.cancelCommandTap()
+            }
+        }
     }
 
     // MARK: - Private

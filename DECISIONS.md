@@ -433,6 +433,98 @@ The design:
     build Mac. The artefacts rebuild byte-identically.
   - **This supersedes D-003's "built with Gradle as planned"** for the helper.
 
+## D-022 Phase 4 "everyday use" design — Decided (2026-12-12; measured on the phone)
+**Plug in → connected**
+- The core runs one long-lived `adb track-devices` (adb's own push notification; no polling)
+  and reports phone list changes.
+- The app connects by itself when a phone *becomes* ready and nothing is connected ("Connect
+  Automatically", on by default), and shows a hint when it is unauthorised.
+- A phone left plugged in after Disconnect isn't reconnected. Unplugging and plugging it in
+  again reconnects (`AutoConnect` in PhonestraKit).
+
+**Menu-bar icon** (NSStatusItem, alongside the Dock icon):
+- status: "SM-S928B · 1920×1200 · 60 fps", "Waiting for a phone", "Allow USB debugging on the phone";
+- Connect/Disconnect, Show Window, the presets, Connect Automatically, Quit.
+
+**Phone screen off while connected**:
+- scrcpy's `SET_DISPLAY_POWER(off)`, which on a virtual-display session targets the phone's main
+  display (`S/control/Controller.java:857-870`). scrcpy's CleanUp turns it back on when the
+  server ends (`:865-868`).
+- Phonestra keeps the phone awake with `keep_active` (FINDINGS §5: screen off + keep-active held
+  60 fps).
+- Setting "Turn Phone Screen Off", on by default. Pressing the phone's power button turns its
+  screen back on as usual.
+
+**System shortcuts** (needs macOS **Accessibility** permission once; the stable local signature
+from D-016 keeps it across updates):
+- A CGEventTap is active only while Phonestra is frontmost with the phone's desktop focused.
+- Under the tap, and only these (a short list on purpose):
+  - **⌘Tab / ⇧⌘Tab** → the phone's app switcher (the visual one, as ⌥Tab), so Mac muscle memory
+    switches phone apps. ⌘'s release then doesn't count as a lone ⌘ tap
+    (`cancel_command_tap`).
+  - **⌘Space** → the app drawer with search. Space isn't sent, so ⌘'s release is a lone ⌘ tap.
+  - **⌃↑ ⌃↓ ⌃← ⌃→** → Ctrl+arrows on the phone (word and paragraph moves), not Mission Control
+    or Spaces.
+- **Never captured**:
+  - the input-source switch (Fn/🌐, ⌃Space, ⌃⌥Space), which you use to switch to British for `£`;
+  - screenshots (⇧⌘3/4/5, ⌃⇧⌘4);
+  - Force Quit (⌥⌘Esc);
+  - everything else.
+- **The tap's thread**: it runs on its own thread and is armed only while Phonestra is frontmost
+  with the phone's keyboard. A busy main thread never delays the Mac's keyboard.
+- **Asking for the permission**: the app asks once, on the first session after the update. The
+  menu item says when the permission is missing.
+- **Escape hotkey ⌃⌥⌘Esc** (hard-coded) stops the capture at once until you toggle it back on
+  (Keyboard › Capture System Shortcuts).
+- Without the permission, everything else works and the menu item explains how to grant it.
+
+**Drag and drop**: files dropped on the window are copied to the phone's `Download` folder
+(`adb push`). Then scrcpy's `SCAN_FILE` (type 22, `C/control_msg.c:192-196`) makes them appear in
+Gallery and My Files. Progress shows in the window's subtitle; nothing is overwritten (a name
+clash gets " (2)").
+
+**Visual app switcher** (your wish; Phase 3's helper makes it possible):
+- The helper lists the windows on our display with app labels and 64-px icons
+  (PackageManager, as the shell user).
+- While ⌥ (or ⌘ under the tap) is held, the app shows a centred panel of icons over the video.
+  - Tab / ⇧Tab (or ← →) move the selection.
+  - Releasing the modifier activates the window; Return does too.
+  - Esc cancels, and a click on a tile picks it.
+  - While switching, no other key reaches the phone.
+- A quick ⌥Tab, released before the list arrives, switches to the previous window, as in 0.2.4.
+- The Mac app never sends ⌥Tab to the core, so the core's "blind" switcher (kept for the CLI and
+  Linux) stays idle.
+- The state machine is `AppSwitcher` in PhonestraKit, with unit tests.
+
+**Already done**: window size and position, and the preset, are remembered (since 0.1).
+
+**As built (Phase 4)**:
+- **Power button**: the server doesn't re-apply "screen off" (`S/control/Controller.java:863`).
+  So while connected, the phone's power button first puts it to sleep, which stops the stream,
+  and a second press wakes it with the screen on.
+- **Startup privacy gate** (the first-frame flash):
+  - A new DeX display mirrors the phone's screen for 56–115 ms until DeX draws on it. PR #7055's
+    display can't be `OWN_CONTENT_ONLY`.
+  - The core drops frames until `dumpsys display` reports content on our display, then sends
+    RESET_VIDEO and delivers from the next config.
+  - It costs +0.45–0.75 s before the first picture. Kept on by default: privacy first.
+- **App info**:
+  - one entry per app;
+  - 96-px icons from the helper's APP_INFO, cached per session;
+  - the helper also runs without the image clipboard (`app_info`, `--no-clipboard`);
+  - helper and protocol version 2;
+  - apps in a work profile or Secure Folder get no name or icon (user 0 only).
+- **Dropped files**:
+  - Each file gets its own SCAN_FILE.
+  - Characters the phone refuses (`" * : < > ? \ |`) become `_`, and trailing dots are
+    removed.
+  - Clashes are case-insensitive, so `name (2).ext`. The name is reserved with an exclusive
+    create, so nothing is overwritten.
+- **Device watcher**:
+  - It restarts adb's server if it dies (backoff 0.5–8 s).
+  - Only a phone ready over **USB** connects by itself. A Wi-Fi endpoint that adb's mDNS adds on
+    its own is listed but waits for Connect (Phase 4b).
+
 ## D-010 App icon — Decided (placeholder, 2026-12-11)
 Grey and orange, "a phone seen through a window frame". Source `assets/icon/phonestra.svg`
 (variant A: graphite tile, light window, orange phone); `assets/icon/make-icns.sh` renders

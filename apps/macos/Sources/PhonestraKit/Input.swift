@@ -113,10 +113,14 @@ public struct InputOptions: Equatable, Sendable {
     public var clipboardSync: Bool
     /// Images both ways (Phase 3, D-021).
     public var imageClipboard: Bool
+    /// Not input, but per session like the rest: the phone's own screen off while connected
+    /// (Phase 4, D-022).
+    public var screenOff: Bool
 
-    public init(keyboard: KeyboardConfig, clipboardSync: Bool, imageClipboard: Bool = false) {
+    public init(keyboard: KeyboardConfig, clipboardSync: Bool, imageClipboard: Bool = false, screenOff: Bool = false) {
         self.keyboard = keyboard
         self.clipboardSync = clipboardSync
         self.imageClipboard = imageClipboard
+        self.screenOff = screenOff
     }
 }

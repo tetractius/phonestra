@@ -93,6 +93,21 @@ public protocol StreamSource: AnyObject, Sendable {
     func setClipboardImage(_ image: ClipImage)
     /// Live change of the phone layout or modifier map.
     func setKeyboardConfig(_ config: KeyboardConfig)
+
+    // MARK: Phase 4 (D-022)
+
+    /// The phone's windows on our display, front first, with app names and icons. Blocks (adb
+    /// and the phone helper, ~0.1–0.5 s): call off the main thread.
+    func windows() throws -> [PhoneWindow]
+    /// Bring `window` to the front. Queued, non-blocking.
+    func activateWindow(_ window: PhoneWindow)
+    /// The app used ⌘ for its own shortcut (⌘Tab): ⌘'s release must not open the app drawer.
+    func cancelCommandTap()
+    /// Copies a file into the phone's Download folder and has the media scanner index it.
+    /// Returns the name it got there (a clash gets " (2)"). Blocks: call off the main thread.
+    func pushFile(_ url: URL) throws -> String
+    /// Turn the phone's own screen off (or back on) while the session runs.
+    func setScreenOff(_ on: Bool)
 }
 
 extension StreamSource {
@@ -105,4 +120,11 @@ extension StreamSource {
     public func setClipboard(_ text: String) {}
     public func setClipboardImage(_ image: ClipImage) {}
     public func setKeyboardConfig(_ config: KeyboardConfig) {}
+    public func windows() throws -> [PhoneWindow] { [] }
+    public func activateWindow(_ window: PhoneWindow) {}
+    public func cancelCommandTap() {}
+    public func pushFile(_ url: URL) throws -> String {
+        throw StreamError.failed(message: "This source can't copy files to a phone.")
+    }
+    public func setScreenOff(_ on: Bool) {}
 }

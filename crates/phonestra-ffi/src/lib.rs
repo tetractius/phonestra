@@ -6,7 +6,10 @@
 //!
 //! Threading contract for the Swift side:
 //! - `PhonestraCore.devices()` and `PhonestraCore.start_session()` block (adb round trips);
-//!   call them off the main thread.
+//!   call them off the main thread. So do `FfiSession.windows()`, `activate_window()` and
+//!   `push_file()` (Phase 4).
+//! - `DeviceListener.on_devices` (Phase 4, `PhonestraCore.watch_devices`) is called on a core
+//!   thread, once at start and after every change.
 //! - `SessionListener` methods are called on a core thread, in order. Video callbacks must hand
 //!   the data to the decoder and return; no UI work inside them.
 //! - Video frames cross the boundary as `Vec<u8>` → `Data` (UniFFI's `bytes` type: one copy).
@@ -21,7 +24,7 @@ use phonestra_core::input::{self, KeyEvent, KeyboardConfig, KeyboardShape, Modif
 use phonestra_core::log::{self, Level, LogSink};
 use phonestra_core::preset::Preset;
 use phonestra_core::resources::{ResourceLocator, Resources};
-use phonestra_core::session::{self, EndReason, Session, SessionEvent, SessionOptions};
+use phonestra_core::session::{self, EndReason, Session, SessionEvent, SessionOptions, WindowInfo};
 use phonestra_core::video::{NalFormat, VideoCodec, is_parameter_set};
 
 uniffi::setup_scaffolding!();
@@ -168,6 +171,40 @@ pub struct FfiSessionOptions {
     /// a second after `start_session` returns). The helper also sets the phone-side layout of
     /// "Phonestra Keyboard" to `keyboard.phone_layout`.
     pub image_clipboard: bool,
+    /// Phase 4 (D-022): turn the phone's own screen off once the first frame arrives (and back
+    /// on when the session ends). `FfiSession.set_screen_off` changes it later. Default false.
+    #[uniffi(default = false)]
+    pub screen_off: bool,
+    /// Phase 4: start the phone helper for app labels and icons (`FfiSession.windows`), even
+    /// when `image_clipboard` is off. Default true (the visual app switcher needs it).
+    #[uniffi(default = true)]
+    pub app_info: bool,
+}
+
+/// One app window on the session's display (Phase 4 visual app switcher), front first in
+/// `FfiSession.windows()`.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiWindowInfo {
+    pub task_id: i32,
+    pub package: String,
+    /// `package/class` of the task's activity.
+    pub component: String,
+    /// The app's name; the package name while unknown (helper not up yet).
+    pub label: String,
+    /// 96×96 PNG (`app_icon_px()`), transparent around the icon's shape; empty while unknown.
+    pub icon_png: Vec<u8>,
+}
+
+impl From<WindowInfo> for FfiWindowInfo {
+    fn from(w: WindowInfo) -> Self {
+        FfiWindowInfo { task_id: w.task_id, package: w.package, component: w.component, label: w.label, icon_png: w.icon_png }
+    }
+}
+
+impl From<FfiWindowInfo> for WindowInfo {
+    fn from(w: FfiWindowInfo) -> Self {
+        WindowInfo { task_id: w.task_id, package: w.package, component: w.component, label: w.label, icon_png: w.icon_png }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -301,6 +338,19 @@ pub fn max_clipboard_image_bytes() -> u64 {
     session::MAX_CLIPBOARD_IMAGE_BYTES as u64
 }
 
+/// Side of the app icons in `FfiWindowInfo.icon_png`, in pixels (96: 48 pt at 2×).
+#[uniffi::export]
+pub fn app_icon_px() -> u16 {
+    session::APP_ICON_PX
+}
+
+/// The phone folder `FfiSession.push_file` copies into ("/sdcard/Download", shown as "Download"
+/// in My Files), for the app's progress text.
+#[uniffi::export]
+pub fn phone_push_folder() -> String {
+    session::PUSH_DIR.to_string()
+}
+
 /// The name of the UHID keyboard as the phone lists it ("Phonestra Keyboard"), for the app's
 /// "choose English (UK) for …" hint.
 #[uniffi::export]
@@ -346,6 +396,38 @@ impl session::SessionListener for ListenerAdapter {
                 EndReason::Error(text) => text,
             }),
         }
+    }
+}
+
+/// Implemented in Swift (Phase 4, plug-in detection): the full phone list, once when the watcher
+/// starts and again after every change (plugged, unplugged, authorised, adb restarted: an empty
+/// list while adb is down). On a core thread; return quickly.
+#[uniffi::export(with_foreign)]
+pub trait DeviceListener: Send + Sync {
+    fn on_devices(&self, devices: Vec<FfiDevice>);
+}
+
+struct DeviceListenerAdapter(Arc<dyn DeviceListener>);
+
+impl phonestra_core::watcher::DeviceListener for DeviceListenerAdapter {
+    fn on_devices(&self, devices: Vec<Device>) {
+        self.0.on_devices(devices.into_iter().map(ffi_device).collect());
+    }
+}
+
+/// A running device watcher (`PhonestraCore.watch_devices`). `stop()` (or releasing the last
+/// reference) ends it.
+#[derive(uniffi::Object)]
+pub struct FfiDeviceWatcher {
+    watcher: phonestra_core::watcher::DeviceWatcher,
+}
+
+#[uniffi::export]
+impl FfiDeviceWatcher {
+    /// Stop watching (kills `adb track-devices`). No `on_devices` call starts after this
+    /// returns. Idempotent; quick (≤ the current callback).
+    pub fn stop(&self) {
+        self.watcher.stop();
     }
 }
 
@@ -429,6 +511,15 @@ impl PhonestraCore {
         Ok(device::discover(&self.adb)?.into_iter().map(ffi_device).collect())
     }
 
+    /// Phase 4 (D-022): watch for phones with one long-lived `adb track-devices` (no polling).
+    /// Returns at once; `listener` gets the list from a core thread within ~0.1 s (≈1 s if the
+    /// adb server has to start), then after every change. If adb's server dies, the listener gets
+    /// an empty list and the watcher restarts it (backoff 0.5–8 s).
+    pub fn watch_devices(&self, listener: Arc<dyn DeviceListener>) -> Result<Arc<FfiDeviceWatcher>, FfiError> {
+        let watcher = phonestra_core::watcher::DeviceWatcher::start(&self.adb, Arc::new(DeviceListenerAdapter(listener)))?;
+        Ok(Arc::new(FfiDeviceWatcher { watcher }))
+    }
+
     /// Start on the device's preferred endpoint (USB first). `device_id` is `FfiDevice.id`.
     /// Frames are delivered length-prefixed (VideoToolbox format).
     pub fn start_session(&self, device_id: String, options: FfiSessionOptions, listener: Arc<dyn SessionListener>) -> Result<Arc<FfiSession>, FfiError> {
@@ -448,6 +539,8 @@ impl PhonestraCore {
             keyboard: Some(options.keyboard.into()),
             clipboard_sync: options.clipboard_sync,
             image_clipboard: options.image_clipboard,
+            screen_off: options.screen_off,
+            app_info: options.app_info,
             ..defaults
         };
         let session = Session::start(&self.adb, &self.resources, endpoint, core_options, Arc::new(ListenerAdapter(listener)))?;
@@ -516,6 +609,36 @@ impl FfiSession {
         Ok(self.session.set_keyboard_config(config.into())?)
     }
 
+    // ---- Phase 4 (D-022) ----
+
+    /// The app windows on the session's display, front first, one per app, with labels and
+    /// 96×96 PNG icons (cached for the session). **Blocks**: ~130–160 ms, ~+100 ms the first time
+    /// an app is seen (measured over USB). Labels are package names and icons empty until the
+    /// phone helper is up (~1 s after the session starts) or if `app_info` is off.
+    pub fn windows(&self) -> Result<Vec<FfiWindowInfo>, FfiError> {
+        Ok(self.session.windows()?.into_iter().map(FfiWindowInfo::from).collect())
+    }
+    /// Bring a window from `windows()` to the front. **Blocks** ~130–150 ms (one adb round trip).
+    pub fn activate_window(&self, window: FfiWindowInfo) -> Result<(), FfiError> {
+        Ok(self.session.activate_window(&window.into())?)
+    }
+    /// Turn the phone's own screen off (`true`) or back on (`false`) while connected. Cheap.
+    pub fn set_screen_off(&self, off: bool) -> Result<(), FfiError> {
+        Ok(self.session.set_screen_off(off)?)
+    }
+    /// Copy a local file (absolute path) to the phone's Download folder and index it for Gallery
+    /// and My Files. Returns the name it got there ("photo (2).png" when "photo.png" exists:
+    /// nothing is overwritten). **Blocks** for the transfer (~0.25 s for a small file, ~110 MB/s
+    /// over USB); folders are refused.
+    pub fn push_file(&self, path: String) -> Result<String, FfiError> {
+        Ok(self.session.push_file(std::path::Path::new(&path))?)
+    }
+    /// The app handled the ⌘ now held itself (e.g. ⌘Tab in its own switcher, the Tab never
+    /// forwarded): don't send the lone-⌘ Meta tap (app drawer) on its key-up. Cheap, sends nothing.
+    pub fn cancel_command_tap(&self) {
+        self.session.cancel_command_tap();
+    }
+
     /// Ask the phone for a fresh key frame after a decode error. A new `on_video_config` and a key
     /// frame follow. Cheap (one byte on the control socket); the app rate-limits it.
     pub fn request_key_frame(&self) -> Result<(), FfiError> {
@@ -571,6 +694,37 @@ mod tests {
         fn on_ended(&self, reason: String) {
             self.0.lock().unwrap().push(format!("ended {reason}"));
         }
+    }
+
+    #[test]
+    fn phase4_types_map() {
+        let w = WindowInfo { task_id: 7, package: "com.a".into(), component: "com.a/.Main".into(), label: "A".into(), icon_png: vec![1, 2] };
+        let f: FfiWindowInfo = w.clone().into();
+        assert_eq!((f.task_id, f.label.as_str(), f.icon_png.len()), (7, "A", 2));
+        assert_eq!(WindowInfo::from(f), w);
+        assert_eq!(app_icon_px(), 96);
+        assert_eq!(phone_push_folder(), "/sdcard/Download");
+
+        struct Lists(std::sync::Mutex<Vec<Vec<FfiDevice>>>);
+        impl DeviceListener for Lists {
+            fn on_devices(&self, devices: Vec<FfiDevice>) {
+                self.0.lock().unwrap().push(devices);
+            }
+        }
+        use phonestra_core::watcher::DeviceListener as _;
+        let lists = Arc::new(Lists(Default::default()));
+        let adapter = DeviceListenerAdapter(lists.clone());
+        adapter.on_devices(vec![Device {
+            id: "R5CX00TEST01".into(),
+            model: "SM-S928B".into(),
+            endpoints: vec![phonestra_core::device::Endpoint { serial: "R5CX00TEST01".into(), transport: Transport::Usb, state: EndpointState::Unauthorized }],
+        }]);
+        adapter.on_devices(vec![]);
+        let got = lists.0.lock().unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0][0].endpoints[0].state, "unauthorized");
+        assert_eq!(got[0][0].endpoints[0].transport, FfiTransport::Usb);
+        assert!(got[1].is_empty());
     }
 
     #[test]
