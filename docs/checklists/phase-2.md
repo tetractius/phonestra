@@ -20,7 +20,8 @@ Phonestra's own shortcuts use ⌃⌘:
 | Presets 1–4 | ⌃⌘1–4 |
 | Actual Size / Fit to Screen | ⌃⌘0 / ⌃⌘9 |
 | Close window / Minimize / Hide | ⌃⌘W / ⌃⌘M / ⌃⌘H |
-| Quit | ⌘Q |
+| Quit Phonestra | ⌘Q |
+| Close the focused app **on the phone** | ⌘⌥Q (= Alt+F4) |
 
 ## Tests
 | # | Do | Expected |
@@ -35,11 +36,14 @@ Phonestra's own shortcuts use ⌃⌘:
 | 8 | Copy a sentence on the Mac (any app), then ⌘V in the email on the phone | The sentence is pasted |
 | 9 | Select text on the phone, ⌘C, then ⌘V in a Mac app (TextEdit, Notes) | The text arrives on the Mac |
 | 10 | Caps Lock on, type, Caps Lock off | Capitals while on; the phone follows the Mac's Caps Lock |
-| 11 | Option+Tab / Alt+Tab, Esc, F-keys | Note what happens (Alt+Tab didn't switch apps in Phase 0) |
+| 11 | ⌘⌥Q on a DeX app; Esc; Option+Tab | ⌘⌥Q closes that app (Alt+F4 on the phone). Option+Tab shows nothing: One UI has no switcher on this display (FINDINGS §12) |
 | 12 | Resize the Phonestra window small and large, and Actual Size; repeat a click and a drag | Clicks land exactly where the pointer is at every size |
 | 13 | Switch preset (⌃⌘2, then ⌃⌘1) and click again | Clicks still land correctly |
 | 14 | Click another Mac app, type there, come back | Nothing typed on the Mac reaches the phone; no key stays "stuck" on the phone |
 
 ## Known limits in Phase 2
+- Apps with secure windows (banking, authenticators, messengers with screen security) show black:
+  Android doesn't allow capturing them.
+- No Alt+Tab switcher on the DeX display (One UI limitation).
 - ⌘Tab, ⌘Space and other system shortcuts stay with macOS until Phase 4.
 - Images on the clipboard: Phase 3.

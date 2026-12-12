@@ -343,6 +343,9 @@ The protocol facts are in PROTOCOL.md §6.3. The choices:
     window got focus still makes ⌘V a paste.
   - Echo suppression: text just received from the phone is not sent back.
   - Images are Phase 3.
+- **Remapped shortcuts [after your first test]**: ⌘⌥Q → Alt+F4, which closes the focused phone
+  app (measured). More host → phone remaps can join this list.
+- **No Services menu**: a macOS Service's key equivalent launched Instruments while you typed.
 - **Keyboard focus and app shortcuts**: while the video has focus, every key goes to the phone
   except the app's menu shortcuts. Those move to ⌃⌘ combinations (Connect ⌃⌘K, presets ⌃⌘1–4,
   Actual Size ⌃⌘0, Fit ⌃⌘9); ⌘Q still quits. ⌘Tab and ⌘Space stay with macOS until Phase 4's

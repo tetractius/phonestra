@@ -383,4 +383,10 @@ Open items, each with the phase that settles it:
 | Clipboard echo | One UI 9 sends our own SET text back and may report one change twice; the core drops both |
 | ⌘ held before the window had focus | ⌘V still pastes: the core reconciles modifiers with each event's flags |
 | Teardown with the keyboard | clean; no keyboard or display left; settings restored |
+| **Your first hands-on run (0.2.0)** | typing and the rest "better"; four issues, below |
+| Option+Tab (Alt+Tab) | arrives correctly: the phone logs `KEY_GESTURE_TYPE_RECENT_APPS_SWITCHER` for our display. But **One UI 9 shows no switcher**, neither on the DeX display nor on the phone's own screen (both captured while Alt was held). An Android/One UI limitation on this kind of display. Use the taskbar for now; Phonestra could offer its own switcher later (Phase 4 idea) |
+| Closing an app | **Alt+F4** closes the focused app on DeX (measured; Ctrl+Q, Meta+Q, Ctrl+W and Meta+Ctrl+W don't). Phonestra 0.2.1 maps **⌘⌥Q → Alt+F4**; ⌘Q still quits Phonestra |
+| "Instruments.app is damaged" on the Mac | caused by **Phonestra's Services menu**: a macOS Service from Xcode's Instruments (the copy in a Bazel output folder, hence "damaged") matched a key you pressed. The Mac log shows Phonestra invoking it. 0.2.1 has no Services menu |
+| Some app windows are black | most likely apps that mark their windows **secure** (`FLAG_SECURE`: banking, authenticators, messengers with "screen security"). Android never lets a shell-created display capture them, which scrcpy documents too. The test: on the phone itself, a screenshot of that app is refused or black. In Signal it's Settings › Privacy › Screen security |
+| First frame of a session | for an instant (the first frame only), the stream can show the phone's own screen before DeX takes over the display. Only visible in recordings; noted for Phase 4 (privacy) |
 | Not tried on the phone yet (unit tests only) | scroll feel and direction, right/middle/back/forward buttons, Caps Lock sync, Alt+Tab. These are items 4, 2, 10 and 11 of `docs/checklists/phase-2.md`, which need your hands |

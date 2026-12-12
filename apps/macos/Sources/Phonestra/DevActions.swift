@@ -38,6 +38,8 @@ enum DevActions {
         case "typeText": SyntheticInput.type(ProcessInfo.processInfo.environment["PHONESTRA_DEV_TYPE"] ?? "")
         // `pasteKey`: ⌘V as a real key event (pasteboard check + Ctrl+V on the phone).
         case "pasteKey": SyntheticInput.commandKey(keyCode: 9, character: "v")
+        // `closeAppKey`: ⌘⌥Q (core maps it to Alt+F4: close the phone app).
+        case "closeAppKey": SyntheticInput.commandKey(keyCode: 0x0C, character: "œ", extra: [.option])
         // `clickAt:X/Y`: left click at normalised video coordinates (0..1 from the top-left).
         case let a where a.hasPrefix("clickAt:"):
             let xy = a.dropFirst("clickAt:".count).split(separator: "/").compactMap { Double($0) }
@@ -69,10 +71,10 @@ enum SyntheticInput {
         }
     }
 
-    static func commandKey(keyCode: UInt16, character: String) {
+    static func commandKey(keyCode: UInt16, character: String, extra: NSEvent.ModifierFlags = []) {
         guard let window = NSApp.windows.first(where: { $0.isVisible && videoView(in: $0) != nil }) else { return }
         for type in [NSEvent.EventType.keyDown, .keyUp] {
-            NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [.command], timestamp: ProcessInfo.processInfo.systemUptime,
+            NSEvent.keyEvent(with: type, location: .zero, modifierFlags: NSEvent.ModifierFlags.command.union(extra), timestamp: ProcessInfo.processInfo.systemUptime,
                              windowNumber: window.windowNumber, context: nil, characters: character,
                              charactersIgnoringModifiers: character, isARepeat: false, keyCode: keyCode)
                 .map { type == .keyDown ? NSApp.sendEvent($0) : window.sendEvent($0) }

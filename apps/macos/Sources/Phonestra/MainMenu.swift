@@ -17,10 +17,9 @@ enum MainMenu {
         let app = submenu(in: main, title: "Phonestra")
         app.addItem(withTitle: "About Phonestra", action: #selector(AppDelegate.showAbout(_:)), keyEquivalent: "").target = target
         app.addItem(.separator())
-        let services = NSMenu(title: "Services")
-        app.addItem(withTitle: "Services", action: nil, keyEquivalent: "").submenu = services
-        NSApp.servicesMenu = services
-        app.addItem(.separator())
+        // No Services menu: macOS Services can carry their own key equivalents, and one of them
+        // (Xcode's Instruments) fired while typing to the phone and launched Instruments. The
+        // app has nothing to offer Services or take from them.
         item(in: app, "Hide Phonestra", #selector(NSApplication.hide(_:)), "h")
         item(in: app, "Hide Others", #selector(NSApplication.hideOtherApplications(_:)), "h", extra: .option)
         app.addItem(withTitle: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")

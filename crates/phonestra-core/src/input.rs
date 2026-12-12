@@ -118,6 +118,8 @@ pub mod keymap {
     /// (`C/hid/hid_keyboard.h:12-14`); values from SDL3's `SDL_scancode.h`.
     pub const USAGE_ERROR_ROLL_OVER: u8 = 0x01; // C/hid/hid_keyboard.c:29
     pub const USAGE_V: u8 = 0x19; // SDL_SCANCODE_V = 25
+    pub const USAGE_Q: u8 = 0x14; // USB HID usage tables, Keyboard page 0x07: Q
+    pub const USAGE_F4: u8 = 0x3D; // USB HID usage tables, Keyboard page 0x07: F4
     pub const USAGE_CAPS_LOCK: u8 = 0x39; // SDL_SCANCODE_CAPSLOCK = 57
     pub const USAGE_NUM_LOCK: u8 = 0x53; // SDL_SCANCODE_NUMLOCKCLEAR = 83
     /// First and last modifier usage (LCtrl … RGUI; SDL_SCANCODE_LCTRL = 224 … RGUI = 231).
@@ -631,7 +633,27 @@ impl Keyboard {
         }
     }
 
+    /// Host shortcuts that mean something else on the phone (FINDINGS §12):
+    /// - Mac ⌘⌥Q → **Alt+F4**, which closes the focused app on DeX (measured; ⌘Q itself quits
+    ///   Phonestra, and Ctrl+Alt+Q does nothing on the phone).
+    fn remap(&self, event: &KeyEvent, usage: Option<u8>) -> Option<(u8, u8)> {
+        let m = &event.modifiers;
+        if self.config.platform == Platform::MacOs
+            && usage == Some(keymap::USAGE_Q)
+            && m.command
+            && m.option
+            && !m.control
+            && !m.shift
+        {
+            return Some((keymap::USAGE_F4, keymap::MOD_LALT));
+        }
+        None
+    }
+
     fn classify(&self, event: &KeyEvent, usage: Option<u8>) -> KeyAction {
+        if let Some((u, mods)) = self.remap(event, usage) {
+            return KeyAction::Translated(u, mods);
+        }
         let layout = self.config.phone_layout;
         let printable = !event.text.is_empty() && event.text.chars().all(is_printable);
         if printable && !event.modifiers.command && !event.modifiers.control {
@@ -1677,5 +1699,26 @@ mod reconcile_tests {
         let up = KeyEvent { code: 9, down: false, repeat: false, text: String::new(), modifiers: Modifiers::default() };
         let r = reports(&k.handle(&up));
         assert_eq!(r.last().unwrap()[0], 0, "{r:?}");
+    }
+}
+
+#[cfg(test)]
+mod remap_tests {
+    use super::*;
+
+    #[test]
+    fn command_option_q_closes_the_phone_app_with_alt_f4() {
+        let mut k = Keyboard::new(KeyboardConfig { platform: Platform::MacOs, shape: KeyboardShape::Ansi, phone_layout: PhoneLayout::EnglishUk, modifiers: ModifierMap::default_for(Platform::MacOs) });
+        let mods = Modifiers { command: true, option: true, ..Default::default() };
+        // kVK_ANSI_Q = 0x0C; ⌘⌥Q produces "œ" on a Mac layout, which must not matter.
+        let down = KeyEvent { code: 0x0C, down: true, repeat: false, text: "œ".into(), modifiers: mods };
+        let msgs = k.handle(&down);
+        let last = msgs.iter().rev().find_map(|m| match m { ControlMessage::UhidInput { data, .. } => Some(data.clone()), _ => None }).unwrap();
+        assert_eq!(last[0], keymap::MOD_LALT, "{last:?}");
+        assert_eq!(last[2], keymap::USAGE_F4, "{last:?}");
+        let up = KeyEvent { code: 0x0C, down: false, repeat: false, text: String::new(), modifiers: mods };
+        let msgs = k.handle(&up);
+        let last = msgs.iter().rev().find_map(|m| match m { ControlMessage::UhidInput { data, .. } => Some(data.clone()), _ => None }).unwrap();
+        assert!(!last[2..].contains(&keymap::USAGE_F4), "F4 released: {last:?}");
     }
 }
