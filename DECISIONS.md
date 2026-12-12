@@ -525,6 +525,91 @@ clash gets " (2)").
   - Only a phone ready over **USB** connects by itself. A Wi-Fi endpoint that adb's mDNS adds on
     its own is listed but waits for Connect (Phase 4b).
 
+## D-023 Phase 4b Wi-Fi design — Decided (2026-12-12)
+Builds on FINDINGS §8 (Phase 0 Wi-Fi runs) and the plan's Phase 4b.
+
+**Transport**
+- **Wireless debugging (TLS) is the way.**
+  - adb's own mDNS ("adb discovery" backend, built into adb 37, no Bonjour/avahi needed on the
+    Mac) finds paired phones and connects them by itself.
+  - Phonestra offers only paired `_adb-tls-connect._tcp` phones whose `ro.serialno` it knows.
+    It never connects to `_adb._tcp`: FINDINGS §8 saw another device on this LAN advertising
+    an open adb port.
+- **"Wi-Fi through USB" (`adb tcpip`)** stays as an explicit, warned fallback.
+  - It is unencrypted, and the port stays open until a reboot.
+  - It is offered only in a menu item with a warning.
+  - It is closed again (`adb usb`) on disconnect, unless you choose otherwise.
+
+**Pairing (once per Mac)**
+- **QR (default)**:
+  - The app shows `WIFI:T:ADB;S:phonestra-<random>;P:<random>;;` (Android Studio's format).
+  - On the phone: Developer options › Wireless debugging › Pair device with QR code.
+  - The phone then advertises `phonestra-<random>._adb-tls-pairing._tcp`. The core sees it in
+    `adb mdns services` and runs `adb pair <ip:port> <password>`, retrying once on adb's
+    "protocol fault" (FINDINGS §8).
+- **Pairing code**: the phone shows a code and its own pairing service. The app finds that
+  service by mDNS and asks only for the 6 digits; you can also type the address and port.
+
+**Profiles**
+- USB: 0 ms video buffer and the chosen preset.
+- Wi-Fi:
+  - 50 ms buffer (as built; proposed 30 ms, see the notes below);
+  - HEVC 8 Mbit/s;
+  - the chosen preset, except 4K, which becomes 1920×1200;
+  - Quality › Wi-Fi Bit Rate offers 4, 8, 12 and 16 Mbit/s, applied by a quick reconnect that
+    keeps the windows.
+- The subtitle and the menu-bar status show the transport, fps and bit rate.
+
+**Robustness**
+- **Wi-Fi drop**: the session ends as "disconnected" on the Wi-Fi transport. The app reconnects
+  as soon as the phone is back, for up to 2 minutes.
+- **Windows survive a reconnect or transport switch**:
+  - Sessions run with `vd_destroy_content=false`, so a lost display moves its tasks to the
+    phone's own display instead of closing them (FINDINGS §8 C4).
+  - The core remembers the task ids on our display. After the new session starts, it moves them
+    back (as built: `move-task` plus `resize`, see the notes below).
+  - A normal Disconnect still closes them (the D-012 task removal).
+- **USB ⇄ Wi-Fi**:
+  - Plugging in while on Wi-Fi offers "Switch to USB".
+  - Unplugging while on USB offers "Continue over Wi-Fi", when Wi-Fi is available. One click,
+    windows kept.
+- **Auto-connect**: a paired phone that becomes reachable over Wi-Fi connects by itself, like
+  USB, so opening Phonestra at the desk gives DeX in ≤ 5 s. Disconnect is still respected.
+- **Gotchas the app explains**:
+  - Wireless debugging turned off (network change, reboot) → "On the phone: Settings ›
+    Developer options › Wireless debugging: On (same Wi-Fi as this Mac)".
+  - Phone locked → unlock it in the window.
+  - Image clipboard, APK install and helper over Wi-Fi: verified, not assumed.
+
+**As built** (measurements in FINDINGS §15)
+- **Buffer 50 ms, not 30.** At 30 ms the pacer re-anchored on every spike over 60 ms. 50 ms gave
+  0–4 hiccups instead of 0–12 and an interval p99 of 21–23 ms instead of up to 79 ms, for
+  +0–2 ms median key latency (54 ms against 52–54). One constant: `TransportProfile::WIFI`.
+- **Windows come back by task id, not root task.** The DeX `Desk` root task dies with the
+  display, while each app window survives as a hidden task on the phone's screen with its id.
+  `am display move-stack` fails. The core uses `cmd activity stack move-task <task> <desk>`
+  plus `cmd activity task resize` to the old bounds, bottom first.
+  - The restore runs in the background after the new session starts (1–2.5 s). The app says when
+    windows closed meanwhile.
+  - Android itself sometimes closes a window in the desk teardown (1 of 9 moves: Settings, on a
+    Wi-Fi → USB switch). That window is reported as closed.
+- **Liveness**: a static desktop can send no frame for 8.6 s. The window tracker's `cmd activity
+  stack list` every 3 s doubles as the probe: two failures with no video in between end the
+  session. A silent stall is noticed in 7.5–9 s; `adb disconnect` and kill-server in ~25 ms.
+- **Reconnect after a drop** uses the best transport ready (USB if the cable is in), every 3 s,
+  for up to 2 minutes, with the windows kept.
+- **Auto-connect over Wi-Fi pauses after Disconnect.** A phone's Wi-Fi endpoint comes and goes
+  by itself (sleep, roaming, mDNS re-adding it 1.4–8 s after a drop). After Disconnect or
+  Cancel, only plugging in or Connect starts a session again.
+- **"Wireless debugging off"**: the core can tell a paired phone that isn't reachable from one
+  that was never paired (`adb_known_hosts.pb`, `wifi_status`). The app's hint names the phone
+  it last saw over Wi-Fi.
+- **tcpip fallback**: the core has `enable_tcpip`/`disable_tcpip` (tested). The app has no menu
+  item for it yet: TLS pairing covers every phone with Android 11+, and an unencrypted port
+  needs a design for the warning.
+- **Locked phone**: the scrcpy display is `ALWAYS_UNLOCKED`, so the lock screen may not cover
+  DeX in the window. To be confirmed by hand (checklist 4b).
+
 ## D-010 App icon — Decided (placeholder, 2026-12-11)
 Grey and orange, "a phone seen through a window frame". Source `assets/icon/phonestra.svg`
 (variant A: graphite tile, light window, orange phone); `assets/icon/make-icns.sh` renders

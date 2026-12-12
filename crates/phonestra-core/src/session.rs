@@ -23,6 +23,23 @@
 //! Stop: release held keys and UHID_DESTROY the keyboard, close the sockets (the helper's too),
 //! wait up to 1 s for the server process and the helper, kill them if needed (PROTOCOL.md §4),
 //! restore the journalled settings, and check that the display is gone.
+//!
+//! Phase 4b (D-023):
+//! - **Transport**: [`Session::start_on_device`] picks the endpoint ([`SessionOptions::transport`]);
+//!   [`Session::start`] applies [`TransportProfile`] (Wi-Fi: 50 ms buffer, 8 Mbit/s, 4K capped to
+//!   1920×1200, keep-active on). The tunnel stays `Auto` (reverse, then forward) on both: both work
+//!   over Wireless debugging; reverse connected faster (median 1.02 s vs 1.18 s, measured).
+//! - **Windows survive a lost display**: the server runs with `vd_destroy_content=false`
+//!   ([`SessionOptions::keep_windows_on_loss`]). Step 8 starts a tracker that keeps
+//!   [`Session::window_tasks`] fresh and restores [`SessionOptions::restore_tasks`] once DeX is
+//!   up ([`crate::tasks`]). [`Session::stop`] still closes the windows;
+//!   [`Session::stop_keeping_windows`] doesn't.
+//! - **Liveness**: the tracker's `adb shell` call is also a probe. A drop that closes the sockets
+//!   (`adb disconnect`, adb server killed, cable) ends the session within ~25 ms; a silent one
+//!   (Wi-Fi gone, nothing closes) after two failed probes, ~7.5–9 s (measured with the Mac's adb
+//!   server frozen). Both end as [`EndReason::Disconnected`]. After such an end, `stop` uses short
+//!   time limits and, if the session's endpoint is gone, another endpoint of the same phone (USB)
+//!   to restore the settings.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, Write};
@@ -36,13 +53,14 @@ use std::time::{Duration, Instant};
 
 use crate::adb::{Adb, shell_quote};
 use crate::control::{ControlMessage, DeviceMessage, SCAN_FILE_PATH_MAX_LENGTH, read_device_message};
-use crate::device::{Endpoint, EndpointState};
+use crate::device::{Device, Endpoint, EndpointState, Transport, TransportPreference};
 use crate::helper::{AppInfo, Helper, ImageSink, image_fingerprint};
 use crate::input::{KEYBOARD_NAME, KEYBOARD_UHID_ID, KeyEvent, Keyboard, KeyboardConfig, Mouse, MouseButton, PhoneLayout};
 use crate::jitter::Pacer;
 use crate::preset::Preset;
 use crate::resources::Resources;
 use crate::server::{LogTail, ServerParams, TunnelMode};
+use crate::tasks::{RestoreReport, WindowTask};
 use crate::video::{Demuxer, NalFormat, VideoCodec, VideoConfig, VideoEvent, VideoFrame};
 use crate::{Error, Result};
 
@@ -80,6 +98,61 @@ const GATE_OPEN: u8 = 0;
 const GATE_WAITING: u8 = 1;
 /// RESET_VIDEO sent: dropping frames until the new capture's VideoConfig.
 const GATE_RESET_SENT: u8 = 2;
+// ---- Phase 4b (D-023): window tracking and liveness -------------------------------------------
+/// The tracker refreshes the display's window list this often (one `cmd activity stack list`,
+/// ~70 ms over USB, ~80 ms over Wi-Fi, measured). The same call is the liveness probe.
+const TRACK_INTERVAL: Duration = Duration::from_secs(3);
+/// After a click or a window activation the list is refreshed this soon (windows moved).
+const TRACK_POKE_DELAY: Duration = Duration::from_millis(700);
+/// One liveness probe may take this long (a working phone answers in 50–130 ms, measured).
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// This many probes in a row failing, with no video in between, end the session as lost. A static
+/// desktop sends no frames for up to ~9 s (measured), so silence alone never does.
+const PROBES_BEFORE_LOST: u32 = 2;
+/// adb commands at stop after the connection was lost (the phone may not answer at all).
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
+/// A restore waits this long for DeX's `Desk` on the new display.
+const DESK_WAIT: Duration = Duration::from_secs(8);
+/// … then this long for DeX to take its old windows back by itself, before moving the rest
+/// (it did in early runs, not in later ones; see [`crate::tasks`]). A move of a window DeX has
+/// just taken back is harmless (it only comes to the front).
+const DEX_READOPT_WAIT: Duration = Duration::from_millis(500);
+
+/// Per-transport defaults (D-023, FINDINGS §8). [`Session::start`] applies the Wi-Fi one to a
+/// Wi-Fi endpoint: [`SessionOptions::wifi_bit_rate`] / [`SessionOptions::wifi_jitter_buffer_ms`]
+/// override it; a preset larger than `max_preset` is replaced by `max_preset`; `keep_active` is
+/// forced on (D-015: the phone isn't kept awake by a cable).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransportProfile {
+    pub jitter_buffer_ms: u32,
+    pub bit_rate: u32,
+    /// Presets with more pixels than this become this one.
+    pub max_preset: Option<Preset>,
+}
+
+impl TransportProfile {
+    /// USB: the session's own values (0 ms buffer: passthrough).
+    pub const USB: TransportProfile = TransportProfile { jitter_buffer_ms: 0, bit_rate: 8_000_000, max_preset: None };
+    /// Wi-Fi: 30 ms buffer (FINDINGS §8: halves the late frames), HEVC 8 Mbit/s, 4K capped to the
+    /// default 1920×1200 (D-023).
+    // 50 ms, not 30: FINDINGS §15 (hiccups 0–4 vs 0–12, p99 21–23 vs 19–79 ms, +0–2 ms median latency).
+    pub const WIFI: TransportProfile = TransportProfile { jitter_buffer_ms: 50, bit_rate: 8_000_000, max_preset: Some(Preset::DEFAULT) };
+
+    pub fn for_transport(transport: Transport) -> TransportProfile {
+        match transport {
+            Transport::Usb => TransportProfile::USB,
+            Transport::Wifi => TransportProfile::WIFI,
+        }
+    }
+
+    /// `preset`, or `max_preset` if `preset` has more pixels.
+    pub fn cap(&self, preset: Preset) -> Preset {
+        match self.max_preset {
+            Some(max) if u64::from(preset.width) * u64::from(preset.height) > u64::from(max.width) * u64::from(max.height) => max,
+            _ => preset,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct SessionOptions {
@@ -134,6 +207,44 @@ pub struct SessionOptions {
     /// after the start instead of 0.85–0.99 s). Only with `desktop_mode` (without it the display
     /// mirrors the phone by design). Default true.
     pub hide_startup_mirror: bool,
+    /// Phase 4b (D-023): start the server with `vd_destroy_content=false`
+    /// (`S/Options.java:527`, `S/video/NewDisplayCapture.java:218-219`), so when the display goes
+    /// away without [`Session::stop`] (Wi-Fi drop, crash, [`Session::stop_keeping_windows`]) its
+    /// apps move to the phone's own display instead of being closed, and a later session can move
+    /// them back ([`SessionOptions::restore_tasks`]). [`Session::stop`] still closes them first
+    /// (FINDINGS §9), so a normal stop leaves nothing behind either way. Default true.
+    pub keep_windows_on_loss: bool,
+    /// Phase 4b: the transport [`Session::start_on_device`] picks (USB first by default).
+    /// [`Session::start`] takes an endpoint and ignores it.
+    pub transport: TransportPreference,
+    /// Phase 4b: the bit rate on a Wi-Fi endpoint (`bit_rate` is then ignored). `None`: the Wi-Fi
+    /// default, [`TransportProfile::WIFI`] (8 Mbit/s).
+    pub wifi_bit_rate: Option<u32>,
+    /// Phase 4b: the jitter buffer on a Wi-Fi endpoint (`jitter_buffer_ms` is then ignored).
+    /// `None`: [`TransportProfile::WIFI`] (50 ms).
+    pub wifi_jitter_buffer_ms: Option<u32>,
+    /// Phase 4b: app tasks of an earlier session to bring back onto this display once DeX is up
+    /// (ids from [`Session::window_tasks`] or [`StopReport::kept_window_tasks`], bottom first).
+    /// Runs in the background after `start` returns; [`Session::last_restore`] has the result.
+    pub restore_tasks: Vec<i32>,
+}
+
+impl SessionOptions {
+    /// These options as a session on `transport` uses them ([`TransportProfile`]).
+    pub fn for_transport(mut self, transport: Transport) -> SessionOptions {
+        if transport == Transport::Wifi {
+            let profile = TransportProfile::WIFI;
+            self.bit_rate = self.wifi_bit_rate.unwrap_or(profile.bit_rate);
+            self.jitter_buffer_ms = self.wifi_jitter_buffer_ms.unwrap_or(profile.jitter_buffer_ms);
+            let capped = profile.cap(self.preset);
+            if capped != self.preset {
+                crate::info!("preset {} is too large for Wi-Fi; using {capped}", self.preset);
+                self.preset = capped;
+            }
+            self.keep_active = true;
+        }
+        self
+    }
 }
 
 impl Default for SessionOptions {
@@ -157,6 +268,11 @@ impl Default for SessionOptions {
             screen_off: false,
             app_info: false,
             hide_startup_mirror: true,
+            keep_windows_on_loss: true,
+            transport: TransportPreference::Auto,
+            wifi_bit_rate: None,
+            wifi_jitter_buffer_ms: None,
+            restore_tasks: Vec::new(),
         }
     }
 }
@@ -227,6 +343,21 @@ pub struct StopReport {
     /// The phone helper (image clipboard) exited by itself within 1 s of its socket closing
     /// (otherwise it was killed); `None` if it wasn't running.
     pub helper_exited_cleanly: Option<bool>,
+    /// Phase 4b: [`Session::stop_keeping_windows`] left these app tasks alive (they move to the
+    /// phone's own display; pass them to [`SessionOptions::restore_tasks`]). Bottom first. Empty
+    /// after a normal stop, which closes them (FINDINGS §9).
+    pub kept_window_tasks: Vec<i32>,
+}
+
+/// How [`Session::stop_with`] treats the display's app windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StopMode {
+    /// Close them first (`stack remove`, FINDINGS §9): nothing is left on the phone. The default.
+    #[default]
+    CloseWindows,
+    /// Leave them alive: with `keep_windows_on_loss` they move to the phone's own display, and the
+    /// next session's [`SessionOptions::restore_tasks`] brings them back (transport switch, D-023).
+    KeepWindows,
 }
 
 pub struct Session {
@@ -307,6 +438,28 @@ struct Inner {
     gate: AtomicU8,
     /// App labels and icons by package, kept for the session (APP_INFO answers).
     apps: Mutex<HashMap<String, AppInfo>>,
+    // ---- Phase 4b (D-023) ----
+    transport: Transport,
+    /// The preset in use (after the transport's cap; updated by `set_preset`).
+    preset: Mutex<Preset>,
+    bit_rate: u32,
+    jitter_buffer_ms: u32,
+    /// Started with `vd_destroy_content=false` (SessionOptions::keep_windows_on_loss).
+    keep_windows: bool,
+    /// The display's app windows as last seen, bottom first. Kept after the session ends.
+    window_tasks: Mutex<Vec<WindowTask>>,
+    /// The session's clock origin.
+    epoch: Instant,
+    /// Milliseconds since `epoch`, plus 1, of the latest video event (0: none yet).
+    last_video: AtomicU64,
+    /// The tracker found the phone unresponsive and closed the sockets (ends as Disconnected).
+    lost: AtomicBool,
+    /// A requested early refresh of the window list (after a click), for the tracker.
+    track_poke: Mutex<Option<Instant>>,
+    /// Wakes the tracker for a poke or at stop.
+    track_wake: Condvar,
+    /// The result of the restore asked for with SessionOptions::restore_tasks.
+    restore_report: Mutex<Option<RestoreReport>>,
 }
 
 struct InputState {
@@ -351,6 +504,8 @@ impl Session {
     /// On success the listener gets `Connected` first and `Ended` last, exactly once. On failure
     /// it gets nothing, and everything changed so far has been undone.
     pub fn start(adb: &Adb, resources: &Resources, endpoint: &Endpoint, options: SessionOptions, listener: Arc<dyn SessionListener>) -> Result<Session> {
+        // Phase 4b: the transport's defaults (Wi-Fi: 50 ms buffer, 8 Mbit/s, 4K capped).
+        let options = options.for_transport(endpoint.transport);
         match &endpoint.state {
             EndpointState::Ready => {}
             EndpointState::Unauthorized => return Err(Error::DeviceUnauthorized { serial: endpoint.serial.clone() }),
@@ -404,7 +559,7 @@ impl Session {
             }
         }
         let restore_on_error = |e: Error| -> Error {
-            restore(adb, &serial, &device_id, options.state_dir.as_deref(), &changed);
+            restore(adb, &serial, &device_id, options.state_dir.as_deref(), &changed, crate::adb::DEFAULT_TIMEOUT);
             e
         };
 
@@ -487,6 +642,18 @@ impl Session {
             first_frame: AtomicBool::new(false),
             gate: AtomicU8::new(if options.hide_startup_mirror && options.desktop_mode { GATE_WAITING } else { GATE_OPEN }),
             apps: Mutex::new(HashMap::new()),
+            transport: endpoint.transport,
+            preset: Mutex::new(options.preset),
+            bit_rate: options.bit_rate,
+            jitter_buffer_ms: options.jitter_buffer_ms,
+            keep_windows: options.keep_windows_on_loss,
+            window_tasks: Mutex::new(Vec::new()),
+            epoch: Instant::now(),
+            last_video: AtomicU64::new(0),
+            lost: AtomicBool::new(false),
+            track_poke: Mutex::new(None),
+            track_wake: Condvar::new(),
+            restore_report: Mutex::new(None),
         });
 
         // 5. Threads: video -> pacer -> listener; control -> log.
@@ -529,7 +696,33 @@ impl Session {
                 Err(e) => crate::warn!("image clipboard and app icons unavailable: {e}"),
             }
         }
+        // 8. Phase 4b (D-023): the window tracker, which is also the liveness probe, and the
+        //    restore of an earlier session's windows (both in the background).
+        {
+            let inner = session.inner.clone();
+            if let Err(e) = thread::Builder::new().name("phonestra-tracker".into()).spawn(move || tracker_thread(inner)) {
+                crate::warn!("window tracking and the liveness check are off: {e}");
+            }
+        }
+        if !options.restore_tasks.is_empty() {
+            let inner = session.inner.clone();
+            let ids = options.restore_tasks.clone();
+            if let Err(e) = thread::Builder::new().name("phonestra-restore".into()).spawn(move || {
+                let report = inner.restore_windows(&ids);
+                *lock(&inner.restore_report) = Some(report);
+            }) {
+                crate::warn!("the earlier windows can't be brought back: {e}");
+            }
+        }
         Ok(session)
+    }
+
+    /// [`Session::start`] on `device`'s endpoint for [`SessionOptions::transport`] (USB first by
+    /// default; Wi-Fi: Wireless debugging before `adb tcpip`). Errors as
+    /// [`Device::select_endpoint`] when that transport has no ready endpoint.
+    pub fn start_on_device(adb: &Adb, resources: &Resources, device: &Device, options: SessionOptions, listener: Arc<dyn SessionListener>) -> Result<Session> {
+        let endpoint = device.select_endpoint(options.transport)?.clone();
+        Session::start(adb, resources, &endpoint, options, listener)
     }
 
     pub fn device_name(&self) -> &str {
@@ -555,6 +748,54 @@ impl Session {
         self.inner.log_tail.text()
     }
 
+    // ---- Phase 4b (D-023) ----------------------------------------------------------------------
+
+    /// The transport this session runs on.
+    pub fn transport(&self) -> Transport {
+        self.inner.transport
+    }
+
+    /// The preset in use: after the transport's cap ([`TransportProfile`]) and any
+    /// [`Session::set_preset`].
+    pub fn preset(&self) -> Preset {
+        *lock(&self.inner.preset)
+    }
+
+    /// The video bit rate in use (bits/s), after the transport's defaults.
+    pub fn bit_rate(&self) -> u32 {
+        self.inner.bit_rate
+    }
+
+    /// The jitter buffer in use (ms), after the transport's defaults.
+    pub fn jitter_buffer_ms(&self) -> u32 {
+        self.inner.jitter_buffer_ms
+    }
+
+    /// The app windows on the display as last seen, **bottom first** (refreshed every 3 s, ~0.7 s
+    /// after a click or an activation, and by [`Session::windows`]). Still answers after the
+    /// session ended: after a Wi-Fi drop, pass the ids to the next session's
+    /// [`SessionOptions::restore_tasks`]. Cheap (no adb).
+    pub fn window_tasks(&self) -> Vec<WindowTask> {
+        lock(&self.inner.window_tasks).clone()
+    }
+
+    /// The restore asked for with [`SessionOptions::restore_tasks`], once it has finished.
+    pub fn last_restore(&self) -> Option<RestoreReport> {
+        lock(&self.inner.restore_report).clone()
+    }
+
+    /// Bring app tasks of an earlier session (`task_ids`, bottom first) onto this display. Waits
+    /// for DeX's Desk, gives DeX 0.5 s to take its old windows back by itself (it sometimes does),
+    /// then moves the others into the Desk and puts back their last known bounds (see
+    /// [`crate::tasks`]). **Blocks**: ~1–2 s (measured over Wi-Fi: Desk found 0.14 s into the
+    /// restore, 3 windows moved, done after 2.3 s with the earlier 1.5 s wait).
+    pub fn restore_windows(&self, task_ids: &[i32]) -> Result<RestoreReport> {
+        self.check_running()?;
+        let report = self.inner.restore_windows(task_ids);
+        *lock(&self.inner.restore_report) = Some(report.clone());
+        Ok(report)
+    }
+
     /// Switch the running display to `preset` without a restart (D-012):
     /// `wm density DPI -d <id>`, then RESIZE_DISPLAY on the control socket. The server resizes
     /// the flex virtual display, picking up the new density (`S/video/NewDisplayCapture.java:356-373`),
@@ -564,6 +805,11 @@ impl Session {
     pub fn set_preset(&self, preset: Preset) -> Result<()> {
         preset.validate()?;
         let inner = &self.inner;
+        let capped = TransportProfile::for_transport(inner.transport).cap(preset);
+        if capped != preset {
+            crate::info!("preset {preset} is too large for {}; using {capped}", inner.transport.as_str());
+        }
+        let preset = capped;
         if inner.stopping.load(Ordering::SeqCst) || inner.ended.load(Ordering::SeqCst) {
             return Err(Error::InvalidArgument("the session has ended".into()));
         }
@@ -574,6 +820,7 @@ impl Session {
             return Err(Error::InvalidArgument(format!("preset {preset} is too large")));
         };
         self.send_control(ControlMessage::ResizeDisplay { width, height })?;
+        *lock(&inner.preset) = preset;
         crate::info!("display {id} switched to {preset}");
         Ok(())
     }
@@ -749,7 +996,9 @@ impl Session {
     /// activity. `am stack move-task` doesn't reorder DeX windows (measured, FINDINGS §12).
     pub fn activate_window(&self, window: &WindowInfo) -> Result<()> {
         self.check_running()?;
-        self.inner.activate(&window.package, &window.component)
+        let result = self.inner.activate(&window.package, &window.component);
+        self.inner.poke_tracker();
+        result
     }
 
     /// Turn the phone's own screen off (`true`) or back on (`false`) while connected
@@ -905,6 +1154,8 @@ impl Session {
         drop(input);
         self.write_control(&[message])?;
         if !down {
+            // A click may have moved, opened or closed a window.
+            self.inner.poke_tracker();
             // A click in the desktop overview picks a window (that works); then close the
             // overview, which One UI leaves on top. The delay lets the click land first.
             self.close_overview(Duration::from_millis(300));
@@ -1009,8 +1260,24 @@ impl Session {
         self.inner.write_messages(messages)
     }
 
-    /// Stop and clean up (see the module docs). Idempotent; also run on drop.
+    /// Stop and clean up (see the module docs), closing the display's windows first
+    /// ([`StopMode::CloseWindows`]). Idempotent; also run on drop.
     pub fn stop(&self) -> Result<StopReport> {
+        self.stop_with(StopMode::CloseWindows)
+    }
+
+    /// Phase 4b (D-023): stop **without** closing the display's app windows, for a transport
+    /// switch or a quick reconnect. With [`SessionOptions::keep_windows_on_loss`] (the default)
+    /// they move to the phone's own display; pass the returned ids (bottom first) to the next
+    /// session's [`SessionOptions::restore_tasks`]. Without it the server closes them anyway, and
+    /// this is a normal [`Session::stop`].
+    pub fn stop_keeping_windows(&self) -> Result<Vec<i32>> {
+        Ok(self.stop_with(StopMode::KeepWindows)?.kept_window_tasks)
+    }
+
+    /// [`Session::stop`] or [`Session::stop_keeping_windows`]. The first call decides; later
+    /// calls return its report.
+    pub fn stop_with(&self, mode: StopMode) -> Result<StopReport> {
         let inner = &self.inner;
         let me = thread::current().id();
         let on_session_thread = inner.thread_ids.get().is_some_and(|ids| ids.contains(&me)) || inner.helper_thread.get() == Some(&me);
@@ -1029,8 +1296,18 @@ impl Session {
         if let Some(report) = slot.as_ref() {
             return Ok(report.clone());
         }
-        crate::info!("stopping the session on {}", inner.device_id);
+        // The connection ended by itself (cable, Wi-Fi, server): the phone may not answer, so
+        // the cleanup's adb commands get short time limits and may use another endpoint.
+        let ended_before = inner.ended.load(Ordering::SeqCst) || inner.lost.load(Ordering::SeqCst);
+        let mode = if mode == StopMode::KeepWindows && !inner.keep_windows {
+            crate::warn!("windows can't be kept: the session was started with keep_windows_on_loss=false; closing them");
+            StopMode::CloseWindows
+        } else {
+            mode
+        };
+        crate::info!("stopping the session on {}{}", inner.device_id, if mode == StopMode::KeepWindows { ", keeping its windows" } else { "" });
         inner.stopping.store(true, Ordering::SeqCst);
+        inner.track_wake.notify_all();
         // Release held keys and remove the keyboard while the socket is up. The server would
         // close it anyway when it exits (S/control/Controller.java:286-288).
         if !inner.ended.load(Ordering::SeqCst) {
@@ -1045,17 +1322,31 @@ impl Session {
                 crate::debug!("could not remove the keyboard: {e}");
             }
         }
-        // Close the display's apps while it still exists. Otherwise a task that existed before
-        // the session (Android reuses e.g. the Settings task and moves it onto our display) survives
-        // the display's removal inside a DeX "Desk", and the window manager keeps an empty display
-        // object until the phone reboots (FINDINGS §9). Only when the server would destroy the
-        // content anyway (vd_destroy_content=true, our default).
+        let mut kept_window_tasks = Vec::new();
         if !inner.ended.load(Ordering::SeqCst) {
-            match remove_display_tasks(&inner.adb, &inner.serial, inner.display_id) {
-                Ok(0) => {}
-                Ok(n) => crate::debug!("removed {n} root task(s) from display {}", inner.display_id),
-                Err(e) => crate::warn!("could not close the display's apps before stopping: {e}"),
+            match mode {
+                // Close the display's apps while it still exists. Otherwise a task that existed
+                // before the session (Android reuses e.g. the Settings task and moves it onto our
+                // display) survives the display's removal inside a DeX "Desk", and the window
+                // manager keeps an empty display object until the phone reboots (FINDINGS §9).
+                StopMode::CloseWindows => match remove_display_tasks(&inner.adb, &inner.serial, inner.display_id) {
+                    Ok(0) => {}
+                    Ok(n) => crate::debug!("removed {n} root task(s) from display {}", inner.display_id),
+                    Err(e) => crate::warn!("could not close the display's apps before stopping: {e}"),
+                },
+                // A fresh list: the windows the next session should get back.
+                StopMode::KeepWindows => {
+                    match inner.adb.shell_timeout(&inner.serial, "cmd activity stack list", CLEANUP_TIMEOUT) {
+                        Ok(out) => inner.set_window_tasks(crate::tasks::window_tasks(&out.stdout, inner.display_id)),
+                        Err(e) => crate::warn!("could not refresh the window list before stopping (using the last one): {e}"),
+                    }
+                    kept_window_tasks = lock(&inner.window_tasks).iter().map(|t| t.task_id).collect();
+                }
             }
+        } else if mode == StopMode::KeepWindows {
+            // The connection is gone (Wi-Fi drop): nothing closed the windows, so the last list
+            // seen is the one to restore.
+            kept_window_tasks = lock(&inner.window_tasks).iter().map(|t| t.task_id).collect();
         }
         // The phone helper: let its setup finish (it gives up between steps once `stopping` is
         // set), then close its socket along with the server's; it exits when it closes.
@@ -1099,9 +1390,19 @@ impl Session {
         }
         inner.emit_ended(EndReason::Stopped);
 
-        let settings_restored = restore(&inner.adb, &inner.serial, &inner.device_id, inner.state_dir.as_deref(), &inner.changed);
-        let display_removed = display_removed(&inner.adb, &inner.serial, server_gone + DISPLAY_GONE_WAIT);
-        let report = StopReport { server_exited_cleanly, display_removed, settings_restored, helper_exited_cleanly };
+        let timeout = if ended_before { CLEANUP_TIMEOUT } else { crate::adb::DEFAULT_TIMEOUT };
+        let mut serial = inner.serial.clone();
+        let mut settings_restored = restore(&inner.adb, &serial, &inner.device_id, inner.state_dir.as_deref(), &inner.changed, timeout);
+        if !settings_restored && ended_before {
+            // E.g. the Wi-Fi endpoint is gone but the phone is still plugged in.
+            if let Some(other) = other_endpoint(&inner.adb, &inner.device_id, &inner.serial) {
+                crate::info!("restoring the settings through {other}");
+                settings_restored = restore(&inner.adb, &other, &inner.device_id, inner.state_dir.as_deref(), &inner.changed, timeout);
+                serial = other;
+            }
+        }
+        let display_removed = display_removed(&inner.adb, &serial, server_gone + DISPLAY_GONE_WAIT, timeout);
+        let report = StopReport { server_exited_cleanly, display_removed, settings_restored, helper_exited_cleanly, kept_window_tasks };
         crate::info!("session stopped: {report:?}");
         *slot = Some(report.clone());
         Ok(report)
@@ -1117,7 +1418,7 @@ fn connect(adb: &Adb, resources: &Resources, serial: &str, options: &SessionOpti
         bit_rate: options.bit_rate,
         max_fps: options.max_fps,
         keep_active: options.keep_active,
-        vd_destroy_content: true,
+        vd_destroy_content: !options.keep_windows_on_loss,
         tunnel_forward: false,
         clipboard_autosync: options.clipboard_sync,
     };
@@ -1227,11 +1528,140 @@ impl Inner {
     }
 
     /// The app windows on our display, front first (one `adb shell`; see [`Session::windows`]).
+    /// Also refreshes the tracked window list (Phase 4b).
     fn list_windows(&self) -> Result<Vec<RawWindow>> {
-        let script = "dumpsys activity activities | grep -E '^Display #|\\* Task\\{'; echo '#####'; am stack list";
+        let script = "dumpsys activity activities | grep -E '^Display #|\\* Task\\{'; echo '#####'; cmd activity stack list";
         let out = self.adb.shell(&self.serial, script)?;
         let (tasks, stacks) = out.stdout.split_once("#####").unwrap_or((&out.stdout, ""));
+        self.set_window_tasks(crate::tasks::window_tasks(stacks, self.display_id));
         Ok(windows_front_first(tasks, stacks, self.display_id))
+    }
+
+    /// Store a fresh window list (and remember the bounds process-wide, for a later restore).
+    fn set_window_tasks(&self, tasks: Vec<WindowTask>) {
+        crate::tasks::remember(&self.device_id, &tasks);
+        let mut slot = lock(&self.window_tasks);
+        if *slot != tasks {
+            crate::debug!("windows on display {}: {:?}", self.display_id, tasks.iter().map(|t| t.task_id).collect::<Vec<_>>());
+            *slot = tasks;
+        }
+    }
+
+    /// The tracker's verdict: the phone stopped answering. Closing the sockets ends the video
+    /// thread, which reports [`EndReason::Disconnected`].
+    fn declare_lost(&self, failed_probes: u32) {
+        if self.lost.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let silent_ms = match self.last_video.load(Ordering::SeqCst) {
+            0 => self.epoch.elapsed().as_millis() as u64,
+            v => (self.epoch.elapsed().as_millis() as u64).saturating_sub(v - 1),
+        };
+        crate::warn!("the phone stopped answering ({failed_probes} probes failed, no video for {silent_ms} ms): ending the session as disconnected");
+        let _ = self.video.shutdown(Shutdown::Both);
+        let _ = self.control.shutdown(Shutdown::Both);
+    }
+
+    /// See [`Session::restore_windows`] and [`crate::tasks`].
+    fn restore_windows(&self, ids: &[i32]) -> RestoreReport {
+        let t0 = Instant::now();
+        let mut report = RestoreReport { requested: ids.to_vec(), ..RestoreReport::default() };
+        if ids.is_empty() {
+            return report;
+        }
+        let cancelled = || self.stopping.load(Ordering::SeqCst) || self.ended.load(Ordering::SeqCst);
+        let query = "dumpsys activity activities | grep -E '^Display #|\\* Task\\{'";
+        let probe = || self.adb.shell(&self.serial, query).map(|o| crate::tasks::task_map(&o.stdout, self.display_id));
+        // 1. DeX's Desk on our display.
+        let mut map = None;
+        while t0.elapsed() < DESK_WAIT && !cancelled() {
+            match probe() {
+                Ok(m) if m.desk.is_some() => {
+                    map = Some(m);
+                    break;
+                }
+                Ok(_) => {}
+                Err(e) => crate::debug!("restore: {e}"),
+            }
+            thread::sleep(Duration::from_millis(150));
+        }
+        let Some(mut map) = map else {
+            crate::warn!("no DeX desk on display {} after {} ms: the earlier windows stay where they are", self.display_id, t0.elapsed().as_millis());
+            report.failed = ids.to_vec();
+            report.total_ms = t0.elapsed().as_millis() as u64;
+            return report;
+        };
+        report.desk_ms = t0.elapsed().as_millis() as u64;
+        // 2. DeX takes back the windows nobody touched by itself (measured): give it a moment.
+        let settle = Instant::now();
+        loop {
+            let waiting = ids.iter().any(|id| map.all.contains(id) && !map.on_display.contains(id));
+            if !waiting || settle.elapsed() >= DEX_READOPT_WAIT || cancelled() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(200));
+            if let Ok(m) = probe()
+                && m.desk.is_some()
+            {
+                map = m;
+            }
+        }
+        let desk = map.desk.expect("checked above");
+        let mut to_move = Vec::new();
+        for &id in ids {
+            if !map.all.contains(&id) {
+                report.gone.push(id);
+            } else if map.on_display.contains(&id) {
+                report.restored_by_dex.push(id);
+            } else {
+                to_move.push(id);
+            }
+        }
+        // 3. Move the others into the Desk (bottom first: the last ends on top) with their old
+        //    bounds.
+        if !to_move.is_empty() && !cancelled() {
+            let preset = *lock(&self.preset);
+            let with_bounds: Vec<(i32, Option<[i32; 4]>)> = to_move.iter().map(|&id| (id, crate::tasks::remembered_bounds(&self.device_id, id))).collect();
+            let script = crate::tasks::restore_script(&with_bounds, desk, preset.width, preset.height);
+            if let Err(e) = self.adb.shell(&self.serial, &script) {
+                crate::warn!("restore: moving windows {to_move:?} onto display {}: {e}", self.display_id);
+            }
+            match probe() {
+                Ok(m) => {
+                    for id in to_move {
+                        if m.on_display.contains(&id) { report.moved.push(id) } else { report.failed.push(id) }
+                    }
+                }
+                Err(e) => {
+                    crate::warn!("restore: could not check the moved windows: {e}");
+                    report.failed = to_move;
+                }
+            }
+        } else {
+            report.failed = to_move;
+        }
+        report.total_ms = t0.elapsed().as_millis() as u64;
+        crate::info!(
+            "earlier windows on display {}: {} back by DeX itself, {} moved, {} gone, {} failed (desk after {} ms, done after {} ms)",
+            self.display_id,
+            report.restored_by_dex.len(),
+            report.moved.len(),
+            report.gone.len(),
+            report.failed.len(),
+            report.desk_ms,
+            report.total_ms
+        );
+        self.poke_tracker();
+        report
+    }
+
+    /// Ask the tracker for a refresh soon (after a click or an activation).
+    fn poke_tracker(&self) {
+        let mut poke = lock(&self.track_poke);
+        if poke.is_none() {
+            *poke = Some(Instant::now() + TRACK_POKE_DELAY);
+            self.track_wake.notify_all();
+        }
     }
 
     /// Bring `package`'s window to the front on our display (one `adb shell`): start its launcher
@@ -1408,6 +1838,7 @@ fn video_thread(inner: Arc<Inner>, mut demuxer: Demuxer<BufReader<TcpStream>>, j
     let reason = loop {
         match demuxer.next() {
             Ok(Some(event)) => {
+                inner.last_video.store(inner.epoch.elapsed().as_millis() as u64 + 1, Ordering::SeqCst);
                 if let VideoEvent::Config(c) = &event {
                     crate::info!("video config {}x{} ({} parameter sets)", c.width, c.height, c.parameter_sets.len());
                     // Input positions use this size from now on (PROTOCOL.md §6.3).
@@ -1446,7 +1877,14 @@ fn video_thread(inner: Arc<Inner>, mut demuxer: Demuxer<BufReader<TcpStream>>, j
         }
     };
     pacer.close();
-    let reason = if inner.stopping.load(Ordering::SeqCst) { EndReason::Stopped } else { reason };
+    let reason = if inner.stopping.load(Ordering::SeqCst) {
+        EndReason::Stopped
+    } else if inner.lost.load(Ordering::SeqCst) {
+        // The tracker closed the sockets: the phone stopped answering (Wi-Fi lost).
+        EndReason::Disconnected
+    } else {
+        reason
+    };
     if reason != EndReason::Stopped {
         crate::warn!("session on {} ended: {reason:?}", inner.device_id);
         let tail = inner.log_tail.text();
@@ -1455,6 +1893,67 @@ fn video_thread(inner: Arc<Inner>, mut demuxer: Demuxer<BufReader<TcpStream>>, j
         }
     }
     inner.emit_ended(reason);
+}
+
+/// Phase 4b (D-023): keeps [`Inner::window_tasks`] fresh (every [`TRACK_INTERVAL`], sooner after
+/// a poke) and is the session's liveness check. A dead Wi-Fi link doesn't always close the
+/// sockets: the video then just stops, which a static desktop also does (no frames for up to
+/// ~9 s, measured). So the session counts as lost only when [`PROBES_BEFORE_LOST`] probes in a row
+/// fail (each limited to [`PROBE_TIMEOUT`], 0.5 s apart) with no video in between. It then closes
+/// the sockets, and the session ends as [`EndReason::Disconnected`].
+fn tracker_thread(inner: Arc<Inner>) {
+    let mut failures = 0u32;
+    let mut next = Instant::now() + Duration::from_millis(1500);
+    loop {
+        // Wait for the next refresh, a poke, or the end.
+        {
+            let mut poke = lock(&inner.track_poke);
+            loop {
+                if inner.stopping.load(Ordering::SeqCst) || inner.ended.load(Ordering::SeqCst) {
+                    return;
+                }
+                let due = poke.map_or(next, |p| p.min(next));
+                let now = Instant::now();
+                if now >= due {
+                    break;
+                }
+                poke = inner.track_wake.wait_timeout(poke, due - now).unwrap_or_else(|p| p.into_inner()).0;
+            }
+            *poke = None;
+        }
+        let video_before = inner.last_video.load(Ordering::SeqCst);
+        let t = Instant::now();
+        match inner.adb.shell_timeout(&inner.serial, "cmd activity stack list", PROBE_TIMEOUT) {
+            Ok(out) => {
+                if failures > 0 {
+                    crate::info!("the phone answers again (after {failures} failed probe(s))");
+                }
+                failures = 0;
+                if !inner.stopping.load(Ordering::SeqCst) {
+                    inner.set_window_tasks(crate::tasks::window_tasks(&out.stdout, inner.display_id));
+                }
+                next = Instant::now() + TRACK_INTERVAL;
+            }
+            Err(e) => {
+                if inner.stopping.load(Ordering::SeqCst) || inner.ended.load(Ordering::SeqCst) {
+                    return;
+                }
+                if inner.last_video.load(Ordering::SeqCst) != video_before {
+                    crate::debug!("tracker: a probe failed but video is flowing: {e}");
+                    failures = 0;
+                    next = Instant::now() + TRACK_INTERVAL;
+                    continue;
+                }
+                failures += 1;
+                crate::warn!("the phone did not answer within {} ms ({failures}/{PROBES_BEFORE_LOST}): {e}", t.elapsed().as_millis());
+                if failures >= PROBES_BEFORE_LOST {
+                    inner.declare_lost(failures);
+                    return;
+                }
+                next = Instant::now() + Duration::from_millis(500);
+            }
+        }
+    }
 }
 
 /// The startup-mirror gate's thread (SessionOptions::hide_startup_mirror): wait until our
@@ -1575,10 +2074,10 @@ fn control_thread(inner: Arc<Inner>, mut control: BufReader<TcpStream>) {
 }
 
 /// Put back the settings this session changed. True if all of them were restored.
-fn restore(adb: &Adb, serial: &str, device_id: &str, state_dir: Option<&Path>, changed: &[Changed]) -> bool {
+fn restore(adb: &Adb, serial: &str, device_id: &str, state_dir: Option<&Path>, changed: &[Changed], timeout: Duration) -> bool {
     let mut all = true;
     for c in changed {
-        match adb.settings_put(serial, &c.namespace, &c.key, c.previous.as_deref()) {
+        match adb.settings_put_timeout(serial, &c.namespace, &c.key, c.previous.as_deref(), timeout) {
             Ok(()) => {
                 crate::debug!("restored {} {} = {}", c.namespace, c.key, c.previous.as_deref().unwrap_or("null"));
                 if let Some(dir) = state_dir {
@@ -1597,12 +2096,27 @@ fn restore(adb: &Adb, serial: &str, device_id: &str, state_dir: Option<&Path>, c
     all
 }
 
-/// Poll `dumpsys display` until no scrcpy display is left or `deadline` passes.
-/// `None` if the phone can't be asked.
-fn display_removed(adb: &Adb, serial: &str, deadline: Instant) -> Option<bool> {
+/// Another ready endpoint of the phone `device_id` than `serial` (after a lost connection: e.g.
+/// USB when Wi-Fi went away), checked with `getprop ro.serialno`. Candidates are the serials adb
+/// names after the phone: its USB serial (= `ro.serialno` on Samsung phones) and its Wireless
+/// debugging serial (`adb-<ro.serialno>-…`, FINDINGS §8 C1). Short time limits throughout.
+fn other_endpoint(adb: &Adb, device_id: &str, serial: &str) -> Option<String> {
+    let out = adb.run(&["devices", "-l"], CLEANUP_TIMEOUT).ok()?;
+    let tls_prefix = format!("adb-{device_id}-");
+    crate::device::parse_devices_l(&out.stdout)
+        .into_iter()
+        .map(|(e, _)| e)
+        .filter(|e| e.state == EndpointState::Ready && e.serial != serial && (e.serial == device_id || e.serial.starts_with(&tls_prefix)))
+        .find(|e| adb.shell_timeout(&e.serial, "getprop ro.serialno", CLEANUP_TIMEOUT).is_ok_and(|o| o.stdout.trim() == device_id))
+        .map(|e| e.serial)
+}
+
+/// Poll `dumpsys display` until no scrcpy display is left or `deadline` passes (each check may
+/// take up to `timeout`). `None` if the phone can't be asked.
+fn display_removed(adb: &Adb, serial: &str, deadline: Instant, timeout: Duration) -> Option<bool> {
     let command = format!("dumpsys display | grep -c '{SCRCPY_DISPLAY_UNIQUE_ID_PREFIX}' || true");
     loop {
-        let count: usize = match adb.shell(serial, &command) {
+        let count: usize = match adb.shell_timeout(serial, &command, timeout) {
             Ok(out) => out.stdout.trim().parse().ok()?,
             Err(e) => {
                 crate::debug!("display check: {e}");
@@ -1840,6 +2354,26 @@ mod tests {
         assert!(c.prepare_image(a));
         c.forget_image(a);
         assert!(c.prepare_image(a));
+    }
+
+    #[test]
+    fn transport_profiles_apply_wifi_defaults_and_overrides() {
+        let usb = SessionOptions { jitter_buffer_ms: 7, bit_rate: 6_000_000, keep_active: false, preset: Preset::BUILTIN[3], ..SessionOptions::default() };
+        let same = usb.clone().for_transport(Transport::Usb);
+        assert_eq!((same.jitter_buffer_ms, same.bit_rate, same.preset, same.keep_active), (7, 6_000_000, Preset::BUILTIN[3], false), "USB: as given");
+        let wifi = usb.clone().for_transport(Transport::Wifi);
+        assert_eq!((wifi.jitter_buffer_ms, wifi.bit_rate), (50, 8_000_000), "Wi-Fi defaults (D-023)");
+        assert_eq!(wifi.preset, Preset::DEFAULT, "4K becomes 1920x1200 on Wi-Fi");
+        assert!(wifi.keep_active, "D-015: always on over Wi-Fi");
+        let custom = SessionOptions { wifi_bit_rate: Some(12_000_000), wifi_jitter_buffer_ms: Some(0), preset: Preset::BUILTIN[1], ..usb }.for_transport(Transport::Wifi);
+        assert_eq!((custom.jitter_buffer_ms, custom.bit_rate, custom.preset), (0, 12_000_000, Preset::BUILTIN[1]), "the app's overrides; 1080p is not capped");
+        let cap = TransportProfile::WIFI;
+        assert_eq!(cap.cap(Preset { width: 2560, height: 1600, dpi: 280 }), Preset::DEFAULT);
+        assert_eq!(cap.cap(Preset::BUILTIN[2]), Preset::BUILTIN[2]);
+        assert_eq!(TransportProfile::USB.cap(Preset::BUILTIN[3]), Preset::BUILTIN[3]);
+        assert_eq!(TransportProfile::for_transport(Transport::Wifi), TransportProfile::WIFI);
+        let d = SessionOptions::default();
+        assert!(d.keep_windows_on_loss && d.restore_tasks.is_empty() && d.transport == TransportPreference::Auto);
     }
 
     #[test]

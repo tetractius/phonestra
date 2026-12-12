@@ -41,8 +41,10 @@ pub mod preset;
 pub mod resources;
 pub mod server;
 pub mod session;
+pub mod tasks;
 pub mod video;
 pub mod watcher;
+pub mod wifi;
 
 mod helper;
 mod process;

@@ -46,7 +46,7 @@ public final class FileStreamSource: StreamSource, @unchecked Sendable {
 
     /// A recording has no phone to type into: the input options and all input calls are ignored
     /// (the protocol's default no-ops).
-    public func start(preset: Preset, input: InputOptions, listener: StreamListener) throws {
+    public func start(preset: Preset, input: InputOptions, connection: ConnectOptions, listener: StreamListener) throws {
         try start(preset: preset, listener: listener)
     }
 

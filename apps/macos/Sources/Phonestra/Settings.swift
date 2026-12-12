@@ -9,6 +9,21 @@ enum Settings {
     private static let imageClipboardKey = "imageClipboard"
     private static let stripImageLocationKey = "stripImageLocation"
 
+    private static let wifiBitRateKey = "wifiBitRateMbps"
+    private static let wifiPhoneNameKey = "wifiPhoneName"
+
+    /// Quality ▸ Wi-Fi Bit Rate, Mbit/s (Phase 4b, D-023). Default 8.
+    static var wifiBitRateMbps: Int {
+        get { (UserDefaults.standard.object(forKey: wifiBitRateKey) as? Int).flatMap { [4, 8, 12, 16].contains($0) ? $0 : nil } ?? 8 }
+        set { UserDefaults.standard.set(newValue, forKey: wifiBitRateKey) }
+    }
+
+    /// The last phone seen over Wi-Fi ("SM-S928B"), for the "Wireless debugging is off" hint.
+    static var wifiPhoneName: String? {
+        get { UserDefaults.standard.string(forKey: wifiPhoneNameKey) }
+        set { UserDefaults.standard.set(newValue, forKey: wifiPhoneNameKey) }
+    }
+
     private static let connectAutomaticallyKey = "connectAutomatically"
     private static let turnScreenOffKey = "turnPhoneScreenOff"
     private static let captureSystemShortcutsKey = "captureSystemShortcuts"

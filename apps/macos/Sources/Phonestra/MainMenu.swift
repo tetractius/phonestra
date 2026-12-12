@@ -30,12 +30,26 @@ enum MainMenu {
         item(in: device, "Connect", #selector(AppDelegate.connect(_:)), "k", target: target)
         item(in: device, "Disconnect", #selector(AppDelegate.disconnect(_:)), "k", extra: .shift, target: target)
         device.addItem(.separator())
+        device.addItem(withTitle: "Switch to USB", action: #selector(AppDelegate.switchToUSB(_:)), keyEquivalent: "").target = target
+        device.addItem(withTitle: "Switch to Wi-Fi", action: #selector(AppDelegate.switchToWifi(_:)), keyEquivalent: "").target = target
+        device.addItem(withTitle: "Pair Phone over Wi-Fi…", action: #selector(AppDelegate.pairOverWifi(_:)), keyEquivalent: "").target = target
+        device.addItem(.separator())
         device.addItem(withTitle: "Connect Automatically", action: #selector(AppDelegate.toggleConnectAutomatically(_:)), keyEquivalent: "").target = target
         device.addItem(withTitle: "Turn Phone Screen Off While Connected", action: #selector(AppDelegate.toggleScreenOff(_:)), keyEquivalent: "").target = target
 
         let presets = submenu(in: main, title: "Preset")
         for (index, preset) in Preset.builtin.enumerated() {
             item(in: presets, preset.menuTitle, #selector(AppDelegate.selectPreset(_:)), "\(index + 1)", target: target).tag = index
+        }
+
+        // Phase 4b (D-023): Wi-Fi quality. USB keeps its own profile.
+        let quality = submenu(in: main, title: "Quality")
+        quality.addItem(withTitle: "Wi-Fi Bit Rate", action: nil, keyEquivalent: "")
+        for mbps in [4, 8, 12, 16] {
+            let entry = quality.addItem(withTitle: "\(mbps) Mbit/s\(mbps == 8 ? " (default)" : "")", action: #selector(AppDelegate.selectWifiBitRate(_:)), keyEquivalent: "")
+            entry.tag = mbps
+            entry.indentationLevel = 1
+            entry.target = target
         }
 
         let view = submenu(in: main, title: "View")

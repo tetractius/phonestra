@@ -92,15 +92,56 @@ final class AutoConnectTests: XCTestCase {
     func testConnectsOnlyWhenAPhoneBecomesReady() {
         var auto = AutoConnect()
         XCTAssertEqual(auto.update([]).summary, .noPhone)
-        let unauthorized = PhoneDevice(serial: "R5CX00TEST01", model: nil, state: .unauthorized)
+        let unauthorized = PhoneDevice(serial: "R5CX00TEST01", model: nil, usb: .unauthorized)
         XCTAssertEqual(auto.update([unauthorized]).connect, false)
         XCTAssertEqual(AutoConnect.summary([unauthorized]), .unauthorized)
-        let ready = PhoneDevice(serial: "R5CX00TEST01", model: "SM-S928B", state: .ready)
+        let ready = PhoneDevice(serial: "R5CX00TEST01", model: "SM-S928B", usb: .ready)
         let r = auto.update([ready])
         XCTAssertTrue(r.connect)
         XCTAssertEqual(r.summary, .ready(name: "SM-S928B"))
         XCTAssertFalse(auto.update([ready]).connect, "still plugged in (e.g. after Disconnect)")
         XCTAssertFalse(auto.update([]).connect)
         XCTAssertTrue(auto.update([ready]).connect, "plugged in again")
+    }
+
+    func testEachTransportCountsOnItsOwn() {
+        var auto = AutoConnect()
+        let both = PhoneDevice(serial: "R5CX00TEST01", model: "SM-S928B", usb: .ready, wifi: .ready)
+        let wifiOnly = PhoneDevice(serial: "R5CX00TEST01", model: "SM-S928B", wifi: .ready)
+        XCTAssertTrue(auto.update([wifiOnly]).connect, "at the desk: Wi-Fi alone connects (D-023)")
+        XCTAssertEqual(wifiOnly.state, .wireless)
+        XCTAssertTrue(auto.update([both]).connect, "plugged in while reachable over Wi-Fi")
+        XCTAssertFalse(auto.update([wifiOnly]).connect, "unplugged: Wi-Fi was there already (the app offers it)")
+        XCTAssertFalse(auto.update([]).connect, "Wi-Fi dropped")
+        XCTAssertTrue(auto.update([wifiOnly]).connect, "Wi-Fi back: reconnect")
+        XCTAssertEqual(AutoConnect.summary([wifiOnly]), .ready(name: "SM-S928B"))
+    }
+
+    func testWifiPausedAfterDisconnectButCableStillConnects() {
+        var auto = AutoConnect()
+        let wifiOnly = PhoneDevice(serial: "R5CX00TEST01", model: "SM-S928B", wifi: .ready)
+        let both = PhoneDevice(serial: "R5CX00TEST01", model: "SM-S928B", usb: .ready, wifi: .ready)
+        XCTAssertTrue(auto.update([wifiOnly]).connect)
+        auto.wifiPaused = true // the user pressed Disconnect
+        XCTAssertFalse(auto.update([]).connect)
+        XCTAssertFalse(auto.update([wifiOnly]).connect, "the phone's Wi-Fi came back by itself")
+        XCTAssertTrue(auto.update([both]).connect, "plugging in is a request")
+        auto.wifiPaused = false
+        XCTAssertFalse(auto.update([wifiOnly]).connect)
+        XCTAssertFalse(auto.update([]).connect)
+        XCTAssertTrue(auto.update([wifiOnly]).connect)
+    }
+}
+
+final class WindowRestoreTests: XCTestCase {
+    func testNoticeOnlyWhenWindowsWereLost() {
+        XCTAssertNil(WindowRestore(requested: 3, back: 3, lost: 0).notice)
+        XCTAssertEqual(WindowRestore(requested: 3, back: 2, lost: 1).notice, "1 window closed on the phone while it was disconnected.")
+        XCTAssertEqual(WindowRestore(requested: 3, back: 1, lost: 2).notice, "2 windows closed on the phone while it was disconnected.")
+    }
+
+    func testWifiTitleShowsBitRate() {
+        XCTAssertEqual(WindowTitle.streaming(transport: .wifi, fps: 60, kbitPerSecond: 7900), "Wi-Fi · 60 fps · 7.9 Mbit/s")
+        XCTAssertFalse(WindowTitle.streaming(transport: .usb, fps: 60, kbitPerSecond: 7900).contains("Mbit/s"))
     }
 }

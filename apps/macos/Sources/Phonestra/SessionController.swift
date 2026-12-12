@@ -63,16 +63,25 @@ final class SessionController {
     // MARK: - Connect / disconnect
 
     /// `userInitiated: false` (launch): "no phone" stays a quiet placeholder instead of an alert.
-    func connect(userInitiated: Bool) {
+    /// `transport`: `.auto` is USB if plugged in, else Wi-Fi. Windows kept from a lost or
+    /// switched session are restored (D-023).
+    func connect(userInitiated: Bool, transport: ConnectOptions.Transport = .auto) {
         guard state == .idle else { return }
+        if userInitiated { autoConnect.wifiPaused = false }
         generation += 1
         let gen = generation
         cancelRequested = false
         state = .connecting
-        window.showConnecting()
+        if reconnectDeadline != nil {
+            window.showConnecting(Self.reconnectingText, action: { [weak self] in self?.cancelReconnect() })
+        } else {
+            window.showConnecting()
+        }
         let preset = Settings.preset
         let options = input.sessionOptions()
         inputOptions = options
+        let connection = ConnectOptions(transport: transport, wifiBitRateMbps: Settings.wifiBitRateMbps, restoreTasks: keptWindows)
+        if !keptWindows.isEmpty { Log.shared.info("restoring \(keptWindows.count) window(s) from the last session", tag: "session") }
         let bridge = ListenerBridge(renderer: renderer) { [weak self] event in
             // Ordered hops to the main thread (a Task per event would not keep the order).
             onMainRunLoop { self?.handle(event, generation: gen) }
@@ -86,14 +95,19 @@ final class SessionController {
             let result: Result<Void, Error> = Result {
                 let source = try existing ?? makeSource()
                 created = source
-                try source.start(preset: preset, input: options, listener: bridge)
+                try source.start(preset: preset, input: options, connection: connection, listener: bridge)
             }
             onMainRunLoop { self.started(result, source: created, generation: gen, userInitiated: userInitiated) }
         }
     }
 
-    /// Stops the session (off the main thread); `completion` runs once it has ended.
-    func disconnect(completion: (() -> Void)? = nil) {
+    /// Stops the session (off the main thread); `completion` runs once it has ended. `byUser`:
+    /// the phone's Wi-Fi coming back later doesn't reconnect by itself (D-023).
+    func disconnect(byUser: Bool = false, completion: (() -> Void)? = nil) {
+        if byUser {
+            autoConnect.wifiPaused = true
+            if reconnectDeadline != nil { endReconnect() }
+        }
         if let completion { stopWaiters.append(completion) }
         switch state {
         case .idle:
@@ -160,9 +174,15 @@ final class SessionController {
             }
             // The session may already have ended (onEnded overtook this completion).
             guard state == .connecting else { return }
+            currentTransport = source?.transport
+            let restoring = !keptWindows.isEmpty
+            keptWindows = []
+            endReconnect()
             state = .streaming
-            Log.shared.info("started (\(source?.kind ?? "?"))", tag: "session")
+            Log.shared.info("started (\(source?.kind ?? "?")\(currentTransport.map { ", \($0.rawValue)" } ?? ""))", tag: "session")
+            if currentTransport == .wifi, let name = deviceName { Settings.wifiPhoneName = name }
             startStatsTimer()
+            if restoring { checkRestore(generation: gen) }
             if let source, let inputOptions {
                 input.attach(source, options: inputOptions)
                 window.setCapturing(true)
@@ -171,6 +191,11 @@ final class SessionController {
             Log.shared.error("start failed: \(error)", tag: "session")
             let wasCancelled = cancelRequested
             sessionEnded()
+            if reconnectDeadline != nil, !wasCancelled {
+                // Still waiting for the phone: the reconnect timer tries again.
+                window.showConnecting(Self.reconnectingText, action: { [weak self] in self?.cancelReconnect() })
+                return
+            }
             window.showMessage(wasCancelled ? MainWindowController.connectHint : Self.message(for: error))
             let quiet = wasCancelled || (!userInitiated && Self.isNoDevice(error))
             if !quiet {
@@ -205,11 +230,19 @@ final class SessionController {
             // Ended by the phone side (cable pulled, server gone): still run the core's stop so it
             // restores what it can and releases the session. Idempotent in the core.
             let endedByPhone = state == .streaming
+            let lost = currentTransport
             sessionEnded()
-            if endedByPhone { stopSource(generation: generation) }
+            // Keep the windows (they move to the phone's own display) for the next session.
+            if endedByPhone { stopSource(generation: generation, keepWindows: true) }
             switch reason {
             case EndReason.stopped:
                 window.showMessage(MainWindowController.connectHint)
+            case EndReason.disconnected where endedByPhone && lost == .wifi:
+                beginReconnect()
+            case EndReason.disconnected where endedByPhone && lost == .usb && phoneReady(over: .wifi):
+                window.showMessage("The USB cable was unplugged. Your windows are kept.", button: "Continue over Wi-Fi") { [weak self] in
+                    self?.connect(userInitiated: true, transport: .only(.wifi))
+                }
             case EndReason.disconnected:
                 window.showMessage("The phone disconnected.\n" + MainWindowController.connectHint)
             default:
@@ -221,16 +254,22 @@ final class SessionController {
         }
     }
 
-    private func stopSource(generation gen: Int) {
+    /// `keepWindows`: the session ended by itself; keep its windows for the next one (D-023).
+    private func stopSource(generation gen: Int, keepWindows: Bool = false) {
         guard let source else {
             sessionEnded()
             return
         }
-        Log.shared.info("stopping", tag: "session")
+        Log.shared.info("stopping\(keepWindows ? " (keeping windows)" : "")", tag: "session")
         stopsInFlight += 1
         DispatchQueue.global(qos: .userInitiated).async {
-            source.stop() // blocks up to ~3.5 s; onEnded arrives before it returns
+            // Blocks up to ~3.5 s; onEnded arrives before it returns.
+            let kept = keepWindows ? source.stopKeepingWindows() : { source.stop(); return [Int32]() }()
             onMainRunLoop {
+                if !kept.isEmpty {
+                    self.keptWindows = kept
+                    Log.shared.info("kept \(kept.count) window(s) for the next session", tag: "session")
+                }
                 self.stopsInFlight -= 1
                 Log.shared.info("stop finished", tag: "session")
                 // Normally onEnded already got us here; this covers a source that didn't call it.
@@ -244,9 +283,12 @@ final class SessionController {
     }
 
     private func sessionEnded() {
+        currentTransport = nil
+        window.hideBanner()
         deviceName = nil
         videoSize = nil
         fps = nil
+        kbps = nil
         state = .idle
         cancelRequested = false
         input.detach()
@@ -264,6 +306,111 @@ final class SessionController {
         waiters.forEach { $0() }
     }
 
+    // MARK: - Wi-Fi (Phase 4b, D-023)
+
+    /// The running session's transport.
+    private(set) var currentTransport: PhoneTransport?
+    /// Root tasks of a lost or switched session, restored by the next connect.
+    private var keptWindows: [Int32] = []
+    /// While set, a Wi-Fi drop is being recovered (every 3 s until then).
+    private var reconnectDeadline: TimeInterval?
+    private var reconnectTimer: Timer?
+    private var usbOfferShown = false
+    private var lastDevices: [PhoneDevice] = []
+    static let reconnectSeconds: TimeInterval = 120
+    static let reconnectingText = "The Wi-Fi connection dropped.\nReconnecting… Your windows are kept."
+
+    func phoneReady(over transport: PhoneTransport) -> Bool {
+        lastDevices.contains { $0.isReady(over: transport) }
+    }
+
+    private func beginReconnect() {
+        Log.shared.info("Wi-Fi dropped: reconnecting for up to \(Int(Self.reconnectSeconds)) s", tag: "session")
+        reconnectDeadline = ProcessInfo.processInfo.systemUptime + Self.reconnectSeconds
+        window.showConnecting(Self.reconnectingText, action: { [weak self] in self?.cancelReconnect() })
+        reconnectTimer?.invalidate()
+        reconnectTimer = scheduleOnMain(after: 3, repeats: true) { [weak self] _ in self?.tryReconnect() }
+    }
+
+    private func tryReconnect() {
+        guard let deadline = reconnectDeadline else { return }
+        if ProcessInfo.processInfo.systemUptime > deadline {
+            Log.shared.warn("Wi-Fi reconnect gave up", tag: "session")
+            endReconnect()
+            if state == .idle { window.showMessage("Couldn't reconnect.\n" + wifiHint) }
+            return
+        }
+        // Only when adb has the phone back (mDNS re-adds Wi-Fi 1.4–8 s after it returns).
+        guard state == .idle, stopsInFlight == 0, phoneReady(over: .usb) || phoneReady(over: .wifi) else { return }
+        connect(userInitiated: false)
+    }
+
+    /// The core brings the kept windows back in the background (~1–3 s); say so if some are gone.
+    private func checkRestore(generation gen: Int, attempt: Int = 0) {
+        _ = scheduleOnMain(after: 1.5) { [weak self] _ in
+            guard let self, gen == self.generation, self.state == .streaming, let source = self.source else { return }
+            guard let result = source.windowRestore() else {
+                if attempt < 8 { self.checkRestore(generation: gen, attempt: attempt + 1) }
+                return
+            }
+            Log.shared.info("windows back: \(result.back) of \(result.requested)\(result.lost > 0 ? ", \(result.lost) closed meanwhile" : "")", tag: "session")
+            if let notice = result.notice { self.window.showNotice(notice, seconds: 8) }
+        }
+    }
+
+    private func cancelReconnect() {
+        Log.shared.info("reconnect cancelled", tag: "session")
+        endReconnect()
+        autoConnect.wifiPaused = true
+        switch state {
+        case .connecting: disconnect()
+        case .idle: window.showMessage(MainWindowController.connectHint)
+        default: break
+        }
+    }
+
+    private func endReconnect() {
+        reconnectDeadline = nil
+        reconnectTimer?.invalidate()
+        reconnectTimer = nil
+    }
+
+    /// Stops the session keeping its windows and connects again over `transport` (a switch, or
+    /// a new Wi-Fi bit rate).
+    func reconnect(over transport: PhoneTransport) {
+        guard state == .streaming, let source else { return }
+        Log.shared.info("reconnecting over \(transport.rawValue), keeping windows", tag: "session")
+        let gen = generation
+        state = .stopping
+        input.detach()
+        window.setCapturing(false)
+        window.showDisconnecting(currentTransport == transport ? "Reconnecting…" : "Switching to \(transport.rawValue)…")
+        stopsInFlight += 1
+        DispatchQueue.global(qos: .userInitiated).async {
+            let kept = source.stopKeepingWindows()
+            onMainRunLoop {
+                self.stopsInFlight -= 1
+                self.keptWindows = kept
+                if gen == self.generation, self.state != .idle { self.sessionEnded() }
+                if self.stopsInFlight == 0 { self.flushStopWaiters() }
+                self.connect(userInitiated: true, transport: .only(transport))
+            }
+        }
+    }
+
+    /// Quality ▸ Wi-Fi Bit Rate: saved; a Wi-Fi session reconnects with it (windows kept).
+    func setWifiBitRate(_ mbps: Int) {
+        guard mbps != Settings.wifiBitRateMbps else { return }
+        Settings.wifiBitRateMbps = mbps
+        Log.shared.info("Wi-Fi bit rate: \(mbps) Mbit/s", tag: "session")
+        if state == .streaming, currentTransport == .wifi { reconnect(over: .wifi) }
+    }
+
+    private var wifiHint: String {
+        let name = Settings.wifiPhoneName ?? "your phone"
+        return "Plug \(name) in with USB, or turn on Wireless debugging: on the phone, Settings › Developer options › Wireless debugging (same Wi-Fi as this Mac)."
+    }
+
     // MARK: - Phones (D-022)
 
     private var autoConnect = AutoConnect()
@@ -271,24 +418,41 @@ final class SessionController {
     private var deviceName: String?
     private var videoSize: (width: Int, height: Int)?
     private var fps: Double?
+    private var kbps: Double?
 
     /// The core's device watcher reported (plug-in, unplug, authorisation).
     func devicesChanged(_ devices: [PhoneDevice]) {
         let (becameReady, summary) = autoConnect.update(devices)
         let changed = summary != deviceSummary
         deviceSummary = summary
+        lastDevices = devices
+        if let wifi = devices.first(where: { $0.isReady(over: .wifi) }) { Settings.wifiPhoneName = wifi.name }
+        // On Wi-Fi and the cable goes in: offer USB (better latency), once per plug-in.
+        if state == .streaming, currentTransport == .wifi, phoneReady(over: .usb) {
+            if !usbOfferShown {
+                usbOfferShown = true
+                window.showBanner("Your phone is plugged in.", button: "Switch to USB") { [weak self] in self?.reconnect(over: .usb) }
+            }
+        } else if !phoneReady(over: .usb) {
+            usbOfferShown = false
+            if state == .streaming { window.hideBanner() }
+        }
         if changed || becameReady {
             Log.shared.info("phones: \(devices.isEmpty ? "none" : devices.map { "\($0.model ?? "unknown model") (\($0.state))" }.joined(separator: ", "))", tag: "session")
         }
         onStateChange?()
         guard state == .idle else { return }
+        if reconnectDeadline != nil {
+            tryReconnect()
+            return
+        }
         if becameReady, Settings.connectAutomatically {
             connect(userInitiated: false)
             return
         }
         guard changed else { return }
         switch summary {
-        case .noPhone: window.showMessage(MainWindowController.connectHint)
+        case .noPhone: window.showMessage(Settings.wifiPhoneName == nil ? MainWindowController.connectHint : "No phone connected.\n" + wifiHint)
         case .unauthorized: window.showMessage("Tap Allow on the phone's “Allow USB debugging?” prompt.")
         case .offline: window.showMessage("The phone is connected but not answering yet.\nUnlock it, or unplug and plug it in again.")
         case .ready(let name): window.showMessage("\(name) is ready.")
@@ -299,9 +463,10 @@ final class SessionController {
     var statusLine: String {
         switch state {
         case .streaming:
-            var line = "Connected to \(deviceName ?? "the phone")"
+            var line = "Connected to \(deviceName ?? "the phone")" + (currentTransport.map { " over \($0.rawValue)" } ?? "")
             if let videoSize { line += " · \(videoSize.width)×\(videoSize.height)" }
             if let fps { line += String(format: " · %.0f fps", fps) }
+            if currentTransport == .wifi, let kbps { line += String(format: " · %.1f Mbit/s", kbps / 1000) }
             return line
         case .connecting: return "Connecting…"
         case .stopping: return "Disconnecting…"
@@ -395,8 +560,9 @@ final class SessionController {
     private func tick() {
         let now = ProcessInfo.processInfo.systemUptime
         if let rates = subtitleSampler.sample(renderer.snapshot(), at: now) {
-            window.setSubtitle(WindowTitle.fps(rates.fps))
+            window.setSubtitle(WindowTitle.streaming(transport: currentTransport, fps: rates.fps, kbitPerSecond: rates.kbitPerSecond))
             fps = rates.fps
+            kbps = rates.kbitPerSecond
         }
         ticks += 1
         guard ticks % Self.statsLogInterval == 0 else { return }

@@ -53,6 +53,16 @@ enum SourceFactory {
         #endif
     }
 
+    /// Wi-Fi pairing through the core (Phase 4b); nil without it.
+    static func makePairing() -> WirelessPairing? {
+        guard !usesDevFiles else { return nil }
+        #if PHONESTRA_CORE
+        return (try? make()) as? WirelessPairing
+        #else
+        return nil
+        #endif
+    }
+
     /// May block (the core locates adb): call off the main thread.
     static func make() throws -> StreamSource {
         if usesDevFiles {

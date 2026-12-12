@@ -12,6 +12,18 @@ pub enum Transport {
     Wifi,
 }
 
+/// Which transport a new session should use (Phase 4b, D-023).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TransportPreference {
+    /// A ready USB endpoint, else a ready Wi-Fi one (D-005: "USB stays preferred").
+    #[default]
+    Auto,
+    /// USB only.
+    Usb,
+    /// Wi-Fi only: Wireless debugging (TLS) first, then an `adb tcpip` endpoint (D-015).
+    Wifi,
+}
+
 /// What adb says about one serial.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EndpointState {
@@ -41,11 +53,55 @@ pub struct Device {
     pub endpoints: Vec<Endpoint>,
 }
 
+/// Suffix of a Wireless debugging (TLS) serial: adb names the transport after the phone's mDNS
+/// service, `adb-<ro.serialno>-<suffix>._adb-tls-connect._tcp` (FINDINGS §8 C1).
+pub const TLS_SERIAL_SUFFIX: &str = "._adb-tls-connect._tcp";
+
+impl Endpoint {
+    /// A Wireless debugging (TLS, paired) endpoint.
+    pub fn is_tls(&self) -> bool {
+        self.serial.ends_with(TLS_SERIAL_SUFFIX)
+    }
+
+    /// An `adb tcpip` / `adb connect host:port` endpoint: Wi-Fi, but not TLS (unencrypted, D-015).
+    pub fn is_tcpip(&self) -> bool {
+        self.transport == Transport::Wifi && !self.is_tls()
+    }
+}
+
 impl Device {
     /// The endpoint a new session should use: a ready USB endpoint, else a ready Wi-Fi one.
     pub fn preferred_endpoint(&self) -> Option<&Endpoint> {
-        let ready = |t: Transport| self.endpoints.iter().find(|e| e.transport == t && e.state == EndpointState::Ready);
-        ready(Transport::Usb).or_else(|| ready(Transport::Wifi))
+        self.endpoint_for(TransportPreference::Auto)
+    }
+
+    /// The ready endpoint for `preference`: USB first for `Auto`; on Wi-Fi a TLS endpoint before
+    /// an `adb tcpip` one (encrypted first, D-015).
+    pub fn endpoint_for(&self, preference: TransportPreference) -> Option<&Endpoint> {
+        let ready = |want: &dyn Fn(&Endpoint) -> bool| self.endpoints.iter().find(|e| e.state == EndpointState::Ready && want(e));
+        let usb = || ready(&|e| e.transport == Transport::Usb);
+        let wifi = || ready(&|e| e.is_tls()).or_else(|| ready(&|e| e.is_tcpip()));
+        match preference {
+            TransportPreference::Auto => usb().or_else(wifi),
+            TransportPreference::Usb => usb(),
+            TransportPreference::Wifi => wifi(),
+        }
+    }
+
+    /// [`Device::endpoint_for`], or the error to show: "Allow USB debugging?" pending, no
+    /// Wi-Fi endpoint ([`crate::Error::TransportUnavailable`]), or not found.
+    pub fn select_endpoint(&self, preference: TransportPreference) -> crate::Result<&Endpoint> {
+        if let Some(e) = self.endpoint_for(preference) {
+            return Ok(e);
+        }
+        match preference {
+            TransportPreference::Auto => Err(self.not_ready_error()),
+            TransportPreference::Usb if self.endpoints.iter().any(|e| e.transport == Transport::Usb && e.state == EndpointState::Unauthorized) => {
+                Err(self.not_ready_error())
+            }
+            TransportPreference::Usb => Err(crate::Error::TransportUnavailable { device: self.id.clone(), transport: Transport::Usb }),
+            TransportPreference::Wifi => Err(crate::Error::TransportUnavailable { device: self.id.clone(), transport: Transport::Wifi }),
+        }
     }
 
     /// The error to show when [`Device::preferred_endpoint`] is `None`: unauthorized if any
@@ -273,6 +329,35 @@ emulator-5554          offline transport_id:6\n\
         let unauth = Device { id: "Y".into(), model: String::new(), endpoints: vec![ep("Y", Transport::Usb, EndpointState::Unauthorized)] };
         assert!(unauth.preferred_endpoint().is_none());
         assert!(matches!(unauth.not_ready_error(), crate::Error::DeviceUnauthorized { .. }));
+    }
+
+    #[test]
+    fn endpoint_for_each_transport_preference() {
+        let tls = "adb-R5CX00TEST01-gQ7xYz._adb-tls-connect._tcp";
+        let mut d = Device {
+            id: "R5CX00TEST01".into(),
+            model: "SM-S928B".into(),
+            endpoints: vec![
+                ep("192.168.1.50:5555", Transport::Wifi, EndpointState::Ready),
+                ep(tls, Transport::Wifi, EndpointState::Ready),
+                ep("R5CX00TEST01", Transport::Usb, EndpointState::Ready),
+            ],
+        };
+        assert!(d.endpoints[1].is_tls() && !d.endpoints[1].is_tcpip());
+        assert!(d.endpoints[0].is_tcpip() && !d.endpoints[2].is_tcpip());
+        assert_eq!(d.endpoint_for(TransportPreference::Auto).unwrap().serial, "R5CX00TEST01");
+        assert_eq!(d.endpoint_for(TransportPreference::Usb).unwrap().serial, "R5CX00TEST01");
+        assert_eq!(d.endpoint_for(TransportPreference::Wifi).unwrap().serial, tls, "TLS before tcpip");
+        d.endpoints[1].state = EndpointState::Other("offline".into());
+        assert_eq!(d.endpoint_for(TransportPreference::Wifi).unwrap().serial, "192.168.1.50:5555");
+        d.endpoints.remove(0);
+        assert!(d.endpoint_for(TransportPreference::Wifi).is_none());
+        assert!(matches!(d.select_endpoint(TransportPreference::Wifi), Err(crate::Error::TransportUnavailable { transport: Transport::Wifi, .. })));
+        d.endpoints[1].state = EndpointState::Unauthorized;
+        assert!(matches!(d.select_endpoint(TransportPreference::Usb), Err(crate::Error::DeviceUnauthorized { .. })));
+        d.endpoints[1].state = EndpointState::Other("offline".into());
+        assert!(matches!(d.select_endpoint(TransportPreference::Usb), Err(crate::Error::TransportUnavailable { transport: Transport::Usb, .. })));
+        assert!(matches!(d.select_endpoint(TransportPreference::Auto), Err(crate::Error::DeviceNotFound { .. })));
     }
 
     #[test]

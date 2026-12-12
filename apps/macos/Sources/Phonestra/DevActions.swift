@@ -73,6 +73,16 @@ enum DevActions {
         case "switcherDemo": app.devSwitcherDemo(true)
         case "switcherDemoHide": app.devSwitcherDemo(false)
         case "quit": NSApp.terminate(nil)
+        // Phase 4b (D-023): the Device and Quality menu items.
+        case "switchToWifi": app.switchToWifi(nil)
+        case "switchToUSB": app.switchToUSB(nil)
+        case "connectWifi": app.devConnect(over: .wifi)
+        case let rate where rate.hasPrefix("wifiBitRate"):
+            if let mbps = Int(rate.dropFirst("wifiBitRate".count)) {
+                let item = NSMenuItem()
+                item.tag = mbps
+                app.selectWifiBitRate(item)
+            }
         case let preset where preset.hasPrefix("preset"):
             if let n = Int(preset.dropFirst("preset".count)) { app.selectPreset(index: n - 1) }
         default:

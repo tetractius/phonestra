@@ -37,8 +37,27 @@
 //!     --activate-at <sec>:<n>              # bring window n of the list (0 = front) to the front
 //!     --show-startup-mirror                # don't hide the first capture (measurements)
 //!   --save-images <dir> also receives the window icons (icon-<n>-<package>.png).
+//!   Phase 4b (D-023):
+//!     --transport auto|usb|wifi            # which endpoint (a --device serial wins); Wi-Fi defaults:
+//!                                          # 50 ms buffer, 8 Mbit/s, 4K capped (--bit-rate/--jitter-ms override)
+//!     --stats [--stats-from <sec>]         # frame timing summary (fps, intervals, lateness vs pts), from <sec> (3)
+//!     --latency-at <sec>:<n>               # n input->frame latency probes (hover moves, quiet screen)
+//!     --drop-at <sec>:disconnect|kill-server  # break the connection; prints how fast the end is seen
+//!     --reconnect                          # after "disconnected": wait for the phone, start again, restore windows
+//!     --keep-windows                       # end with stop_keeping_windows (prints the kept task ids)
+//!     --restore-tasks <id,…>               # restore an earlier session's windows (SessionOptions::restore_tasks)
+//!     --restore-at <sec>:<id,…>            # restore_windows mid-session
+//!     --tasks-at <sec>                     # print the tracked windows (ids, bounds; bottom first)
+//!     --switch-transport-at <sec>:usb|wifi # as the app: stop_keeping_windows, restart there, restore
+//!     --close-windows-on-loss              # vd_destroy_content=true (the pre-4b behaviour)
 //! phonestra-cli [-v] watch [--seconds <n>] # print the phone list on every change (adb track-devices)
 //! phonestra-cli [-v] repair                # restore settings left by a crashed session
+//! phonestra-cli [-v] mdns                  # adb mdns check + services (open `_adb._tcp` ports flagged, never used)
+//! phonestra-cli [-v] pair --code <123456> [--address <ip:port>]  # pairing-code flow
+//! phonestra-cli [-v] pair-qr [--timeout <s>]   # prints the QR text, waits for the phone to scan it, pairs
+//! phonestra-cli [-v] wifi-status [--device <id>]  # connected / advertised / paired-not-reachable / not-paired
+//! phonestra-cli [-v] tcpip-on [--device <usb serial>]  # UNENCRYPTED adb tcpip 5555 + connect (fallback)
+//! phonestra-cli [-v] tcpip-off [--device <id>]  # adb usb, disconnect, verify service.adb.tcp.port
 //! ```
 //! `stream` prints one line per second (`t=3s fps=60 kbps=4210 size=1920x1200`), each config
 //! change, and at the end a summary plus the stop report (display removed, settings restored).
@@ -60,17 +79,20 @@ use std::time::{Duration, Instant};
 
 use phonestra_core::adb::Adb;
 use phonestra_core::input::{self, KeyboardConfig, MouseButton, PhoneLayout, Platform};
-use phonestra_core::device::{self, Device, Endpoint};
+use phonestra_core::device::{self, Device, Endpoint, EndpointState, TransportPreference};
 use phonestra_core::log::{self, Level, LogSink};
 use phonestra_core::preset::Preset;
 use phonestra_core::resources::{self, ResourceLocator, Resources};
 use phonestra_core::server::TunnelMode;
-use phonestra_core::session::{self, EndReason, Session, SessionEvent, SessionListener, SessionOptions, StopReport};
+use phonestra_core::session::{self, EndReason, Session, SessionEvent, SessionListener, SessionOptions, StopMode, StopReport};
 use phonestra_core::video::{NalFormat, VideoCodec, nal_type};
+use phonestra_core::wifi::{self, MdnsKind};
 use phonestra_core::{Error, Result};
 
-const USAGE: &str = "usage: phonestra-cli [-v] <info|devices|watch|stream|repair> [options]
+const USAGE: &str = "usage: phonestra-cli [-v] <info|devices|watch|stream|repair|mdns|pair|pair-qr|wifi-status|tcpip-on|tcpip-off> [options]
   watch options:  --seconds <n> (default: until interrupted)
+  pair:           --code <6 digits> [--address <ip:port>]    pair-qr: [--timeout <s>]
+  wifi-status, tcpip-off: [--device <ro.serialno>]          tcpip-on: [--device <usb serial>]
   stream options: --device <id|serial> --preset <w>x<h>/<dpi> --codec h265|h264
                   --bit-rate <bps> --max-fps <n> --tunnel auto|reverse|forward
                   --tunnel-host <host> --jitter-ms <n> --seconds <n> --out <file>
@@ -81,7 +103,11 @@ const USAGE: &str = "usage: phonestra-cli [-v] <info|devices|watch|stream|repair
                   --image-clipboard --save-images <dir> --set-image-at <sec>:<file> (repeatable)
                   --keyboard-at <sec>:uk|us (repeatable)
                   --screen-off --screen-off-at <sec>:on|off --push-at <sec>:<file>
-                  --app-info --windows-at <sec> --activate-at <sec>:<n> --show-startup-mirror";
+                  --app-info --windows-at <sec> --activate-at <sec>:<n> --show-startup-mirror
+                  --transport auto|usb|wifi --reconnect --keep-windows --close-windows-on-loss
+                  --restore-tasks <id,…> --restore-at <sec>:<id,…> --tasks-at <sec> --stats --stats-from <sec>
+                  --drop-at <sec>:disconnect|kill-server --latency-at <sec>:<n>
+                  --switch-transport-at <sec>:usb|wifi";
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -105,6 +131,12 @@ fn main() -> ExitCode {
         "watch" => watch(rest),
         "stream" => StreamArgs::parse(rest).and_then(stream),
         "repair" => no_options(rest).and_then(|()| repair()),
+        "mdns" => no_options(rest).and_then(|()| mdns()),
+        "pair" => pair(rest),
+        "pair-qr" => pair_qr(rest),
+        "wifi-status" => wifi_status(rest),
+        "tcpip-on" => tcpip_on(rest),
+        "tcpip-off" => tcpip_off(rest),
         "-h" | "--help" | "help" => {
             println!("{USAGE}");
             Ok(true)
@@ -266,6 +298,149 @@ fn repair() -> Result<bool> {
     Ok(left.is_empty())
 }
 
+// ---- Wi-Fi (Phase 4b, D-023) ---------------------------------------------------------------------
+
+/// `--flag value` pairs of a subcommand, only from `allowed`.
+fn flags<'a>(rest: &'a [String], allowed: &[&str]) -> Result<Vec<(&'a str, &'a str)>> {
+    let mut out = Vec::new();
+    let mut it = rest.iter();
+    while let Some(flag) = it.next() {
+        if !allowed.contains(&flag.as_str()) {
+            return Err(Error::InvalidArgument(format!("unexpected argument \"{flag}\"\n{USAGE}")));
+        }
+        let value = it.next().ok_or_else(|| Error::InvalidArgument(format!("{flag} needs a value")))?;
+        out.push((flag.as_str(), value.as_str()));
+    }
+    Ok(out)
+}
+
+fn adb_only() -> Result<Adb> {
+    Ok(Adb::new(ResourceLocator::default().locate_adb()?))
+}
+
+/// `mdns`: adb's mDNS backend and what it sees. Services of type `_adb._tcp` are open,
+/// unencrypted adb ports: Phonestra never connects to them.
+fn mdns() -> Result<bool> {
+    let adb = adb_only()?;
+    println!("adb mdns check: {}", wifi::mdns_check(&adb).unwrap_or_else(|e| e.to_string()));
+    let services = wifi::mdns_services(&adb)?;
+    if services.is_empty() {
+        println!("no adb services discovered");
+    }
+    for s in &services {
+        let kind = match &s.kind {
+            MdnsKind::TlsConnect => "wireless debugging (paired phones connect by themselves)".to_string(),
+            MdnsKind::TlsPairing => "pairing service".to_string(),
+            MdnsKind::OpenAdb => "OPEN unencrypted adb port: never used".to_string(),
+            MdnsKind::Other(t) => t.clone(),
+        };
+        println!("{}  {}  {kind}", s.instance, s.host_port);
+    }
+    Ok(true)
+}
+
+/// `pair --code <6 digits> [--address <ip:port>]`: the phone's "Pair device with pairing code".
+fn pair(rest: &[String]) -> Result<bool> {
+    let adb = adb_only()?;
+    let mut code = None;
+    let mut address = None;
+    for (flag, value) in flags(rest, &["--code", "--address"])? {
+        match flag {
+            "--code" => code = Some(value.to_string()),
+            _ => address = Some(value.to_string()),
+        }
+    }
+    let code = code.ok_or_else(|| Error::InvalidArgument("pair needs --code <the 6 digits the phone shows>".into()))?;
+    let address = match address {
+        Some(a) => a,
+        None => wifi::find_pairing_service(&adb, None)?.ok_or_else(|| {
+            Error::InvalidArgument("no pairing service found: open Developer options > Wireless debugging > Pair device with pairing code on the phone (or give --address)".into())
+        })?,
+    };
+    println!("pairing with {address}…");
+    let r = wifi::pair_with_code(&adb, &address, &code)?;
+    println!("paired with {} (guid {})", r.paired_to, r.guid.as_deref().unwrap_or("?"));
+    Ok(true)
+}
+
+/// `pair-qr [--timeout <s>]`: prints the QR text (show it with e.g. `qrencode -t ansiutf8`), waits
+/// for the phone to scan it, pairs.
+fn pair_qr(rest: &[String]) -> Result<bool> {
+    let adb = adb_only()?;
+    let mut timeout = 120.0;
+    for (flag, value) in flags(rest, &["--timeout"])? {
+        timeout = number(flag, value)?;
+    }
+    let qr = wifi::qr_pairing_payload()?;
+    println!("QR code text: {}", qr.qr_text);
+    println!("On the phone: Developer options > Wireless debugging > Pair device with QR code, and scan it. Waiting {timeout:.0} s…");
+    let r = wifi::pair_with_qr(&adb, &qr, Duration::from_secs_f64(timeout), &|| false)?;
+    println!("paired with {} (guid {})", r.paired_to, r.guid.as_deref().unwrap_or("?"));
+    Ok(true)
+}
+
+/// `--device <id>` or the only phone adb knows (any state).
+fn device_id_arg(adb: &Adb, rest: &[String]) -> Result<String> {
+    let mut wanted = None;
+    for (_, value) in flags(rest, &["--device"])? {
+        wanted = Some(value.to_string());
+    }
+    if let Some(w) = wanted {
+        return Ok(w);
+    }
+    // An offline `ip:port` endpoint can't be identified, so it lists as a phone of its own: only
+    // phones with a ready endpoint count.
+    let devices: Vec<Device> = device::discover(adb)?.into_iter().filter(|d| d.endpoints.iter().any(|e| e.state == EndpointState::Ready)).collect();
+    match devices.as_slice() {
+        [only] => Ok(only.id.clone()),
+        [] => Err(Error::DeviceNotFound { wanted: String::new() }),
+        _ => Err(Error::InvalidArgument("several phones attached; choose one with --device".into())),
+    }
+}
+
+/// `wifi-status [--device <ro.serialno>]`.
+fn wifi_status(rest: &[String]) -> Result<bool> {
+    let adb = adb_only()?;
+    let id = device_id_arg(&adb, rest)?;
+    let state = wifi::wifi_status(&adb, &id)?;
+    println!("{id}: {} ({state:?})", state.as_str());
+    Ok(true)
+}
+
+/// `tcpip-on [--device <serial>]`: unencrypted adb over Wi-Fi through USB (warned fallback).
+fn tcpip_on(rest: &[String]) -> Result<bool> {
+    let adb = adb_only()?;
+    let mut serial = None;
+    for (_, value) in flags(rest, &["--device"])? {
+        serial = Some(value.to_string());
+    }
+    let serial = match serial {
+        Some(s) => s,
+        None => {
+            let devices = device::discover(&adb)?;
+            choose_endpoint(&devices, None, TransportPreference::Usb)?.serial
+        }
+    };
+    let t = Instant::now();
+    let target = wifi::enable_tcpip(&adb, &serial)?;
+    println!("adb tcpip (UNENCRYPTED) on {target} after {} ms; close it with tcpip-off", t.elapsed().as_millis());
+    Ok(true)
+}
+
+/// `tcpip-off [--device <ro.serialno>]`.
+fn tcpip_off(rest: &[String]) -> Result<bool> {
+    let adb = adb_only()?;
+    let id = device_id_arg(&adb, rest)?;
+    let t = Instant::now();
+    let closed = wifi::disable_tcpip(&adb, &id)?;
+    println!("adb usb through {} after {} ms: service.adb.tcp.port = {:?} ({})", closed.via, t.elapsed().as_millis(), closed.tcp_port_property, match closed.closed() {
+        Some(true) => "closed",
+        Some(false) => "STILL OPEN",
+        None => "could not check",
+    });
+    Ok(closed.closed() == Some(true))
+}
+
 // ---- stream -------------------------------------------------------------------------------------
 
 /// Something `stream` does at a given time.
@@ -288,6 +463,26 @@ enum Action {
     Windows,
     /// `activate_window` with entry n of a fresh `windows` list.
     Activate(usize),
+    /// Phase 4b: cause a connection drop (timed until the session notices).
+    Drop(DropKind),
+    /// Phase 4b: n input→frame latency probes (mouse hover moves on a quiet screen).
+    Latency(u32),
+    /// Phase 4b: print the tracked window list (`window_tasks`).
+    Tasks,
+    /// Phase 4b: `restore_windows` with these task ids.
+    Restore(Vec<i32>),
+    /// Phase 4b: switch transport as the app does: `stop_keeping_windows`, then a new session on
+    /// the other transport with `restore_tasks`.
+    SwitchTransport(TransportPreference),
+}
+
+/// How `--drop-at` breaks the connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DropKind {
+    /// `adb disconnect <session serial>` (Wi-Fi: adb's mDNS re-adds it in ~2 s).
+    Disconnect,
+    /// `adb kill-server` (the next adb command starts it again).
+    KillServer,
 }
 
 struct StreamArgs {
@@ -303,6 +498,15 @@ struct StreamArgs {
     /// Hidden `--frame-log <n>`: print the arrival time, size and type of the first n frames, and
     /// when DeX's launcher and desk appear on a virtual display (first-frame investigation).
     frame_log: u64,
+    /// Phase 4b `--reconnect`: after a "disconnected" end, wait for the phone and start again,
+    /// restoring the windows (as the app does).
+    reconnect: bool,
+    /// Phase 4b `--keep-windows`: end with `stop_keeping_windows` and print the kept task ids.
+    keep_windows: bool,
+    /// Phase 4b `--stats`: frame-timing summary at the end.
+    stats: bool,
+    /// `--stats-from <sec>`: only frames delivered from then on (after startup) count. Default 3.
+    stats_from: f64,
 }
 
 /// `<sec>:<rest>`; the rest may contain ':'.
@@ -313,7 +517,20 @@ fn timed<'a>(flag: &str, v: &'a str, expected: &str) -> Result<(f64, &'a str)> {
 
 impl StreamArgs {
     fn parse(args: &[String]) -> Result<StreamArgs> {
-        let mut a = StreamArgs { device: None, options: SessionOptions::default(), seconds: 10.0, out: None, actions: Vec::new(), launch: None, save_images: None, frame_log: 0 };
+        let mut a = StreamArgs {
+            device: None,
+            options: SessionOptions::default(),
+            seconds: 10.0,
+            out: None,
+            actions: Vec::new(),
+            launch: None,
+            save_images: None,
+            frame_log: 0,
+            reconnect: false,
+            keep_windows: false,
+            stats: false,
+            stats_from: 3.0,
+        };
         let mut it = args.iter();
         while let Some(flag) = it.next() {
             let mut value = || it.next().cloned().ok_or_else(|| Error::InvalidArgument(format!("{flag} needs a value")));
@@ -327,7 +544,59 @@ impl StreamArgs {
                         other => return Err(Error::InvalidArgument(format!("unknown codec \"{other}\" (h265 or h264)"))),
                     }
                 }
-                "--bit-rate" => a.options.bit_rate = number(flag, &value()?)?,
+                "--bit-rate" => {
+                    // Explicit: on every transport (D-023's Wi-Fi default is only a default).
+                    a.options.bit_rate = number(flag, &value()?)?;
+                    a.options.wifi_bit_rate = Some(a.options.bit_rate);
+                }
+                "--transport" => {
+                    a.options.transport = match value()?.as_str() {
+                        "auto" => TransportPreference::Auto,
+                        "usb" => TransportPreference::Usb,
+                        "wifi" => TransportPreference::Wifi,
+                        other => return Err(Error::InvalidArgument(format!("unknown transport \"{other}\" (auto, usb, wifi)"))),
+                    }
+                }
+                "--reconnect" => a.reconnect = true,
+                "--keep-windows" => a.keep_windows = true,
+                "--close-windows-on-loss" => a.options.keep_windows_on_loss = false,
+                "--stats" => a.stats = true,
+                "--stats-from" => a.stats_from = number(flag, &value()?)?,
+                "--restore-tasks" => a.options.restore_tasks = task_ids(&value()?)?,
+                "--restore-at" => {
+                    let v = value()?;
+                    let (at, ids) = timed(flag, &v, "<id,id,…>")?;
+                    a.actions.push((at, Action::Restore(task_ids(ids)?)));
+                }
+                "--switch-transport-at" => {
+                    let v = value()?;
+                    let (at, t) = timed(flag, &v, "usb|wifi")?;
+                    let t = match t {
+                        "usb" => TransportPreference::Usb,
+                        "wifi" => TransportPreference::Wifi,
+                        other => return Err(Error::InvalidArgument(format!("--switch-transport-at: \"{other}\" is not usb or wifi"))),
+                    };
+                    a.actions.push((at, Action::SwitchTransport(t)));
+                }
+                "--tasks-at" => {
+                    let at = number(flag, &value()?)?;
+                    a.actions.push((at, Action::Tasks));
+                }
+                "--drop-at" => {
+                    let v = value()?;
+                    let (at, kind) = timed(flag, &v, "disconnect|kill-server")?;
+                    let kind = match kind {
+                        "disconnect" => DropKind::Disconnect,
+                        "kill-server" => DropKind::KillServer,
+                        other => return Err(Error::InvalidArgument(format!("--drop-at: \"{other}\" is not disconnect or kill-server"))),
+                    };
+                    a.actions.push((at, Action::Drop(kind)));
+                }
+                "--latency-at" => {
+                    let v = value()?;
+                    let (at, n) = timed(flag, &v, "<n>")?;
+                    a.actions.push((at, Action::Latency(number(flag, n)?)));
+                }
                 "--max-fps" => {
                     let fps: f32 = number(flag, &value()?)?;
                     a.options.max_fps = (fps > 0.0).then_some(fps);
@@ -341,7 +610,10 @@ impl StreamArgs {
                     }
                 }
                 "--tunnel-host" => a.options.tunnel_host = Some(value()?),
-                "--jitter-ms" => a.options.jitter_buffer_ms = number(flag, &value()?)?,
+                "--jitter-ms" => {
+                    a.options.jitter_buffer_ms = number(flag, &value()?)?;
+                    a.options.wifi_jitter_buffer_ms = Some(a.options.jitter_buffer_ms);
+                }
                 "--seconds" => a.seconds = number(flag, &value()?)?,
                 "--out" => a.out = Some(PathBuf::from(value()?)),
                 "--switch" => {
@@ -443,6 +715,11 @@ impl StreamArgs {
     }
 }
 
+/// `12,13,14` → task ids.
+fn task_ids(v: &str) -> Result<Vec<i32>> {
+    v.split(',').filter(|t| !t.trim().is_empty()).map(|t| number("task id", t.trim())).collect()
+}
+
 fn phone_layout(v: &str) -> Result<PhoneLayout> {
     match v {
         "uk" => Ok(PhoneLayout::EnglishUk),
@@ -455,8 +732,9 @@ fn number<T: std::str::FromStr>(flag: &str, v: &str) -> Result<T> {
     v.parse().map_err(|_| Error::InvalidArgument(format!("{flag}: \"{v}\" is not a valid number")))
 }
 
-/// Pick the endpoint: `--device` may name the phone (`ro.serialno`) or one specific adb serial.
-fn choose_endpoint(devices: &[Device], wanted: Option<&str>) -> Result<Endpoint> {
+/// Pick the endpoint: `--device` may name the phone (`ro.serialno`) or one specific adb serial
+/// (which then wins over `--transport`).
+fn choose_endpoint(devices: &[Device], wanted: Option<&str>, preference: TransportPreference) -> Result<Endpoint> {
     let device = match wanted {
         Some(w) => device::find(devices, w).ok_or_else(|| Error::DeviceNotFound { wanted: w.to_string() })?,
         None => match devices {
@@ -471,7 +749,7 @@ fn choose_endpoint(devices: &[Device], wanted: Option<&str>) -> Result<Endpoint>
     if let Some(e) = wanted.and_then(|w| device.endpoints.iter().find(|e| e.serial == w && e.serial != device.id)) {
         return Ok(e.clone());
     }
-    device.preferred_endpoint().cloned().ok_or_else(|| device.not_ready_error())
+    device.select_endpoint(preference).cloned()
 }
 
 #[derive(Default)]
@@ -487,7 +765,20 @@ struct Stats {
     write_error: Option<String>,
     written: u64,
     images: u32,
+    /// Phase 4b `--stats`: per delivered frame (µs since `Printer::started`, pts µs, the
+    /// demuxer's arrival µs on its own clock).
+    frames: Vec<(u64, u64, u64)>,
+    /// When the latest frame was delivered.
+    last_frame: Option<Instant>,
+    /// `--drop-at`: when the drop was caused.
+    drop_at: Option<Instant>,
+    /// When the current session's `Session::start` was called, until its first frame is
+    /// delivered (then printed and cleared).
+    session_started: Option<Instant>,
 }
+
+/// Frames kept for `--stats` (a 2-minute run at 120 fps).
+const STATS_MAX_FRAMES: usize = 20_000;
 
 struct Printer {
     stats: Mutex<Stats>,
@@ -550,10 +841,20 @@ impl SessionListener for Printer {
                 self.write(&c.raw, &mut stats);
             }
             SessionEvent::VideoFrame(f) => {
+                let now = Instant::now();
                 stats.second_frames += 1;
                 stats.second_bytes += f.data.len() as u64;
                 stats.total_frames += 1;
                 stats.total_bytes += f.data.len() as u64;
+                stats.last_frame = Some(now);
+                if let Some(t0) = stats.session_started.take() {
+                    println!("first frame {} ms after the session start", now.duration_since(t0).as_millis());
+                }
+                if stats.frames.len() < STATS_MAX_FRAMES {
+                    let delivered = now.duration_since(self.started).as_micros() as u64;
+                    stats.frames.push((delivered, f.pts_us, f.received_us));
+                }
+                self.wake.notify_all();
                 if stats.total_frames <= self.frame_log {
                     println!(
                         "frame #{}: t={} ms, {} B, {}, pts={} us",
@@ -586,7 +887,10 @@ impl SessionListener for Printer {
                 println!("phone clipboard: {} chars {shown:?}", text.chars().count());
             }
             SessionEvent::Ended(reason) => {
-                println!("ended: {reason:?}");
+                match stats.drop_at {
+                    Some(at) => println!("ended: {reason:?}, {} ms after the drop", at.elapsed().as_millis()),
+                    None => println!("ended: {reason:?}"),
+                }
                 stats.ended = Some(reason);
                 self.wake.notify_all();
             }
@@ -597,7 +901,8 @@ impl SessionListener for Printer {
 fn stream(args: StreamArgs) -> Result<bool> {
     let (res, adb) = locate()?;
     let devices = device::discover(&adb)?;
-    let endpoint = choose_endpoint(&devices, args.device.as_deref())?;
+    let mut endpoint = choose_endpoint(&devices, args.device.as_deref(), args.options.transport)?;
+    let device_id = device::find(&devices, &endpoint.serial).map(|d| d.id.clone()).unwrap_or_else(|| endpoint.serial.clone());
     let out = match &args.out {
         Some(path) => {
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -616,93 +921,175 @@ fn stream(args: StreamArgs) -> Result<bool> {
         frame_log: args.frame_log,
     });
     let desk_poll = (args.frame_log > 0).then(|| DeskPoll::start(adb.clone(), endpoint.serial.clone(), printer.started));
-    println!(
-        "starting on {} via {} {} (preset {}, {:?}, {} bps)",
-        endpoint.serial,
-        endpoint.transport.as_str(),
-        match args.options.tunnel {
-            TunnelMode::Auto => "auto tunnel",
-            TunnelMode::Reverse => "reverse tunnel",
-            TunnelMode::Forward => "forward tunnel",
-        },
-        args.options.preset,
-        args.options.codec,
-        args.options.bit_rate
-    );
-    let t0 = Instant::now();
-    let session = Session::start(&adb, &res, &endpoint, args.options.clone(), printer.clone())?;
-    println!("session up in {} ms: display {}, {:?} tunnel", t0.elapsed().as_millis(), session.display_id(), session.tunnel());
-
-    if let Some(component) = &args.launch {
-        // DeX sets up a "Desk" on a new display ~1-3 s after it appears and minimizes tasks
-        // started before that, so wait for it.
-        let t = Instant::now();
-        if wait_for_desk(&adb, session.serial(), session.display_id(), Duration::from_secs(8)) {
-            println!("DeX desk ready on display {} after {} ms", session.display_id(), t.elapsed().as_millis());
-        } else {
-            eprintln!("warning: no DeX desk on display {} after 8 s; launching anyway", session.display_id());
-        }
-        let cmd = format!("am start --display {} -n {}", session.display_id(), phonestra_core::adb::shell_quote(component));
-        match adb.shell(session.serial(), &cmd) {
-            Ok(_) => println!("launched {component} on display {}", session.display_id()),
-            Err(e) => eprintln!("warning: could not launch {component}: {e}"),
-        }
-    }
-
-    let begin = Instant::now();
-    {
-        let mut stats = printer.stats.lock().unwrap();
-        stats.second_frames = 0;
-        stats.second_bytes = 0;
-    }
     let mut actions = args.actions.iter().peekable();
+    let mut restore = args.options.restore_tasks.clone();
+    let mut fps_samples: Vec<u64> = Vec::new();
     let mut tick = 1u64;
-    loop {
-        let next_tick = begin + Duration::from_secs(tick);
-        let next_action = actions.peek().map(|(at, _)| begin + Duration::from_secs_f64(*at));
-        let end_at = begin + Duration::from_secs_f64(args.seconds);
-        let wake_at = [Some(next_tick), next_action, Some(end_at)].into_iter().flatten().min().expect("non-empty");
+    let mut begin: Option<Instant> = None;
+    let mut sessions = 0u32;
+    let (report, elapsed) = loop {
+        sessions += 1;
+        println!(
+            "starting on {} via {} {} (preset {}, {:?}){}",
+            endpoint.serial,
+            endpoint.transport.as_str(),
+            match args.options.tunnel {
+                TunnelMode::Auto => "auto tunnel",
+                TunnelMode::Reverse => "reverse tunnel",
+                TunnelMode::Forward => "forward tunnel",
+            },
+            args.options.preset,
+            args.options.codec,
+            if restore.is_empty() { String::new() } else { format!(", restoring windows {restore:?}") }
+        );
+        let options = SessionOptions { restore_tasks: restore.clone(), ..args.options.clone() };
+        let t0 = Instant::now();
+        printer.stats.lock().unwrap().session_started = Some(t0);
+        let session = Session::start(&adb, &res, &endpoint, options, printer.clone())?;
+        println!(
+            "session up in {} ms: display {}, {:?} tunnel, {} {}, {} kbps, jitter buffer {} ms",
+            t0.elapsed().as_millis(),
+            session.display_id(),
+            session.tunnel(),
+            session.transport().as_str(),
+            session.preset(),
+            session.bit_rate() / 1000,
+            session.jitter_buffer_ms()
+        );
+        if let Some(component) = args.launch.as_ref().filter(|_| sessions == 1) {
+            // DeX sets up a "Desk" on a new display ~1-3 s after it appears and minimizes tasks
+            // started before that, so wait for it.
+            let t = Instant::now();
+            if wait_for_desk(&adb, session.serial(), session.display_id(), Duration::from_secs(8)) {
+                println!("DeX desk ready on display {} after {} ms", session.display_id(), t.elapsed().as_millis());
+            } else {
+                eprintln!("warning: no DeX desk on display {} after 8 s; launching anyway", session.display_id());
+            }
+            let cmd = format!("am start --display {} -n {}", session.display_id(), phonestra_core::adb::shell_quote(component));
+            match adb.shell(session.serial(), &cmd) {
+                Ok(_) => println!("launched {component} on display {}", session.display_id()),
+                Err(e) => eprintln!("warning: could not launch {component}: {e}"),
+            }
+        }
+        let begin = *begin.get_or_insert_with(Instant::now);
         {
             let mut stats = printer.stats.lock().unwrap();
-            while stats.ended.is_none() {
-                let now = Instant::now();
-                if now >= wake_at {
+            stats.second_frames = 0;
+            stats.second_bytes = 0;
+            stats.ended = None;
+            stats.connected = true;
+        }
+        let mut restore_printed = restore.is_empty();
+        let mut switch_to: Option<TransportPreference> = None;
+        let end_at = begin + Duration::from_secs_f64(args.seconds);
+        loop {
+            let next_tick = begin + Duration::from_secs(tick);
+            let next_action = actions.peek().map(|(at, _)| begin + Duration::from_secs_f64(*at));
+            let wake_at = [Some(next_tick), next_action, Some(end_at)].into_iter().flatten().min().expect("non-empty");
+            {
+                let mut stats = printer.stats.lock().unwrap();
+                while stats.ended.is_none() {
+                    let now = Instant::now();
+                    if now >= wake_at {
+                        break;
+                    }
+                    stats = printer.wake.wait_timeout(stats, wake_at - now).unwrap().0;
+                }
+                if stats.ended.is_some() {
                     break;
                 }
-                stats = printer.wake.wait_timeout(stats, wake_at - now).unwrap().0;
+                let now = Instant::now();
+                if now >= next_tick {
+                    let size = stats.size.map_or("-".to_string(), |(w, h)| format!("{w}x{h}"));
+                    println!("t={tick}s fps={} kbps={} size={size}", stats.second_frames, stats.second_bytes * 8 / 1000);
+                    fps_samples.push(stats.second_frames);
+                    stats.second_frames = 0;
+                    stats.second_bytes = 0;
+                    tick += 1;
+                }
             }
-            if stats.ended.is_some() {
+            if !restore_printed && let Some(r) = session.last_restore() {
+                restore_printed = true;
+                println!(
+                    "restore ({} ms after the session started): {:?} back by DeX itself, {:?} moved, {:?} gone, {:?} failed; desk after {} ms, done after {} ms",
+                    t0.elapsed().as_millis(),
+                    r.restored_by_dex,
+                    r.moved,
+                    r.gone,
+                    r.failed,
+                    r.desk_ms,
+                    r.total_ms
+                );
+            }
+            while let Some((_, action)) = actions.peek().filter(|(at, _)| Instant::now() >= begin + Duration::from_secs_f64(*at)) {
+                if let Action::SwitchTransport(to) = action {
+                    switch_to = Some(*to);
+                    actions.next();
+                    break;
+                }
+                let has_video = printer.stats.lock().unwrap().size.is_some();
+                run_action(&session, action, begin, has_video, args.save_images.as_deref(), &adb, &printer);
+                actions.next();
+            }
+            if Instant::now() >= end_at || switch_to.is_some() {
                 break;
             }
-            let now = Instant::now();
-            if now >= next_tick {
-                let size = stats.size.map_or("-".to_string(), |(w, h)| format!("{w}x{h}"));
-                println!("t={tick}s fps={} kbps={} size={size}", stats.second_frames, stats.second_bytes * 8 / 1000);
-                stats.second_frames = 0;
-                stats.second_bytes = 0;
-                tick += 1;
-            }
         }
-        while let Some((_, action)) = actions.peek().filter(|(at, _)| Instant::now() >= begin + Duration::from_secs_f64(*at)) {
-            let has_video = printer.stats.lock().unwrap().size.is_some();
-            run_action(&session, action, begin, has_video, args.save_images.as_deref());
-            actions.next();
+        if let Some(to) = switch_to.take() {
+            let t = Instant::now();
+            let report = session.stop_with(StopMode::KeepWindows)?;
+            println!(
+                "switch to {to:?} at t={:.1}s: stopped keeping windows {} in {} ms",
+                begin.elapsed().as_secs_f64(),
+                ids_text(&report.kept_window_tasks),
+                t.elapsed().as_millis()
+            );
+            drop(session);
+            let devices = device::discover(&adb)?;
+            let d = device::find(&devices, &device_id).ok_or_else(|| Error::DeviceNotFound { wanted: device_id.clone() })?;
+            endpoint = d.select_endpoint(to)?.clone();
+            restore = report.kept_window_tasks;
+            continue;
         }
-        if Instant::now() >= end_at {
-            break;
+        let ended = printer.stats.lock().unwrap().ended.clone();
+        let tasks = session.window_tasks();
+        if !tasks.is_empty() {
+            println!("windows last seen on display {} (bottom first): {}", session.display_id(), tasks_text(&tasks));
         }
-    }
+        let reconnect_left = end_at.saturating_duration_since(Instant::now());
+        if ended == Some(EndReason::Disconnected) && args.reconnect && !reconnect_left.is_zero() {
+            let lost_at = printer.stats.lock().unwrap().drop_at.unwrap_or_else(Instant::now);
+            let report = session.stop()?;
+            print_report(&report);
+            drop(session);
+            println!("reconnecting (up to {:.0} s)…", reconnect_left.as_secs_f64());
+            let Some(next) = wait_for_endpoint(&adb, &device_id, args.device.as_deref(), args.options.transport, reconnect_left) else {
+                println!("the phone did not come back within {:.0} s", reconnect_left.as_secs_f64());
+                break (report, begin.elapsed().as_secs_f64());
+            };
+            println!("{} ready again {} ms after the drop", next.serial, lost_at.elapsed().as_millis());
+            endpoint = next;
+            restore = tasks.iter().map(|t| t.task_id).collect();
+            printer.stats.lock().unwrap().drop_at = None;
+            continue;
+        }
+        let elapsed = begin.elapsed().as_secs_f64();
+        let t = Instant::now();
+        let report = if args.keep_windows { session.stop_with(StopMode::KeepWindows)? } else { session.stop()? };
+        if args.keep_windows {
+            println!("stopped keeping windows in {} ms: {}", t.elapsed().as_millis(), ids_text(&report.kept_window_tasks));
+        }
+        drop(session);
+        break (report, elapsed);
+    };
 
-    let elapsed = begin.elapsed().as_secs_f64();
     drop(desk_poll);
-    let report = session.stop()?;
-    drop(session);
     if let Some(Err(e)) = printer.out.lock().unwrap().as_mut().map(|w| w.flush()) {
         printer.stats.lock().unwrap().write_error.get_or_insert_with(|| e.to_string());
     }
     let stats = printer.stats.lock().unwrap();
     println!(
-        "summary: {elapsed:.1} s, {} frames ({:.1} fps avg), {} kbps avg, {} config(s){}",
+        "summary: {elapsed:.1} s, {} frames ({:.1} fps avg), {} kbps avg, {} config(s), {sessions} session(s){}",
         stats.total_frames,
         stats.total_frames as f64 / elapsed.max(0.001),
         (stats.total_bytes as f64 * 8.0 / 1000.0 / elapsed.max(0.001)) as u64,
@@ -712,6 +1099,13 @@ fn stream(args: StreamArgs) -> Result<bool> {
             None => String::new(),
         }
     );
+    if args.stats {
+        // Frame times count from `printer.started`; the timeline from the first session's start.
+        let from_us = (begin.map_or(0.0, |b| b.duration_since(printer.started).as_secs_f64()) + args.stats_from) * 1e6;
+        let frames: Vec<(u64, u64, u64)> = stats.frames.iter().copied().filter(|f| f.0 as f64 >= from_us).collect();
+        let skip = args.stats_from.ceil() as usize;
+        print_frame_stats(&frames, fps_samples.get(skip.saturating_sub(1)..).unwrap_or(&[]));
+    }
     print_report(&report);
     if let Some(e) = &stats.write_error {
         eprintln!("error: writing the output file failed: {e}");
@@ -726,8 +1120,111 @@ fn stream(args: StreamArgs) -> Result<bool> {
     Ok(clean)
 }
 
+/// `--reconnect`: wait until the phone has a ready endpoint for `preference` again (or the serial
+/// asked for with `--device`).
+fn wait_for_endpoint(adb: &Adb, device_id: &str, wanted: Option<&str>, preference: TransportPreference, timeout: Duration) -> Option<Endpoint> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(devices) = device::discover(adb)
+            && let Some(d) = device::find(&devices, device_id)
+        {
+            let pick = match wanted.filter(|w| *w != device_id) {
+                Some(serial) => d.endpoints.iter().find(|e| e.serial == serial && e.state == EndpointState::Ready),
+                None => d.endpoint_for(preference),
+            };
+            if let Some(e) = pick {
+                return Some(e.clone());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    None
+}
+
+fn ids_text(ids: &[i32]) -> String {
+    if ids.is_empty() { "none".into() } else { ids.iter().map(i32::to_string).collect::<Vec<_>>().join(",") }
+}
+
+fn tasks_text(tasks: &[phonestra_core::tasks::WindowTask]) -> String {
+    tasks
+        .iter()
+        .map(|t| match t.bounds {
+            Some([l, tp, r, b]) => format!("{} {} [{l},{tp}][{r},{b}]", t.task_id, t.component.split('/').next().unwrap_or("")),
+            None => format!("{} {}", t.task_id, t.component.split('/').next().unwrap_or("")),
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Percentile (0–100) of sorted values.
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let i = ((p / 100.0) * (sorted.len() - 1) as f64).round() as usize;
+    sorted[i.min(sorted.len() - 1)]
+}
+
+/// `--stats`: frame rate, how evenly frames were delivered, and how late they were against their
+/// capture time (pts). "Lateness" is each frame's (arrival − pts) minus the run's 1st percentile:
+/// the delay beyond the steadiest path. A frame more than one 60 Hz period (16.7 ms) behind is
+/// "late": on screen it would show as a stutter (the analogue of Phase 0's "skipped" count).
+/// Arrival = when the demuxer read it (network + encoder); delivery = after the jitter buffer.
+fn print_frame_stats(frames: &[(u64, u64, u64)], fps_samples: &[u64]) {
+    if frames.len() < 10 {
+        println!("stats: too few frames ({})", frames.len());
+        return;
+    }
+    // fps: per-second counts, without the first second (startup) and empty seconds (static screen).
+    let mut fps: Vec<f64> = fps_samples.iter().skip(1).filter(|&&f| f > 0).map(|&f| f as f64).collect();
+    fps.sort_by(f64::total_cmp);
+    let mut intervals: Vec<f64> = frames.windows(2).map(|w| (w[1].0.saturating_sub(w[0].0)) as f64 / 1000.0).collect();
+    let mean = intervals.iter().sum::<f64>() / intervals.len() as f64;
+    let sd = (intervals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / intervals.len() as f64).sqrt();
+    intervals.sort_by(f64::total_cmp);
+    let median = percentile(&intervals, 50.0);
+    let hiccups = intervals.iter().filter(|&&v| v > 2.0 * median.max(8.0)).count();
+    let stalls = intervals.iter().filter(|&&v| v > 200.0).count();
+    let lateness = |pick: fn(&(u64, u64, u64)) -> u64| -> Vec<f64> {
+        let offsets: Vec<i64> = frames.iter().map(|f| pick(f) as i64 - f.1 as i64).collect();
+        let mut sorted = offsets.clone();
+        sorted.sort();
+        let base = sorted[sorted.len() / 100];
+        let mut late: Vec<f64> = offsets.iter().map(|o| (o - base) as f64 / 1000.0).collect();
+        late.sort_by(f64::total_cmp);
+        late
+    };
+    let arrival = lateness(|f| f.2);
+    let delivery = lateness(|f| f.0);
+    let late = |v: &[f64]| v.iter().filter(|&&x| x > 16.7).count();
+    println!(
+        "stats: fps median {:.0} (p10 {:.0}, max {:.0}) over {} s with frames; interval median {median:.1} ms, sd {sd:.1} ms, p95 {:.1}, p99 {:.1}, max {:.1}; hiccups (>2x median) {hiccups}, stalls (>200 ms) {stalls}",
+        percentile(&fps, 50.0),
+        percentile(&fps, 10.0),
+        fps.last().copied().unwrap_or(0.0),
+        fps.len(),
+        percentile(&intervals, 95.0),
+        percentile(&intervals, 99.0),
+        intervals.last().copied().unwrap_or(0.0)
+    );
+    println!(
+        "stats: lateness vs pts, arrival p50 {:.1} p95 {:.1} p99 {:.1} max {:.1} ms, late {} of {}; delivery p50 {:.1} p95 {:.1} p99 {:.1} max {:.1} ms, late {}",
+        percentile(&arrival, 50.0),
+        percentile(&arrival, 95.0),
+        percentile(&arrival, 99.0),
+        arrival.last().copied().unwrap_or(0.0),
+        late(&arrival),
+        frames.len(),
+        percentile(&delivery, 50.0),
+        percentile(&delivery, 95.0),
+        percentile(&delivery, 99.0),
+        delivery.last().copied().unwrap_or(0.0),
+        late(&delivery)
+    );
+}
+
 /// One timeline action. Failures are warnings: the stream goes on.
-fn run_action(session: &Session, action: &Action, begin: Instant, has_video: bool, save_images: Option<&std::path::Path>) {
+fn run_action(session: &Session, action: &Action, begin: Instant, has_video: bool, save_images: Option<&std::path::Path>, adb: &Adb, printer: &Printer) {
     let t = begin.elapsed().as_secs_f64();
     // Pause between synthetic key events, like a fast typist; keeps reports distinct on the phone.
     const KEY_GAP: Duration = Duration::from_millis(12);
@@ -791,6 +1288,28 @@ fn run_action(session: &Session, action: &Action, begin: Instant, has_video: boo
             })
         }
         Action::Windows => print_windows(session, t, save_images),
+        Action::Tasks => {
+            println!("windows at t={t:.1}s (tracked, bottom first): {}", tasks_text(&session.window_tasks()));
+            Ok(())
+        }
+        Action::Restore(ids) => session.restore_windows(ids).map(|r| {
+            println!(
+                "restore at t={t:.1}s: {:?} back by DeX itself, {:?} moved, {:?} gone, {:?} failed; desk after {} ms, done after {} ms",
+                r.restored_by_dex, r.moved, r.gone, r.failed, r.desk_ms, r.total_ms
+            );
+        }),
+        Action::Drop(kind) => {
+            printer.stats.lock().unwrap().drop_at = Some(Instant::now());
+            let args: Vec<&str> = match kind {
+                DropKind::Disconnect => vec!["disconnect", session.serial()],
+                DropKind::KillServer => vec!["kill-server"],
+            };
+            println!("drop at t={t:.1}s: adb {}", args.join(" "));
+            adb.run(&args, Duration::from_secs(10)).map(|_| ())
+        }
+        Action::Latency(n) => latency_probes(session, printer, *n, t),
+        // Handled by `stream` (it ends this session).
+        Action::SwitchTransport(_) => Ok(()),
         Action::Activate(n) => (|| {
             let windows = session.windows()?;
             let w = windows.get(*n).ok_or_else(|| Error::InvalidArgument(format!("no window #{n} ({} windows)", windows.len())))?;
@@ -803,6 +1322,81 @@ fn run_action(session: &Session, action: &Action, begin: Instant, has_video: boo
     if let Err(e) = result {
         eprintln!("warning: {action:?} failed: {e}");
     }
+}
+
+/// `--latency-at`: `n` input→frame probes; input → phone → encoder → network → jitter buffer (the
+/// Mac's decode and display are not included).
+/// - With `--keyboard`: types `x`, then Backspace, alternately, into whatever has the focus (use
+///   `--launch phonestra.spike/.TypeTestActivity`, a focused text field). The caret blinks every
+///   ~0.5 s, which also makes frames, so each key goes out ~40 ms after a frame (just after a
+///   blink) and the next frame within 400 ms counts as its answer.
+/// - Without: a mouse hover move after 300 ms without frames. DeX's pointer is mostly not in the
+///   captured picture (measured: 9 of 10 moves made no frame), so prefer keys.
+fn latency_probes(session: &Session, printer: &Printer, n: u32, t: f64) -> Result<()> {
+    let keys = session.key(&input::KeyEvent { code: 0x38, down: false, repeat: false, text: String::new(), modifiers: Default::default() }).is_ok();
+    let mut got: Vec<f64> = Vec::new();
+    let mut missed = 0;
+    for i in 0..n {
+        let before;
+        let sent;
+        if keys {
+            // Right after a frame (a caret blink), or after 1.5 s without one.
+            let start_count = printer.stats.lock().unwrap().total_frames;
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            {
+                let mut stats = printer.stats.lock().unwrap();
+                while stats.total_frames == start_count && Instant::now() < deadline {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    stats = printer.wake.wait_timeout(stats, left).unwrap().0;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(40));
+            let events = if i % 2 == 0 { input::synth::mac_us_char_events('x') } else { input::synth::mac_shortcut_events("backspace") }.unwrap_or_default();
+            before = printer.stats.lock().unwrap().total_frames;
+            sent = Instant::now();
+            for e in &events {
+                session.key(e)?;
+            }
+        } else {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let last = printer.stats.lock().unwrap().last_frame;
+                let quiet_for = last.map_or(Duration::MAX, |l| l.elapsed());
+                if quiet_for >= Duration::from_millis(300) || Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(300) - quiet_for.min(Duration::from_millis(300)) + Duration::from_millis(5));
+            }
+            before = printer.stats.lock().unwrap().total_frames;
+            sent = Instant::now();
+            session.mouse_move(if i % 2 == 0 { 0.30 } else { 0.34 }, 0.55)?;
+        }
+        let limit = sent + if keys { Duration::from_millis(400) } else { Duration::from_secs(1) };
+        let mut stats = printer.stats.lock().unwrap();
+        while stats.total_frames == before && stats.ended.is_none() {
+            let now = Instant::now();
+            if now >= limit {
+                break;
+            }
+            stats = printer.wake.wait_timeout(stats, limit - now).unwrap().0;
+        }
+        if stats.total_frames > before {
+            got.push(stats.last_frame.map_or(0.0, |l| l.duration_since(sent).as_secs_f64() * 1000.0));
+        } else {
+            missed += 1;
+        }
+    }
+    got.sort_by(f64::total_cmp);
+    println!(
+        "latency at t={t:.1}s ({}): {} probes, input -> frame delivered: median {:.1} ms, p90 {:.1}, min {:.1}, max {:.1}; {missed} without a frame",
+        if keys { "keys" } else { "hover" },
+        got.len(),
+        percentile(&got, 50.0),
+        percentile(&got, 90.0),
+        got.first().copied().unwrap_or(0.0),
+        got.last().copied().unwrap_or(0.0)
+    );
+    Ok(())
 }
 
 /// `--frame-log`: polls the activity manager and prints when DeX's home activity
@@ -919,8 +1513,12 @@ fn has_desk(dump: &str, header: &str) -> bool {
 
 fn print_report(r: &StopReport) {
     println!(
-        "stop report: server_exited_cleanly={} display_removed={:?} settings_restored={} helper_exited_cleanly={:?}",
-        r.server_exited_cleanly, r.display_removed, r.settings_restored, r.helper_exited_cleanly
+        "stop report: server_exited_cleanly={} display_removed={:?} settings_restored={} helper_exited_cleanly={:?} kept_window_tasks={}",
+        r.server_exited_cleanly,
+        r.display_removed,
+        r.settings_restored,
+        r.helper_exited_cleanly,
+        ids_text(&r.kept_window_tasks)
     );
 }
 
@@ -1067,6 +1665,56 @@ mod tests {
     }
 
     #[test]
+    fn parses_phase4b_options() {
+        let a = args(&[
+            "--transport", "wifi", "--reconnect", "--keep-windows", "--stats", "--restore-tasks", "1425,1426, 1427", "--restore-at",
+            "9:7,8", "--tasks-at", "3", "--drop-at", "5:disconnect", "--drop-at", "6:kill-server", "--latency-at", "4:20",
+            "--bit-rate", "12000000", "--jitter-ms", "50", "--close-windows-on-loss",
+        ])
+        .unwrap();
+        assert_eq!(a.options.transport, TransportPreference::Wifi);
+        assert!(a.reconnect && a.keep_windows && a.stats && !a.options.keep_windows_on_loss);
+        assert_eq!(a.options.restore_tasks, vec![1425, 1426, 1427]);
+        assert_eq!((a.options.bit_rate, a.options.wifi_bit_rate), (12_000_000, Some(12_000_000)), "explicit: every transport");
+        assert_eq!((a.options.jitter_buffer_ms, a.options.wifi_jitter_buffer_ms), (50, Some(50)));
+        assert_eq!(
+            a.actions,
+            vec![
+                (3.0, Action::Tasks),
+                (4.0, Action::Latency(20)),
+                (5.0, Action::Drop(DropKind::Disconnect)),
+                (6.0, Action::Drop(DropKind::KillServer)),
+                (9.0, Action::Restore(vec![7, 8])),
+            ]
+        );
+        let d = args(&[]).unwrap();
+        assert_eq!((d.options.transport, d.options.wifi_bit_rate, d.options.wifi_jitter_buffer_ms), (TransportPreference::Auto, None, None));
+        assert!(d.options.keep_windows_on_loss && !d.reconnect && !d.keep_windows);
+        assert!(args(&["--transport", "bluetooth"]).is_err());
+        assert!(args(&["--drop-at", "5:unplug"]).is_err());
+        assert!(args(&["--restore-tasks", "1,x"]).is_err());
+    }
+
+    #[test]
+    fn chooses_endpoint_by_transport() {
+        let ep = |s: &str, t, st| Endpoint { serial: s.into(), transport: t, state: st };
+        let tls = "adb-R5CX00TEST01-gQ7xYz._adb-tls-connect._tcp";
+        let devices = vec![Device {
+            id: "R5CX00TEST01".into(),
+            model: "SM-S928B".into(),
+            endpoints: vec![ep("R5CX00TEST01", Transport::Usb, EndpointState::Ready), ep(tls, Transport::Wifi, EndpointState::Ready)],
+        }];
+        assert_eq!(choose_endpoint(&devices, None, TransportPreference::Wifi).unwrap().serial, tls);
+        assert_eq!(choose_endpoint(&devices, None, TransportPreference::Usb).unwrap().serial, "R5CX00TEST01");
+        assert_eq!(choose_endpoint(&devices, Some("R5CX00TEST01"), TransportPreference::Wifi).unwrap().serial, tls, "the phone's id + a transport");
+        assert_eq!(choose_endpoint(&devices, Some(tls), TransportPreference::Usb).unwrap().serial, tls, "a serial wins");
+        assert_eq!(ids_text(&[1, 2]), "1,2");
+        assert_eq!(ids_text(&[]), "none");
+        assert_eq!(percentile(&[1.0, 2.0, 3.0, 4.0, 5.0], 50.0), 3.0);
+        assert_eq!(percentile(&[], 50.0), 0.0);
+    }
+
+    #[test]
     fn image_types() {
         let p = std::path::Path::new;
         assert_eq!(image_mime(b"\x89PNG\r\n\x1a\nrest", p("a.jpg")), "image/png", "content wins over the name");
@@ -1108,12 +1756,12 @@ mod tests {
             endpoints: vec![ep("R5CX00TEST01", Transport::Usb, EndpointState::Ready), ep("10.0.0.2:5555", Transport::Wifi, EndpointState::Ready)],
         };
         let devices = vec![phone.clone()];
-        assert_eq!(choose_endpoint(&devices, None).unwrap().serial, "R5CX00TEST01");
-        assert_eq!(choose_endpoint(&devices, Some("R5CX00TEST01")).unwrap().serial, "R5CX00TEST01");
-        assert_eq!(choose_endpoint(&devices, Some("10.0.0.2:5555")).unwrap().serial, "10.0.0.2:5555");
-        assert!(matches!(choose_endpoint(&devices, Some("nope")), Err(Error::DeviceNotFound { .. })));
-        assert!(matches!(choose_endpoint(&[], None), Err(Error::DeviceNotFound { .. })));
+        assert_eq!(choose_endpoint(&devices, None, TransportPreference::Auto).unwrap().serial, "R5CX00TEST01");
+        assert_eq!(choose_endpoint(&devices, Some("R5CX00TEST01"), TransportPreference::Auto).unwrap().serial, "R5CX00TEST01");
+        assert_eq!(choose_endpoint(&devices, Some("10.0.0.2:5555"), TransportPreference::Auto).unwrap().serial, "10.0.0.2:5555");
+        assert!(matches!(choose_endpoint(&devices, Some("nope"), TransportPreference::Auto), Err(Error::DeviceNotFound { .. })));
+        assert!(matches!(choose_endpoint(&[], None, TransportPreference::Auto), Err(Error::DeviceNotFound { .. })));
         let two = vec![phone.clone(), Device { id: "B".into(), ..phone }];
-        assert!(matches!(choose_endpoint(&two, None), Err(Error::InvalidArgument(_))));
+        assert!(matches!(choose_endpoint(&two, None, TransportPreference::Auto), Err(Error::InvalidArgument(_))));
     }
 }

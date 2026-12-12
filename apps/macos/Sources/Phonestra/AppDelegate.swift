@@ -26,11 +26,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         windowController.onClose = { [weak self] in
             guard let self, !quitting else { return }
             Log.shared.info("window closed: disconnecting", tag: "ui")
-            session.disconnect()
+            session.disconnect(byUser: true)
         }
         windowController.onPlaceholderButton = { [weak self] in
             guard let self else { return }
-            session.state == .idle ? session.connect(userInitiated: true) : session.disconnect()
+            session.state == .idle ? session.connect(userInitiated: true) : session.disconnect(byUser: true)
         }
         if !SourceFactory.usesDevFiles && !SourceFactory.hasCore {
             windowController.showMessage("This build has no phone core (build-app.sh --dev).\nSet PHONESTRA_DEV_FILE to play a recording.")
@@ -130,7 +130,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     @objc func disconnect(_ sender: Any?) {
-        session.disconnect()
+        session.disconnect(byUser: true)
     }
 
     @objc func selectPreset(_ sender: NSMenuItem) {
@@ -158,6 +158,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     @objc func toggleStripImageLocation(_ sender: Any?) {
         Settings.stripImageLocation.toggle()
         Log.shared.info("remove location from phone photos: \(Settings.stripImageLocation ? "on" : "off")", tag: "ui")
+    }
+
+    // MARK: - Phase 4b (D-023)
+
+    @objc func switchToUSB(_ sender: Any?) { session.reconnect(over: .usb) }
+    @objc func switchToWifi(_ sender: Any?) { session.reconnect(over: .wifi) }
+
+    @objc func selectWifiBitRate(_ sender: NSMenuItem) {
+        session.setWifiBitRate(sender.tag)
+    }
+
+    /// Dev: connect over one transport only (`connectWifi`).
+    func devConnect(over transport: PhoneTransport) {
+        session.connect(userInitiated: true, transport: .only(transport))
+    }
+
+    @objc func pairOverWifi(_ sender: Any?) {
+        PairingWindowController.show()
     }
 
     // MARK: - Phase 4 (D-022)
@@ -284,6 +302,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         case #selector(selectPreset(_:)):
             item.state = Preset.builtin.indices.contains(item.tag) && Preset.builtin[item.tag] == Settings.preset ? .on : .off
             return session.state != .stopping
+        case #selector(switchToUSB(_:)):
+            return session.state == .streaming && session.currentTransport == .wifi && session.phoneReady(over: .usb)
+        case #selector(switchToWifi(_:)):
+            return session.state == .streaming && session.currentTransport == .usb && session.phoneReady(over: .wifi)
+        case #selector(selectWifiBitRate(_:)):
+            item.state = item.tag == Settings.wifiBitRateMbps ? .on : .off
+            return session.state != .stopping
+        case #selector(pairOverWifi(_:)):
+            return SourceFactory.hasCore && !SourceFactory.usesDevFiles
         case #selector(toggleConnectAutomatically(_:)):
             item.state = Settings.connectAutomatically ? .on : .off
             return deviceWatcher != nil

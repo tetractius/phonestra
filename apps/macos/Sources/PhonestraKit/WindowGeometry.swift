@@ -65,6 +65,16 @@ public enum WindowTitle {
         return parts.joined(separator: " — ")
     }
 
+    /// The subtitle while streaming: "Wi-Fi · 60 fps · 7.9 Mbit/s" (transport and bit rate when
+    /// known; the bit rate only on Wi-Fi, where it matters).
+    public static func streaming(transport: PhoneTransport?, fps rate: Double, kbitPerSecond: Double) -> String {
+        var parts: [String] = []
+        if let transport { parts.append(transport.rawValue) }
+        parts.append(fps(rate))
+        if transport == .wifi { parts.append(String(format: "%.1f Mbit/s", kbitPerSecond / 1000)) }
+        return parts.joined(separator: " · ")
+    }
+
     /// "60 fps" (one decimal below 10 so a nearly idle desktop doesn't read "0 fps").
     public static func fps(_ rate: Double) -> String {
         rate < 9.95 ? String(format: "%.1f fps", rate) : String(format: "%.0f fps", rate)

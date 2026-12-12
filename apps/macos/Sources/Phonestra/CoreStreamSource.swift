@@ -11,6 +11,7 @@ final class CoreStreamSource: StreamSource, @unchecked Sendable {
     private let core: PhonestraCore
     private let lock = NSLock()
     private var session: FfiSession?
+    private var lastTransport: PhoneTransport?
     private static let logForwarder = CoreLogForwarder()
     /// Input calls run here, in order, so the main thread never waits on the core (D-020 says
     /// they're cheap; this keeps a stalled control socket from freezing the UI all the same).
@@ -34,27 +35,64 @@ final class CoreStreamSource: StreamSource, @unchecked Sendable {
         }
     }
 
-    func start(preset: Preset, input: InputOptions, listener: StreamListener) throws {
+    func start(preset: Preset, input: InputOptions, connection: ConnectOptions, listener: StreamListener) throws {
         let devices: [FfiDevice]
         do { devices = try core.devices() } catch { throw StreamError(core: error) }
         Log.shared.info("devices: \(devices.map { "\($0.model) [\($0.id)] " + $0.endpoints.map { "\($0.transport)=\($0.state)" }.joined(separator: ",") })", tag: "core")
 
-        // Phase 1: the first phone with a usable endpoint (USB is preferred by the core).
-        guard let device = devices.first(where: { $0.endpoints.contains { $0.state == "ready" } }) else {
+        // The first phone with a usable endpoint on the wanted transport (the core picks the
+        // endpoint: USB first on auto, D-023).
+        var wanted: FfiTransport?
+        if case .only(let transport) = connection.transport { wanted = FfiTransport(transport) }
+        func usable(_ e: FfiEndpoint) -> Bool { e.state == "ready" && (wanted == nil || e.transport == wanted) }
+        guard let device = devices.first(where: { $0.endpoints.contains(where: usable) }) else {
             if let waiting = devices.first(where: { $0.endpoints.contains { $0.state == "unauthorized" } }) {
                 throw StreamError.deviceUnauthorized(message: "\(waiting.model) is waiting for you to allow USB debugging.")
+            }
+            if wanted == .wifi {
+                throw StreamError.deviceNotFound(message: "No phone is reachable over Wi-Fi. On the phone: Settings › Developer options › Wireless debugging: On, on the same Wi-Fi as this Mac.")
+            }
+            if wanted == .usb {
+                throw StreamError.deviceNotFound(message: "No phone is plugged in over USB.")
             }
             throw StreamError.deviceNotFound(message: devices.isEmpty ? "No phone is connected." : "No phone is ready (\(devices.map(\.model).joined(separator: ", "))).")
         }
         let options = FfiSessionOptions(preset: FfiPreset(preset), codec: .h265, bitRate: 8_000_000, maxFps: 0, jitterBufferMs: 0,
                                         keyboard: FfiKeyboardConfig(input.keyboard), clipboardSync: input.clipboardSync,
-                                        imageClipboard: input.imageClipboard, screenOff: input.screenOff, appInfo: true)
+                                        imageClipboard: input.imageClipboard, screenOff: input.screenOff, appInfo: true,
+                                        transport: wanted.map { $0 == .usb ? .usb : .wifi } ?? .auto,
+                                        wifiBitRate: UInt32(max(1, connection.wifiBitRateMbps)) * 1_000_000,
+                                        wifiJitterBufferMs: nil, keepWindowsOnLoss: true, restoreTasks: connection.restoreTasks)
         do {
             let session = try core.startSession(deviceId: device.id, options: options, listener: ListenerAdapter(listener))
-            lock.withLock { self.session = session }
+            let transport = PhoneTransport(session.transport())
+            Log.shared.info("session over \(transport.rawValue) (\(session.serial()), \(session.tunnel()) tunnel, \(session.bitRate() / 1000) kbit/s, buffer \(session.jitterBufferMs()) ms\(connection.restoreTasks.isEmpty ? "" : ", restoring \(connection.restoreTasks.count) window(s)"))", tag: "core")
+            lock.withLock {
+                self.session = session
+                self.lastTransport = transport
+            }
         } catch {
             throw StreamError(core: error)
         }
+    }
+
+    var transport: PhoneTransport? { lock.withLock { lastTransport } }
+
+    /// After a drop or for a transport switch: the windows stay on the phone (D-023).
+    func stopKeepingWindows() -> [Int32] {
+        let session = lock.withLock { () -> FfiSession? in
+            defer { self.session = nil }
+            return self.session
+        }
+        guard let session else { return [] }
+        return session.stopKeepingWindows()
+    }
+
+    /// The restore asked for with `ConnectOptions.restoreTasks`, once it has finished.
+    func windowRestore() -> WindowRestore? {
+        guard let report = lock.withLock({ session })?.lastRestore() else { return nil }
+        return WindowRestore(requested: report.requested.count, back: report.restoredByDex.count + report.moved.count,
+                             lost: report.gone.count + report.failed.count)
     }
 
     func setPreset(_ preset: Preset) throws {
@@ -170,8 +208,43 @@ final class CoreStreamSource: StreamSource, @unchecked Sendable {
     }
 }
 
-/// The phone list, as the app sees it: one entry per phone; USB-ready counts as ready (plug in →
-/// connected), Wi-Fi alone doesn't connect by itself (Phase 4b).
+// MARK: Wi-Fi pairing (D-023)
+
+extension CoreStreamSource: WirelessPairing {
+    func qrPairingPayload() throws -> (name: String, password: String, qrText: String) {
+        do {
+            let offer = try core.qrPairingPayload()
+            return (offer.serviceName, offer.password, offer.qrText)
+        } catch {
+            throw StreamError(core: error)
+        }
+    }
+
+    func findPairingService(name: String?) -> String? {
+        do { return try core.findPairingService(name: name) } catch {
+            Log.shared.debug("pairing service lookup: \(error)", tag: "core")
+            return nil
+        }
+    }
+
+    func pair(hostPort: String, code: String) throws -> String {
+        do { return try core.pair(hostPort: hostPort, password: code).pairedTo } catch { throw StreamError(core: error) }
+    }
+}
+
+private extension PhoneTransport {
+    init(_ transport: FfiTransport) {
+        self = transport == .usb ? .usb : .wifi
+    }
+}
+
+private extension FfiTransport {
+    init(_ transport: PhoneTransport) {
+        self = transport == .usb ? .usb : .wifi
+    }
+}
+
+/// The phone list, as the app sees it: one entry per phone, with its USB and Wi-Fi links.
 private final class DeviceListenerAdapter: DeviceListener, @unchecked Sendable {
     private let onChange: @Sendable ([PhoneDevice]) -> Void
 
@@ -179,14 +252,15 @@ private final class DeviceListenerAdapter: DeviceListener, @unchecked Sendable {
 
     func onDevices(devices: [FfiDevice]) {
         onChange(devices.map { device in
-            let states = device.endpoints.map { ($0.transport, $0.state) }
-            let state: PhoneDevice.State =
-                if states.contains(where: { $0.0 == .usb && $0.1 == "ready" }) { .ready }
-                else if states.contains(where: { $0.1 == "ready" }) { .wireless }
-                else if states.contains(where: { $0.1 == "unauthorized" }) { .unauthorized }
-                else if states.contains(where: { $0.1 == "offline" }) { .offline }
-                else { .other(states.first?.1 ?? "unknown") }
-            return PhoneDevice(serial: device.id, model: device.model.isEmpty ? nil : device.model, state: state)
+            func link(_ transport: FfiTransport) -> PhoneDevice.Link? {
+                let states = device.endpoints.filter { $0.transport == transport }.map(\.state)
+                if states.isEmpty { return nil }
+                if states.contains("ready") { return .ready }
+                if states.contains("unauthorized") { return .unauthorized }
+                if states.contains("offline") { return .offline }
+                return .other(states[0])
+            }
+            return PhoneDevice(serial: device.id, model: device.model.isEmpty ? nil : device.model, usb: link(.usb), wifi: link(.wifi))
         })
     }
 }

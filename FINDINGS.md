@@ -435,3 +435,105 @@ into DeX apps, and a phone image pasted on the Mac.
 - the screen off while connected;
 - file drop;
 - unplug and replug, which reconnected by itself in about 10 s.
+
+## 15. Phase 4b measurements (Wi-Fi; Wireless debugging over TLS, One UI 9, 1920x1200/200, HEVC)
+The 60 Hz DeX test animation, 16 s per run. TCP never drops frames, so smoothness is counted as
+hiccups (intervals more than twice the median), stalls (> 200 ms) and pacer re-anchors.
+
+**Session start**
+
+| What | USB | Wi-Fi |
+|---|---|---|
+| Session up, reverse tunnel (n=5) | 954 ms | 1019 ms (933–1074) |
+| Session up, forward tunnel (n=5) | 1042 ms | 1178 ms (954–1544) |
+| First frame, reverse | 1670 ms | 1601 ms (1516–1873) |
+| First picture with the phone's screen turned off | 1439 ms (n=3) | 1672 ms (1493–1825, n=5) |
+
+- Both tunnels work over TLS. The default stays reverse first, then forward.
+- Removing adb's tunnel rules mid-session changes nothing (the core removes them once connected).
+
+**Smoothness by video buffer** (fps median 60 in every run)
+
+| Wi-Fi buffer | 0 ms | 30 ms | 50 ms |
+|---|---|---|---|
+| Hiccups | 17–73 | 0–12 | 0–4 |
+| Delivered interval p99 | 39–80 ms | 19–79 ms | 21–23 ms |
+| Stalls > 200 ms | 2 (one run) | 1 (one run) | 0 |
+| Pacer re-anchors | — | 32–43 in bursty runs | 2 |
+
+- USB baseline at 4, 8 and 12 Mbit/s: 1–2 hiccups, interval p99 24–26 ms.
+- Network lateness against the frame timestamps on Wi-Fi: p95 12–99 ms, p99 up to 211 ms.
+- 4, 8 and 12 Mbit/s made no consistent difference; the network's spikes dominate. 16 Mbit/s
+  wasn't measured.
+- **Decision: the Wi-Fi buffer is 50 ms, not 30** (D-023).
+
+**Latency, key press → frame delivered** (40 probes each, typing into a text field)
+
+| | Median | p90 |
+|---|---|---|
+| USB | 36 ms | 47 ms |
+| Wi-Fi, 0 ms buffer | 44 ms | 61 ms |
+| Wi-Fi, 30 ms buffer | 52–54 ms | 60–62 ms |
+| Wi-Fi, 50 ms buffer | 54 ms | 67 ms |
+
+**Windows across a drop or a switch** (`vd_destroy_content=false`, `S/Options.java:527`)
+- DeX keeps each app window as a child task of a `Desk` root task. When the display goes away,
+  each window becomes a hidden fullscreen task on the phone's own screen, with the same task id.
+- `am display move-stack` fails ("Unknown rootTaskId"): the Desk dies with the display.
+- What works: `cmd activity stack move-task <task> <desk> true` (100–130 ms), then
+  `cmd activity task resize` to the old bounds (~100 ms), bottom window first to keep the order.
+- DeX took windows back by itself in 3 early reconnects but in 0 of 6 controlled ones, with no
+  cause found. The core always restores explicitly.
+
+| Case (3 windows) | Stop | New session up | Restore | Windows back |
+|---|---|---|---|---|
+| Wi-Fi drop (`adb disconnect`) | — | 1.2 s after the endpoint returned (6.8 s) | 2.3 s | 3 of 3, same bounds and order |
+| USB → Wi-Fi | 414 ms | 1.5 s | 1.4 s | 3 of 3 |
+| Wi-Fi → USB | 771 ms | 814 ms | 0.97 s | 2 of 3: Settings closed by Android's desk teardown (`remove-root-task-through-hierarchyOp`) |
+
+- A normal Disconnect still closes every window and leaves only display 0.
+
+**Drop detection** (the app gets "disconnected" every time)
+
+| Cause | Noticed after |
+|---|---|
+| `adb disconnect` | 20–26 ms (n=4) |
+| `adb kill-server` | 22–26 ms (n=2) |
+| Silent stall (adb server frozen 10 s, static desktop) | 7.5–9 s |
+
+- A static desktop can go 8.6 s without a frame, so silence alone means nothing. The window
+  tracker's `cmd activity stack list` (77 ms over Wi-Fi, every 3 s) doubles as the liveness probe:
+  two failed probes with no video in between end the session.
+- After a drop, the core restores the phone's settings through the USB endpoint when the Wi-Fi
+  one is gone. If neither answers, the settings journal repairs them at the next start.
+
+**Pairing and discovery**
+- QR format checked against Android Studio 2026.2 (`WiFiPairingServiceImplKt`):
+  `WIFI:T:ADB;S:%s;P:%s;;`. Studio uses `studio-` plus 10 characters and a 12-character
+  password; Phonestra uses `phonestra-` plus 10 random `[a-z0-9]` and 12 random `[A-Za-z0-9]`.
+- `adb mdns check`: "adb discovery 0.0.0". `adb mdns services` lists the phone's TLS service even
+  while it is connected (§8 said it dropped out).
+- After `adb disconnect`, the Wi-Fi endpoint goes offline and vanishes at once; adb's mDNS adds it
+  back after 1.4–8 s.
+- "Paired with this Mac" can be told from "never paired": `~/.android/adb_known_hosts.pb` lists
+  `adb-<serial>-<suffix>` ids that match the phone's mDNS name. `wifi_status` takes ~360 ms.
+
+**`adb tcpip` fallback** (unencrypted)
+- On: 946–997 ms, then 60 fps with jitter like TLS. Off: 1553 ms, verified closed.
+- `adb usb` answers "error: closed" because adbd restarts first. That is handled.
+- Afterwards `service.adb.tcp.port` reads `0` instead of empty. The shell user can't reset it
+  (SELinux). adbd treats both as off, and a reboot empties it.
+
+**Phase 3–4 features over Wi-Fi**
+- After `adb uninstall`, the companion APK reinstalled in 5.4 s; the helper was up at 6.65 s.
+- Image clipboard: Mac → phone, a 297 KB PNG in 412 ms. Phone → Mac, a 249 KB PNG,
+  byte-identical (SHA-256).
+- Window list: 195 ms cold, 103–122 ms warm; bringing a window to the front: 137 ms.
+
+**Locked phone** (from code and `dumpsys`, not tested by hand)
+- The session's `KEYCODE_WAKEUP` turns the screen on but leaves the lock screen up. keep_active
+  only pokes user activity (`S/control/Controller.java:78`, `:251-257`).
+- Our display has `FLAG_ALWAYS_UNLOCKED`, `OWN_DISPLAY_GROUP` and `TRUSTED`
+  (`S/video/NewDisplayCapture.java:224-228`; confirmed in `dumpsys display`). In stock Android
+  the lock screen then doesn't cover it, so DeX may be usable from the Mac while the phone is
+  locked. Checklist 4b asks you to confirm this; One UI may differ.

@@ -63,7 +63,17 @@ public protocol StreamSource: AnyObject, Sendable {
     var kind: String { get }
     /// Starts streaming to `listener`; returns once the session runs (callbacks may already have
     /// started). Throws if no session could be started; `onEnded` is then never called.
-    func start(preset: Preset, input: InputOptions, listener: StreamListener) throws
+    /// `connection`: transport, Wi-Fi bit rate and windows to restore (Phase 4b, D-023).
+    func start(preset: Preset, input: InputOptions, connection: ConnectOptions, listener: StreamListener) throws
+    /// The running (or last) session's transport; nil for sources without a phone.
+    var transport: PhoneTransport? { get }
+    /// Stops like `stop()` but leaves the phone's windows alive (they move to the phone's own
+    /// display) and returns their tasks, for the next session's `restoreTasks`. Also after the
+    /// session ended by itself (Wi-Fi drop, cable pulled).
+    func stopKeepingWindows() -> [Int32]
+    /// The restore asked for with `ConnectOptions.restoreTasks`, once it has finished (nil
+    /// before, or when none was asked for).
+    func windowRestore() -> WindowRestore?
     /// Live preset switch (D-012). A new `onVideoConfig` follows.
     func setPreset(_ preset: Preset) throws
     /// Stops the session; `onEnded(reason: "stopped")` has been delivered when it returns.
@@ -127,4 +137,31 @@ extension StreamSource {
         throw StreamError.failed(message: "This source can't copy files to a phone.")
     }
     public func setScreenOff(_ on: Bool) {}
+    public var transport: PhoneTransport? { nil }
+    public func stopKeepingWindows() -> [Int32] {
+        stop()
+        return []
+    }
+    public func windowRestore() -> WindowRestore? { nil }
+}
+
+/// What bringing back the previous session's windows did (Phase 4b, D-023).
+public struct WindowRestore: Equatable, Sendable {
+    public var requested: Int
+    /// On the new display again (by DeX itself or moved by the core).
+    public var back: Int
+    /// Closed on the phone meanwhile, or couldn't be moved.
+    public var lost: Int
+
+    public init(requested: Int, back: Int, lost: Int) {
+        self.requested = requested
+        self.back = back
+        self.lost = lost
+    }
+
+    /// For a notice when windows didn't come back; nil when all did.
+    public var notice: String? {
+        guard lost > 0 else { return nil }
+        return lost == 1 ? "1 window closed on the phone while it was disconnected." : "\(lost) windows closed on the phone while it was disconnected."
+    }
 }

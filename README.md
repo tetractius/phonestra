@@ -8,10 +8,10 @@ clipboard (text and images) drive it. Works with Samsung DeX.
 
 *Phonestra* = phone + *finestra*, Italian for "window".
 
-> **Status: preview (0.4).** The Mac app shows the phone's DeX desktop live (up to 120 fps over
+> **Status: preview (0.5).** The Mac app shows the phone's DeX desktop live (up to 120 fps over
 > USB), switches presets without losing windows, takes your Mac keyboard and trackpad, shares
-> the clipboard both ways (text and images), connects when you plug the phone in, and lives in
-> the menu bar. Wi-Fi comes next ([roadmap](ROADMAP.md)).
+> the clipboard both ways (text and images), connects when you plug the phone in, lives in
+> the menu bar, and works over Wi-Fi too. Linux comes next ([roadmap](ROADMAP.md)).
 > Measurements are in [FINDINGS.md](FINDINGS.md), design choices in [DECISIONS.md](DECISIONS.md).
 
 ![The phone's DeX desktop at 1920x1200 / 200 dpi with three overlapping windows: Settings, Clock and Calculator](docs/screenshots/desktop.png)
@@ -54,13 +54,17 @@ no drivers, no kernel extensions, no virtual display on the Mac.
       back to the Mac);
     - the phone's screen is off while connected;
     - files dropped on the window go to the phone's Download folder.
+  - Wi-Fi (0.5), through Android's Wireless debugging (encrypted):
+    - pair once with a QR code (Device › Pair Phone over Wi-Fi…), then Phonestra connects
+      by itself whenever the phone is on the same Wi-Fi;
+    - a Wi-Fi drop reconnects for up to 2 minutes and brings your windows back;
+    - Switch to USB / Switch to Wi-Fi keep your windows, and so does unplugging the cable;
+    - 4K becomes 1920x1200 on Wi-Fi; Quality › Wi-Fi Bit Rate offers 4 to 16 Mbit/s.
   - Presets 1920x1200, 1920x1080, 1280x720 and 3840x2160, switched live without losing open
     windows.
   - Connects in about a second.
   - Clean disconnect: the phone's display and settings are restored, even after a crash.
-- **Measured with test scripts, coming to the app**:
-  - Wi-Fi via Wireless debugging (Phase 4b);
-  - audio.
+- **Measured with test scripts, not in the app yet**: audio.
 
 Details, limits and open questions: [FINDINGS.md](FINDINGS.md).
 

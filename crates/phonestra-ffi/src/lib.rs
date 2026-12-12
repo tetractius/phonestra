@@ -7,7 +7,8 @@
 //! Threading contract for the Swift side:
 //! - `PhonestraCore.devices()` and `PhonestraCore.start_session()` block (adb round trips);
 //!   call them off the main thread. So do `FfiSession.windows()`, `activate_window()` and
-//!   `push_file()` (Phase 4).
+//!   `push_file()` (Phase 4), and the Phase 4b Wi-Fi calls (`wifi_status`, pairing, tcpip,
+//!   `FfiSession.restore_windows`, `stop_keeping_windows`).
 //! - `DeviceListener.on_devices` (Phase 4, `PhonestraCore.watch_devices`) is called on a core
 //!   thread, once at start and after every change.
 //! - `SessionListener` methods are called on a core thread, in order. Video callbacks must hand
@@ -19,12 +20,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use phonestra_core::adb::Adb;
-use phonestra_core::device::{self, Device, EndpointState, Transport};
+use phonestra_core::device::{self, Device, EndpointState, Transport, TransportPreference};
 use phonestra_core::input::{self, KeyEvent, KeyboardConfig, KeyboardShape, ModifierMap, Modifiers, MouseButton, PhoneLayout, PhoneModifier, Platform};
 use phonestra_core::log::{self, Level, LogSink};
 use phonestra_core::preset::Preset;
 use phonestra_core::resources::{ResourceLocator, Resources};
-use phonestra_core::session::{self, EndReason, Session, SessionEvent, SessionOptions, WindowInfo};
+use phonestra_core::session::{self, EndReason, Session, SessionEvent, SessionOptions, StopMode, TransportProfile, WindowInfo};
+use phonestra_core::server::TunnelMode;
+use phonestra_core::tasks::RestoreReport;
+use phonestra_core::wifi::{self, WifiState};
 use phonestra_core::video::{NalFormat, VideoCodec, is_parameter_set};
 
 uniffi::setup_scaffolding!();
@@ -71,6 +75,119 @@ impl From<phonestra_core::Error> for FfiError {
 pub enum FfiTransport {
     Usb,
     Wifi,
+}
+
+impl From<Transport> for FfiTransport {
+    fn from(t: Transport) -> Self {
+        match t {
+            Transport::Usb => FfiTransport::Usb,
+            Transport::Wifi => FfiTransport::Wifi,
+        }
+    }
+}
+
+impl From<FfiTransport> for Transport {
+    fn from(t: FfiTransport) -> Self {
+        match t {
+            FfiTransport::Usb => Transport::Usb,
+            FfiTransport::Wifi => Transport::Wifi,
+        }
+    }
+}
+
+/// Phase 4b (D-023): which transport `start_session` uses. `FfiSessionOptions.transport` is
+/// optional; `nil` means `auto`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiTransportPreference {
+    /// USB if ready, else Wi-Fi.
+    Auto,
+    Usb,
+    /// Wireless debugging (TLS) first, then an `adb tcpip` endpoint.
+    Wifi,
+}
+
+impl From<FfiTransportPreference> for TransportPreference {
+    fn from(p: FfiTransportPreference) -> Self {
+        match p {
+            FfiTransportPreference::Auto => TransportPreference::Auto,
+            FfiTransportPreference::Usb => TransportPreference::Usb,
+            FfiTransportPreference::Wifi => TransportPreference::Wifi,
+        }
+    }
+}
+
+/// Phase 4b: per-transport defaults (`transport_profile`), for the app's settings and subtitle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FfiTransportProfile {
+    pub jitter_buffer_ms: u32,
+    pub bit_rate: u32,
+    /// Presets with more pixels become this one on this transport (`nil`: no cap).
+    pub max_preset: Option<FfiPreset>,
+}
+
+/// Phase 4b: what a window restore did (`FfiSession.restore_windows` / `last_restore`).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiRestoreReport {
+    pub requested: Vec<i32>,
+    /// Already back without a command: DeX takes untouched windows back by itself.
+    pub restored_by_dex: Vec<i32>,
+    /// Moved into the new desk by the core, with their old bounds.
+    pub moved: Vec<i32>,
+    /// Closed on the phone meanwhile.
+    pub gone: Vec<i32>,
+    pub failed: Vec<i32>,
+    pub desk_ms: u64,
+    pub total_ms: u64,
+}
+
+impl From<RestoreReport> for FfiRestoreReport {
+    fn from(r: RestoreReport) -> Self {
+        FfiRestoreReport { requested: r.requested, restored_by_dex: r.restored_by_dex, moved: r.moved, gone: r.gone, failed: r.failed, desk_ms: r.desk_ms, total_ms: r.total_ms }
+    }
+}
+
+/// Phase 4b: a phone's Wi-Fi situation (`PhonestraCore.wifi_status`), for the app's message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiWifiState {
+    /// A Wi-Fi endpoint is ready (`serial`).
+    Connected,
+    /// adb lists its Wireless debugging endpoint, not ready yet (`serial`).
+    Connecting,
+    /// Paired and advertising (`host_port`); adb's mDNS connects it within ~2 s.
+    Advertised,
+    /// Paired with this Mac, but not visible: "On the phone: Settings › Developer options ›
+    /// Wireless debugging: On (same Wi-Fi as this Mac)".
+    PairedNotReachable,
+    /// Never paired with this Mac: offer pairing (`advertised`: its Wireless debugging is visible).
+    NotPaired,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiWifiStatus {
+    pub state: FfiWifiState,
+    pub serial: Option<String>,
+    pub host_port: Option<String>,
+    /// This Mac has paired with the phone (adb's known hosts).
+    pub paired: bool,
+    /// The phone advertises Wireless debugging right now (only known for `not_paired`, else
+    /// implied by the state).
+    pub advertised: bool,
+}
+
+/// Phase 4b: a QR pairing offer (`PhonestraCore.qr_pairing_payload`). Show `qr_text` as a QR code
+/// (CoreImage `CIQRCodeGenerator`).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiQrPairing {
+    pub service_name: String,
+    pub password: String,
+    pub qr_text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiPairResult {
+    pub paired_to: String,
+    /// `adb-<serial>-<suffix>`: adb connects this phone by itself from now on.
+    pub guid: Option<String>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -145,10 +262,7 @@ fn ffi_device(d: Device) -> FfiDevice {
                     EndpointState::Other(word) => word.clone(),
                 },
                 serial: e.serial,
-                transport: match e.transport {
-                    Transport::Usb => FfiTransport::Usb,
-                    Transport::Wifi => FfiTransport::Wifi,
-                },
+                transport: e.transport.into(),
             })
             .collect(),
     }
@@ -179,6 +293,25 @@ pub struct FfiSessionOptions {
     /// when `image_clipboard` is off. Default true (the visual app switcher needs it).
     #[uniffi(default = true)]
     pub app_info: bool,
+    /// Phase 4b (D-023): `nil` = auto (USB if ready, else Wi-Fi).
+    #[uniffi(default = None)]
+    pub transport: Option<FfiTransportPreference>,
+    /// Phase 4b: the bit rate when the session runs on Wi-Fi (`bit_rate` is for USB). `nil`:
+    /// 8 Mbit/s (`transport_profile(.wifi)`).
+    #[uniffi(default = None)]
+    pub wifi_bit_rate: Option<u32>,
+    /// Phase 4b: the jitter buffer on Wi-Fi (`jitter_buffer_ms` is for USB). `nil`: 50 ms.
+    #[uniffi(default = None)]
+    pub wifi_jitter_buffer_ms: Option<u32>,
+    /// Phase 4b: a lost display moves its windows to the phone's own screen instead of closing
+    /// them, so a reconnect can bring them back. `stop()` still closes them. Default true.
+    #[uniffi(default = true)]
+    pub keep_windows_on_loss: bool,
+    /// Phase 4b: windows of the previous session to bring back once DeX is up (from
+    /// `FfiSession.window_tasks()` after a drop, or `stop_keeping_windows()`). In the background;
+    /// see `FfiSession.last_restore()`.
+    #[uniffi(default = [])]
+    pub restore_tasks: Vec<i32>,
 }
 
 /// One app window on the session's display (Phase 4 visual app switcher), front first in
@@ -526,7 +659,8 @@ impl PhonestraCore {
         let devices = device::discover(&self.adb)?;
         let device = device::find(&devices, &device_id)
             .ok_or_else(|| phonestra_core::Error::DeviceNotFound { wanted: device_id.clone() })?;
-        let endpoint = device.preferred_endpoint().ok_or_else(|| device.not_ready_error())?;
+        let preference: TransportPreference = options.transport.map_or(TransportPreference::Auto, Into::into);
+        let endpoint = device.select_endpoint(preference)?;
         let defaults = SessionOptions::default();
         let core_options = SessionOptions {
             preset: options.preset.into(),
@@ -541,11 +675,95 @@ impl PhonestraCore {
             image_clipboard: options.image_clipboard,
             screen_off: options.screen_off,
             app_info: options.app_info,
+            transport: preference,
+            wifi_bit_rate: options.wifi_bit_rate.filter(|&b| b > 0),
+            wifi_jitter_buffer_ms: options.wifi_jitter_buffer_ms,
+            keep_windows_on_loss: options.keep_windows_on_loss,
+            restore_tasks: options.restore_tasks,
             ..defaults
         };
         let session = Session::start(&self.adb, &self.resources, endpoint, core_options, Arc::new(ListenerAdapter(listener)))?;
         Ok(Arc::new(FfiSession { session }))
     }
+
+    // ---- Phase 4b: Wi-Fi (D-023). All of these block (adb round trips): off the main thread. ----
+
+    /// Is the phone (`FfiDevice.id`, e.g. remembered from an earlier session) reachable over
+    /// Wi-Fi, and has this Mac paired with it? For the app's hint when a Wi-Fi connect fails.
+    pub fn wifi_status(&self, device_id: String) -> Result<FfiWifiStatus, FfiError> {
+        let state = wifi::wifi_status(&self.adb, &device_id)?;
+        let prefix = format!("adb-{device_id}-");
+        let paired = wifi::known_wifi_guids().iter().any(|g| g.starts_with(&prefix));
+        Ok(match state {
+            WifiState::Connected { serial } => FfiWifiStatus { state: FfiWifiState::Connected, serial: Some(serial), host_port: None, paired, advertised: true },
+            WifiState::Connecting { serial, .. } => FfiWifiStatus { state: FfiWifiState::Connecting, serial: Some(serial), host_port: None, paired, advertised: true },
+            WifiState::Advertised { host_port } => FfiWifiStatus { state: FfiWifiState::Advertised, serial: None, host_port: Some(host_port), paired: true, advertised: true },
+            WifiState::PairedNotReachable => FfiWifiStatus { state: FfiWifiState::PairedNotReachable, serial: None, host_port: None, paired: true, advertised: false },
+            WifiState::NotPaired { advertised } => FfiWifiStatus { state: FfiWifiState::NotPaired, serial: None, host_port: None, paired: false, advertised },
+        })
+    }
+
+    /// `adb mdns check`: adb's own words ("mdns daemon version [adb discovery …]"), or an error
+    /// when its mDNS is off.
+    pub fn mdns_check(&self) -> Result<String, FfiError> {
+        Ok(wifi::mdns_check(&self.adb)?)
+    }
+
+    /// A fresh QR pairing offer (`WIFI:T:ADB;S:phonestra-…;P:…;;`). Cheap.
+    pub fn qr_pairing_payload(&self) -> Result<FfiQrPairing, FfiError> {
+        let q = wifi::qr_pairing_payload()?;
+        Ok(FfiQrPairing { service_name: q.service_name, password: q.password, qr_text: q.qr_text })
+    }
+
+    /// The `ip:port` of a pairing service: `name` = the QR offer's `service_name` (the phone
+    /// advertises it after scanning); `nil` = the phone's "pair with code" dialog. Poll it every
+    /// ~0.5 s while the QR code is shown (one `adb mdns services`, ~20 ms). Never returns an open
+    /// `_adb._tcp` service.
+    pub fn find_pairing_service(&self, name: Option<String>) -> Result<Option<String>, FfiError> {
+        Ok(wifi::find_pairing_service(&self.adb, name.as_deref())?)
+    }
+
+    /// `adb pair <host_port> <password>` (retried once on adb's "protocol fault"). Only for a
+    /// service from `find_pairing_service`. Blocks up to ~1 min.
+    pub fn pair(&self, host_port: String, password: String) -> Result<FfiPairResult, FfiError> {
+        let r = wifi::pair(&self.adb, &host_port, &password)?;
+        Ok(FfiPairResult { paired_to: r.paired_to, guid: r.guid })
+    }
+
+    /// The pairing-code flow: `code` = the 6 digits the phone shows.
+    pub fn pair_with_code(&self, host_port: String, code: String) -> Result<FfiPairResult, FfiError> {
+        let r = wifi::pair_with_code(&self.adb, &host_port, &code)?;
+        Ok(FfiPairResult { paired_to: r.paired_to, guid: r.guid })
+    }
+
+    /// The QR flow in one blocking call: wait up to `timeout_seconds` for the phone to scan the
+    /// offer, then pair. (To be able to cancel, poll `find_pairing_service` and call `pair`.)
+    pub fn pair_with_qr(&self, service_name: String, password: String, timeout_seconds: u32) -> Result<FfiPairResult, FfiError> {
+        let qr = wifi::QrPairing { qr_text: wifi::qr_text(&service_name, &password), service_name, password };
+        let r = wifi::pair_with_qr(&self.adb, &qr, std::time::Duration::from_secs(timeout_seconds.into()), &|| false)?;
+        Ok(FfiPairResult { paired_to: r.paired_to, guid: r.guid })
+    }
+
+    /// **Unencrypted** "Wi-Fi through USB" (warned fallback): `adb tcpip 5555` through `serial`
+    /// (the USB endpoint) and `adb connect`; returns the new endpoint `ip:5555`. Close it with
+    /// `disable_tcpip`. Blocks a few seconds.
+    pub fn enable_tcpip(&self, serial: String) -> Result<String, FfiError> {
+        Ok(wifi::enable_tcpip(&self.adb, &serial)?)
+    }
+
+    /// Close the tcpip port (`adb usb`, disconnect, check `service.adb.tcp.port`). True when the
+    /// phone confirms it is closed.
+    pub fn disable_tcpip(&self, device_id: String) -> Result<bool, FfiError> {
+        Ok(wifi::disable_tcpip(&self.adb, &device_id)?.closed() == Some(true))
+    }
+}
+
+/// Phase 4b: the core's defaults for a transport (D-023): USB 0 ms / 8 Mbit/s / no cap; Wi-Fi
+/// 50 ms / 8 Mbit/s / 1920×1200 cap.
+#[uniffi::export]
+pub fn transport_profile(transport: FfiTransport) -> FfiTransportProfile {
+    let p = TransportProfile::for_transport(transport.into());
+    FfiTransportProfile { jitter_buffer_ms: p.jitter_buffer_ms, bit_rate: p.bit_rate, max_preset: p.max_preset.map(Into::into) }
 }
 
 #[derive(uniffi::Object)]
@@ -560,6 +778,60 @@ impl FfiSession {
     }
     pub fn display_id(&self) -> u32 {
         self.session.display_id()
+    }
+
+    // ---- Phase 4b (D-023). Cheap unless noted. ----
+
+    /// The transport this session runs on.
+    pub fn transport(&self) -> FfiTransport {
+        self.session.transport().into()
+    }
+    /// The adb serial (USB serial, `adb-…._adb-tls-connect._tcp`, or `ip:5555`).
+    pub fn serial(&self) -> String {
+        self.session.serial().to_string()
+    }
+    /// "reverse" or "forward".
+    pub fn tunnel(&self) -> String {
+        match self.session.tunnel() {
+            TunnelMode::Forward => "forward".into(),
+            _ => "reverse".into(),
+        }
+    }
+    /// The preset in use (on Wi-Fi a 4K preset becomes 1920×1200).
+    pub fn preset(&self) -> FfiPreset {
+        self.session.preset().into()
+    }
+    /// Bits per second in use.
+    pub fn bit_rate(&self) -> u32 {
+        self.session.bit_rate()
+    }
+    pub fn jitter_buffer_ms(&self) -> u32 {
+        self.session.jitter_buffer_ms()
+    }
+    /// The app windows on the display as last seen (task ids, bottom first; refreshed every 3 s
+    /// and after clicks). Still answers after `on_ended`: after "disconnected", pass them to the
+    /// next session's `FfiSessionOptions.restore_tasks`.
+    pub fn window_tasks(&self) -> Vec<i32> {
+        self.session.window_tasks().into_iter().map(|t| t.task_id).collect()
+    }
+    /// Stop without closing the windows (transport switch); returns their task ids for the next
+    /// session's `restore_tasks`. Blocks like `stop()`.
+    pub fn stop_keeping_windows(&self) -> Vec<i32> {
+        match self.session.stop_with(StopMode::KeepWindows) {
+            Ok(r) => r.kept_window_tasks,
+            Err(e) => {
+                phonestra_core::warn!("stop: {e}");
+                Vec::new()
+            }
+        }
+    }
+    /// Bring an earlier session's windows onto this display now. **Blocks** ~1–3 s.
+    pub fn restore_windows(&self, task_ids: Vec<i32>) -> Result<FfiRestoreReport, FfiError> {
+        Ok(self.session.restore_windows(&task_ids)?.into())
+    }
+    /// The background restore asked for with `FfiSessionOptions.restore_tasks`, once finished.
+    pub fn last_restore(&self) -> Option<FfiRestoreReport> {
+        self.session.last_restore().map(Into::into)
     }
     /// Live preset switch (D-012); a new `on_video_config` follows.
     pub fn set_preset(&self, preset: FfiPreset) -> Result<(), FfiError> {
@@ -725,6 +997,21 @@ mod tests {
         assert_eq!(got[0][0].endpoints[0].state, "unauthorized");
         assert_eq!(got[0][0].endpoints[0].transport, FfiTransport::Usb);
         assert!(got[1].is_empty());
+    }
+
+    #[test]
+    fn phase4b_types_map() {
+        let wifi = transport_profile(FfiTransport::Wifi);
+        assert_eq!((wifi.jitter_buffer_ms, wifi.bit_rate, wifi.max_preset), (50, 8_000_000, Some(default_preset())));
+        let usb = transport_profile(FfiTransport::Usb);
+        assert_eq!((usb.jitter_buffer_ms, usb.max_preset), (0, None));
+        assert_eq!(TransportPreference::from(FfiTransportPreference::Wifi), TransportPreference::Wifi);
+        assert_eq!(TransportPreference::from(FfiTransportPreference::Auto), TransportPreference::Auto);
+        assert_eq!(Transport::from(FfiTransport::Usb), Transport::Usb);
+        assert_eq!(FfiTransport::from(Transport::Wifi), FfiTransport::Wifi);
+        let r: FfiRestoreReport =
+            RestoreReport { requested: vec![1, 2, 3], restored_by_dex: vec![1, 2], moved: vec![3], gone: vec![], failed: vec![], desk_ms: 400, total_ms: 900 }.into();
+        assert_eq!((r.restored_by_dex, r.moved, r.desk_ms, r.total_ms), (vec![1, 2], vec![3], 400, 900));
     }
 
     #[test]

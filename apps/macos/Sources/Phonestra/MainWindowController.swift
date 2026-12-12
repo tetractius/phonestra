@@ -9,10 +9,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     static let defaultScreenFraction: CGFloat = 0.85
 
     var onClose: (() -> Void)?
-    var onPlaceholderButton: (() -> Void)? {
-        get { placeholder.onButton }
-        set { placeholder.onButton = newValue }
-    }
+    /// The placeholder button's usual action (Connect / Cancel); a message can bring its own.
+    var onPlaceholderButton: (() -> Void)?
+    private var placeholderAction: (() -> Void)?
+    /// "Switch to USB" over the video (Phase 4b).
+    private let banner = BannerView()
 
     private let videoView: VideoView
     private let placeholder = PlaceholderView()
@@ -44,7 +45,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         let content = NSView(frame: window.contentLayoutRect)
         content.wantsLayer = true
         content.layer?.backgroundColor = NSColor.black.cgColor
-        for view in [videoView as NSView, switcher, placeholder] {
+        for view in [videoView as NSView, switcher, placeholder, banner] {
             view.frame = content.bounds
             view.autoresizingMask = [.width, .height]
             content.addSubview(view)
@@ -52,6 +53,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         window.contentView = content
         super.init(window: window)
         window.delegate = self
+        placeholder.onButton = { [weak self] in
+            guard let self else { return }
+            (placeholderAction ?? onPlaceholderButton)?()
+        }
 
         applyAspectLock()
         if !window.setFrameUsingName(Self.frameAutosaveName) {
@@ -91,19 +96,25 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     // MARK: - States
 
-    func showMessage(_ text: String, button: String = "Connect") {
+    /// `action`: what the button does instead of the usual (e.g. "Continue over Wi-Fi").
+    func showMessage(_ text: String, button: String = "Connect", action: (() -> Void)? = nil) {
+        placeholderAction = action
+        hideBanner()
         placeholder.show(.message(text, button: button))
         placeholder.isHidden = false
         window?.subtitle = ""
     }
 
-    func showConnecting() {
-        placeholder.show(.progress("Connecting to the phone…", button: "Cancel"))
+    func showConnecting(_ text: String = "Connecting to the phone…", action: (() -> Void)? = nil) {
+        placeholderAction = action
+        placeholder.show(.progress(text, button: "Cancel"))
         placeholder.isHidden = false
     }
 
-    func showDisconnecting() {
-        placeholder.show(.progress("Disconnecting…", button: nil))
+    func showDisconnecting(_ text: String = "Disconnecting…") {
+        placeholderAction = nil
+        hideBanner()
+        placeholder.show(.progress(text, button: nil))
         placeholder.isHidden = false
     }
 
@@ -280,6 +291,15 @@ extension MainWindowController: SwitcherPresenting {
 
     func hideSwitcher() {
         switcher.hide()
+    }
+
+    /// A one-line offer over the top of the video ("The phone is plugged in. [Switch to USB]").
+    func showBanner(_ text: String, button: String, action: @escaping () -> Void) {
+        banner.show(text, button: button, action: action)
+    }
+
+    func hideBanner() {
+        banner.hide()
     }
 
     /// Dev: over the placeholder (normally the switcher sits under it, only shown while streaming).

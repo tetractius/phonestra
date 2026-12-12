@@ -52,7 +52,12 @@ impl Adb {
 
     /// `adb -s <serial> shell <command>` (one string, interpreted by the device's sh).
     pub fn shell(&self, serial: &str, command: &str) -> Result<Output> {
-        self.run(&["-s", serial, "shell", command], DEFAULT_TIMEOUT)
+        self.shell_timeout(serial, command, DEFAULT_TIMEOUT)
+    }
+
+    /// [`Adb::shell`] with its own time limit (liveness probes, cleanup after a lost connection).
+    pub fn shell_timeout(&self, serial: &str, command: &str, timeout: Duration) -> Result<Output> {
+        self.run(&["-s", serial, "shell", command], timeout)
     }
 
     /// Start a long-running `adb <args>` with piped stdout/stderr (the server, PROTOCOL.md §2.2).
@@ -102,11 +107,16 @@ impl Adb {
 
     /// `settings put` (value `Some`) or `settings delete` (value `None`).
     pub fn settings_put(&self, serial: &str, namespace: &str, key: &str, value: Option<&str>) -> Result<()> {
+        self.settings_put_timeout(serial, namespace, key, value, DEFAULT_TIMEOUT)
+    }
+
+    /// [`Adb::settings_put`] with its own time limit.
+    pub fn settings_put_timeout(&self, serial: &str, namespace: &str, key: &str, value: Option<&str>, timeout: Duration) -> Result<()> {
         let command = match value {
             Some(v) => format!("settings put {} {} {}", shell_quote(namespace), shell_quote(key), shell_quote(v)),
             None => format!("settings delete {} {}", shell_quote(namespace), shell_quote(key)),
         };
-        self.shell(serial, &command)?;
+        self.shell_timeout(serial, &command, timeout)?;
         Ok(())
     }
 

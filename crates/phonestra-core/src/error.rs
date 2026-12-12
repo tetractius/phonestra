@@ -33,6 +33,10 @@ pub enum Error {
     InvalidArgument(String),
     /// The phone helper or the companion APK (image clipboard, D-021) failed or isn't running.
     Helper(String),
+    /// The phone is known but has no ready endpoint on the transport asked for (Phase 4b).
+    TransportUnavailable { device: String, transport: crate::device::Transport },
+    /// Wireless debugging pairing failed (Phase 4b); the text is adb's, for the UI.
+    Pairing(String),
     Io(io::Error),
 }
 
@@ -113,6 +117,18 @@ impl fmt::Display for Error {
             ),
             Error::InvalidArgument(what) => write!(f, "Invalid argument: {what}"),
             Error::Helper(what) => write!(f, "Image clipboard: {what}"),
+            Error::TransportUnavailable { device, transport: crate::device::Transport::Wifi } => write!(
+                f,
+                "The phone \"{device}\" is not reachable over Wi-Fi. On the phone: Settings > \
+                 Developer options > Wireless debugging: On, on the same Wi-Fi as this computer \
+                 (pair it first if this computer never was)."
+            ),
+            Error::TransportUnavailable { device, transport: crate::device::Transport::Usb } => write!(
+                f,
+                "The phone \"{device}\" is not connected by USB. Connect it with a USB cable and \
+                 unlock it."
+            ),
+            Error::Pairing(what) => write!(f, "Pairing with the phone failed: {what}"),
             Error::Io(e) => write!(f, "I/O error: {e}"),
         }
     }

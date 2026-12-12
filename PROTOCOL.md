@@ -77,7 +77,7 @@ adb -s <serial> shell CLASSPATH=/data/local/tmp/phonestra/scrcpy-server.jar \
 | `clipboard_autosync` | `false` in Phase 1 (Phase 2 owns clipboard) | `true` | `:62`, `:459` |
 | `tunnel_forward` | `true` only for the forward tunnel (§3) | `false` | `:414-415` |
 | `flex_display` | `true`: the only way to really resize the display later (§7) | `false` | `:70`, `:533-534`; effect `S/video/NewDisplayCapture.java:99-115`, `:329-342`, `:356-373` |
-| `vd_destroy_content` | `true` (default); `false` for reconnects (Phase 4b) | `true` | `:68`, `:527` |
+| `vd_destroy_content` | `false` since Phase 4b, so a lost display keeps its windows (§7); a normal stop still closes them | `true` | `:68`, `:527`; effect `S/video/NewDisplayCapture.java:218-219` |
 | `cleanup` | leave default `true` | `true` | `:64`, `:465` |
 
 With `flex_display=true` the `new_display` size and dpi are still the initial ones
@@ -372,6 +372,11 @@ it was computed for (`C/control_msg.c:68-73`).
 | Launching on a new display (tests) | wait until DeX's `Desk` task exists on the display, then `am start --display <id>` | An activity started earlier is moved into `MinimizedDesk_N` and stopped ~3 s later | FINDINGS §2 |
 | Keep awake | server option `keep_active=true` | userActivity every 4 s | FINDINGS §5 |
 | Identity | `adb -s <serial> shell getprop ro.serialno` | One phone = several serials | D-005 |
+| Window tracking (Phase 4b) | `cmd activity stack list` every 3 s and after clicks: the app tasks inside our display's `Desk` | The windows to bring back after a drop or switch. Also the liveness probe: two failures with no video between end the session | FINDINGS §15, D-023 |
+| Stop keeping windows (switch) | refresh the list, then stop without the task removal above | With `vd_destroy_content=false`, Android moves each window to display 0 as a hidden task with the same id | FINDINGS §15 |
+| Restore windows | wait for the new display's `Desk`, then per window, bottom first: `cmd activity stack move-task <task> <desk> true`, `cmd activity task resize <task> <l t r b>` | `am display move-stack` fails ("Unknown rootTaskId"): the old Desk is gone | FINDINGS §15 |
+| Wi-Fi transport | the phone's `adb-<serial>-<id>._adb-tls-connect._tcp` endpoint, which adb's mDNS connects by itself once paired. Never `_adb._tcp` | Encrypted, no port left open | D-023, FINDINGS §8, §15 |
+| QR pairing | show `WIFI:T:ADB;S:phonestra-<10 a-z0-9>;P:<12 A-Za-z0-9>;;`; poll `adb mdns services` for `<name>._adb-tls-pairing._tcp`; `adb pair <ip:port> <password>` (retried once on "protocol fault") | Android Studio's format (`WiFiPairingServiceImplKt`) | FINDINGS §15 |
 
 ## 8. Phonestra helper protocol (ours, Phase 3, D-021)
 
