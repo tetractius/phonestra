@@ -281,6 +281,73 @@ The zip + installer then stay as a fallback next to the `.dmg`.
   path, with no frame queue of our own. The fallback, if latency or control demands it, is an
   explicit `VTDecompressionSession` → `CVPixelBuffer` → layer.
 
+## D-020 Phase 2 input and clipboard design — Decided (2026-12-12; measured on the phone)
+The protocol facts are in PROTOCOL.md §6.3. The choices:
+- **Mouse: scrcpy's SDK mouse**: absolute positions, pointer id −1, hover on, all buttons
+  forwarded (right, middle, back, forward). Phase 0 showed it drags and resizes DeX windows.
+  The UHID mouse would need pointer capture, which is wrong for a window app.
+  - The host sends positions **normalised to the video picture (0..1)**. The core multiplies by
+    the size of the latest session packet, so events never carry a stale size after a preset
+    switch (the server drops those).
+- **Scroll**: the host converts trackpad and wheel deltas to "notches" (1.0 = one wheel step;
+  positive = up). The scale is tuned by feel and is a setting.
+- **Keyboard: UHID**, named "Phonestra Keyboard", with scrcpy's 8-byte boot report. It is created
+  when the session starts and destroyed at stop. Android does the key repeat, so the computer's
+  auto-repeat events are dropped. Caps Lock is synchronised from the LED output report.
+- **Two kinds of keys** (core logic, unit-tested; the hosts pass raw events):
+  - *Shortcuts and non-printing keys* go by **physical position**: platform key code → HID
+    usage. Modifiers are mapped: **Mac ⌘ → Ctrl** (so ⌘C/⌘V/⌘Z/⌘A work), ⌃ → Ctrl,
+    ⌥ → Alt; configurable.
+  - *Printable characters* typed without ⌘/⌃ go by **character**. The core looks up which HID
+    key and modifiers produce that character in the **phone-side layout**, and sends that.
+  - This is what makes a **Mac British** keyboard type correctly against Android's
+    **English (UK)** layout, which is a PC layout:
+    - Shift+2 is `@` on the Mac but `"` on the phone, and Shift+' the other way round;
+    - `#` is ⌥3 on the Mac and its own key on the phone;
+    - `` ` ``/`~`, `\`/`|` and `§`/`±` are positioned differently.
+  - The core ships char→key tables for **English (UK)** (default, matching your Mac and the
+    phone's en_GB locale) and **English (US)**.
+  - **Your setup**: a UK (ISO) Mac keyboard, the **U.S.** input source most of the time, and
+    **British** switched in with Fn/🌐 when you need `£`.
+    - Because characters are sent as characters, *whichever input source is active on the Mac*
+      is what the phone types. The Fn switch carries over by itself; nothing changes on the
+      phone.
+    - The phone stays on "English (UK)", which can type every character of the US layout plus
+      `£`/`¬`/`€`.
+    - Fn/🌐 itself is never forwarded (no HID usage).
+  - ⌥ makes Mac special characters (US ⌥3 = `£`) as on the Mac. If a ⌥ character can't be typed
+    on the phone, the key goes positionally as Alt+key instead, so Android Alt shortcuts still
+    work. Control characters (Tab, Return, Esc, arrows) always go positionally.
+  - Characters a table can't produce (`§`, `±`, accents without an AltGr combination) fall
+    back to the protocol's INJECT_TEXT, and are logged if that fails too.
+- **The phone must have "English (UK)" selected for "Phonestra Keyboard"** (Settings › General
+  management › Physical keyboard).
+  - **[Phase 2, measured]** Without a choice, Android 17 takes the layout from the *on-screen
+    keyboard's language*. SwiftKey en-US gives English (US), and then `"`/`@` and others come out
+    wrong.
+  - Stock adb has no command for it, but the shell user holds `SET_KEYBOARD_LAYOUT`. A helper
+    run with `app_process` (`phase0/spike/helper/…/KbdLayout.java`) calls
+    `IInputManager.setKeyboardLayoutOverrideForInputDevice`. It applies immediately and is
+    remembered per device name across sessions; it can only be changed, not cleared.
+  - **On your phone it is now set to English (UK)** (done during the Phase 2 tests).
+  - The Phase 3 helper jar will set it automatically after creating the keyboard. Until then,
+    the checklist says where to choose it.
+- **Text clipboard, both ways, automatic**: server `clipboard_autosync=true`.
+  - Phone → Mac: CLIPBOARD device messages go to NSPasteboard.
+  - Mac → phone: when the Mac pasteboard changes (polled `changeCount`, ~4×/s while connected),
+    SET_CLIPBOARD with a sequence number.
+  - On ⌘V the app first sends any pasteboard change, then the key. **[Phase 2]** No ACK wait: the
+    server applies control messages in order, so the paste always sees the new text. Measured;
+    the wait only added up to 420 ms of delay.
+  - **[Phase 2]** Modifier state follows the flags on every key event, so ⌘ held before the
+    window got focus still makes ⌘V a paste.
+  - Echo suppression: text just received from the phone is not sent back.
+  - Images are Phase 3.
+- **Keyboard focus and app shortcuts**: while the video has focus, every key goes to the phone
+  except the app's menu shortcuts. Those move to ⌃⌘ combinations (Connect ⌃⌘K, presets ⌃⌘1–4,
+  Actual Size ⌃⌘0, Fit ⌃⌘9); ⌘Q still quits. ⌘Tab and ⌘Space stay with macOS until Phase 4's
+  event tap.
+
 ## D-010 App icon — Decided (placeholder, 2026-12-11)
 Grey and orange, "a phone seen through a window frame". Source `assets/icon/phonestra.svg`
 (variant A: graphite tile, light window, orange phone); `assets/icon/make-icns.sh` renders

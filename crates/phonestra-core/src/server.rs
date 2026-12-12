@@ -57,13 +57,16 @@ pub struct ServerParams {
     pub keep_active: bool,
     pub vd_destroy_content: bool,
     pub tunnel_forward: bool,
+    /// Server `clipboard_autosync` (PROTOCOL.md §6.3): the phone's clipboard changes arrive as
+    /// CLIPBOARD device messages. Always written explicitly (the server's default is `true`).
+    pub clipboard_autosync: bool,
 }
 
 impl ServerParams {
     /// The full argument vector after `adb`:
     /// `-s <serial> shell CLASSPATH=<DEVICE_SERVER_PATH> app_process / com.genymobile.scrcpy.Server 5.0.1 k=v …`.
     /// Always sets: `scid`, `log_level=info`, `video_codec`, `video_bit_rate`, `audio=false`,
-    /// `control=true`, `new_display`, `keep_active`, `clipboard_autosync=false`; and `max_fps`,
+    /// `control=true`, `new_display`, `keep_active`, `clipboard_autosync`; and `max_fps`,
     /// `tunnel_forward=true`, `vd_destroy_content=false` only when they differ from the default.
     pub fn adb_args(&self, serial: &str) -> Vec<String> {
         // C/server.c:218-253: adb -s SERIAL shell CLASSPATH=… app_process / CLASS VERSION
@@ -100,7 +103,7 @@ impl ServerParams {
         if !self.vd_destroy_content {
             args.push("vd_destroy_content=false".into()); // :527, default true (:68)
         }
-        args.push("clipboard_autosync=false".into()); // :459, default true (:62)
+        args.push(format!("clipboard_autosync={}", self.clipboard_autosync)); // :459, default true (:62)
         args
     }
 
@@ -538,6 +541,7 @@ mod tests {
             keep_active: true,
             vd_destroy_content: true,
             tunnel_forward: false,
+            clipboard_autosync: false,
         }
     }
 
@@ -579,6 +583,7 @@ mod tests {
             keep_active: false,
             vd_destroy_content: false,
             tunnel_forward: true,
+            clipboard_autosync: true,
         };
         let args = p.adb_args("1.2.3.4:5555");
         assert_eq!(
@@ -596,7 +601,7 @@ mod tests {
                 "flex_display=true",
                 "keep_active=false",
                 "vd_destroy_content=false",
-                "clipboard_autosync=false",
+                "clipboard_autosync=true",
             ]
         );
         assert_eq!(ServerParams { max_fps: Some(29.97), ..p }.adb_args("x")[12], "max_fps=29.97");

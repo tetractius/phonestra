@@ -14,6 +14,10 @@ final class SessionController {
     private let renderer: VideoRenderer
     private let window: MainWindowController
     private let makeSource: () throws -> StreamSource
+    /// Keyboard, pointer and clipboard while streaming (D-020).
+    let input = InputForwarder()
+    /// The current session's input options (from connect until it ends).
+    private var inputOptions: InputOptions?
 
     /// Created on first connect and reused (the core locates adb and repairs settings once).
     private var source: StreamSource?
@@ -36,6 +40,7 @@ final class SessionController {
         self.renderer = renderer
         self.window = window
         self.makeSource = makeSource
+        window.videoInput = input
         renderer.onNeedsKeyFrame = { [weak self] in
             onMainRunLoop {
                 guard let self, self.state == .streaming, let source = self.source else { return }
@@ -59,6 +64,8 @@ final class SessionController {
         state = .connecting
         window.showConnecting()
         let preset = Settings.preset
+        let options = input.sessionOptions()
+        inputOptions = options
         let bridge = ListenerBridge(renderer: renderer) { [weak self] event in
             // Ordered hops to the main thread (a Task per event would not keep the order).
             onMainRunLoop { self?.handle(event, generation: gen) }
@@ -72,7 +79,7 @@ final class SessionController {
             let result: Result<Void, Error> = Result {
                 let source = try existing ?? makeSource()
                 created = source
-                try source.start(preset: preset, listener: bridge)
+                try source.start(preset: preset, input: options, listener: bridge)
             }
             onMainRunLoop { self.started(result, source: created, generation: gen, userInitiated: userInitiated) }
         }
@@ -91,11 +98,21 @@ final class SessionController {
             window.showDisconnecting()
         case .streaming:
             state = .stopping
+            input.detach() // no input into a session being torn down
+            window.setCapturing(false)
             window.showDisconnecting()
             stopSource(generation: generation)
         case .stopping:
             break
         }
+    }
+
+    /// Keyboard ▸ Phone Layout. Saved; a running session switches at once.
+    func selectPhoneLayout(_ layout: PhoneLayout) {
+        guard layout != Settings.phoneLayout else { return }
+        Settings.phoneLayout = layout
+        Log.shared.info("phone layout: \(layout.menuTitle)", tag: "session")
+        input.setPhoneLayout(layout)
     }
 
     func selectPreset(_ preset: Preset) {
@@ -139,6 +156,10 @@ final class SessionController {
             state = .streaming
             Log.shared.info("started (\(source?.kind ?? "?"))", tag: "session")
             startStatsTimer()
+            if let source, let inputOptions {
+                input.attach(source, options: inputOptions)
+                window.setCapturing(true)
+            }
         case .failure(let error):
             Log.shared.error("start failed: \(error)", tag: "session")
             let wasCancelled = cancelRequested
@@ -164,6 +185,8 @@ final class SessionController {
             Log.shared.info("window follows video \(codec.rawValue) \(width)×\(height)", tag: "ui")
         case .configFailed(let message):
             Log.shared.error("config rejected: \(message)", tag: "video")
+        case .clipboard(let text):
+            input.receivedClipboard(text)
         case .ended(let reason):
             Log.shared.info("ended (\(reason))", tag: "session")
             guard state != .idle else { return }
@@ -211,6 +234,9 @@ final class SessionController {
     private func sessionEnded() {
         state = .idle
         cancelRequested = false
+        input.detach()
+        inputOptions = nil
+        window.setCapturing(false)
         stopStatsTimer()
         renderer.clear()
         window.reset(idlePixels: Settings.preset.pixelSize)
@@ -248,6 +274,7 @@ final class SessionController {
         }
         ticks += 1
         guard ticks % Self.statsLogInterval == 0 else { return }
+        input.logActivity(seconds: Double(Self.statsLogInterval))
         let stats = renderer.snapshot(resetMax: true)
         if let r = logSampler.sample(stats, at: now) {
             Log.shared.info(String(format: "%.1f fps, %.0f kbit/s, frames %llu (key %llu), dropped %llu, recoveries %llu, onVideoFrame avg %.0f µs max %.0f µs, renderer %@",
@@ -281,6 +308,7 @@ final class ListenerBridge: StreamListener, @unchecked Sendable {
         case connected(String, UInt32)
         case config(VideoCodec, Int, Int)
         case configFailed(String)
+        case clipboard(String)
         case ended(String)
     }
 
@@ -327,6 +355,10 @@ final class ListenerBridge: StreamListener, @unchecked Sendable {
             Data(unit.prefix(2)) + Data((2..<max(2, unit.count)).map { _ in UInt8.random(in: 0...255) })
         }
         renderer.enqueue(data: NALUnits.lengthPrefixed(noisy), ptsUs: ptsUs, keyFrame: keyFrame)
+    }
+
+    func onClipboard(text: String) {
+        post(.clipboard(text))
     }
 
     func onEnded(reason: String) {

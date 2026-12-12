@@ -5,7 +5,7 @@
 #
 # Outputs (phase0/spike/build/):
 #   clipdump.jar          dex jar for app_process (shell user)
-#   phonestra-spike.apk   provider (image clip) + AnimActivity (fps)
+#   phonestra-spike.apk   provider (image clip) + AnimActivity (fps) + TypeTestActivity (Phase 2 typing)
 source "$(dirname "$0")/../lib.sh"
 
 SPIKE="$P0_DIR/spike"

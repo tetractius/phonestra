@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use phonestra_core::adb::Adb;
 use phonestra_core::device::{self, Device, EndpointState, Transport};
+use phonestra_core::input::{self, KeyEvent, KeyboardConfig, KeyboardShape, ModifierMap, Modifiers, MouseButton, PhoneLayout, PhoneModifier, Platform};
 use phonestra_core::log::{self, Level, LogSink};
 use phonestra_core::preset::Preset;
 use phonestra_core::resources::{ResourceLocator, Resources};
@@ -159,6 +160,141 @@ pub struct FfiSessionOptions {
     pub max_fps: u32,
     /// 0 = passthrough.
     pub jitter_buffer_ms: u32,
+    /// Phase 2 (D-020): create "Phonestra Keyboard" with this configuration.
+    pub keyboard: FfiKeyboardConfig,
+    /// Server clipboard autosync, both directions (PROTOCOL.md §6.3).
+    pub clipboard_sync: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiPhoneLayout {
+    EnglishUk,
+    EnglishUs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiKeyboardShape {
+    Ansi,
+    Iso,
+    Jis,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiPhoneModifier {
+    Ctrl,
+    Alt,
+    Meta,
+    None,
+}
+
+/// macOS defaults: command → Ctrl, control → Ctrl, option → Alt (D-020).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FfiKeyboardConfig {
+    pub shape: FfiKeyboardShape,
+    pub phone_layout: FfiPhoneLayout,
+    pub command: FfiPhoneModifier,
+    pub control: FfiPhoneModifier,
+    pub option: FfiPhoneModifier,
+}
+
+/// One macOS key event: `code` = NSEvent.keyCode, `text` = NSEvent.characters ("" for key-ups,
+/// non-printing keys and flagsChanged). Modifier keys arrive as their own events
+/// (flagsChanged → down/up of the modifier's key code).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiKeyEvent {
+    pub code: u16,
+    pub down: bool,
+    pub repeat: bool,
+    pub text: String,
+    pub shift: bool,
+    pub control: bool,
+    pub option: bool,
+    pub command: bool,
+    pub caps_lock: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiMouseButton {
+    Left,
+    Right,
+    Middle,
+    Back,
+    Forward,
+}
+
+impl From<FfiPhoneModifier> for PhoneModifier {
+    fn from(m: FfiPhoneModifier) -> Self {
+        match m {
+            FfiPhoneModifier::Ctrl => PhoneModifier::Ctrl,
+            FfiPhoneModifier::Alt => PhoneModifier::Alt,
+            FfiPhoneModifier::Meta => PhoneModifier::Meta,
+            FfiPhoneModifier::None => PhoneModifier::None,
+        }
+    }
+}
+
+impl From<FfiKeyboardConfig> for KeyboardConfig {
+    /// Always [`Platform::MacOs`]: the Swift app passes `NSEvent.keyCode`s.
+    fn from(c: FfiKeyboardConfig) -> Self {
+        KeyboardConfig {
+            platform: Platform::MacOs,
+            shape: match c.shape {
+                FfiKeyboardShape::Ansi => KeyboardShape::Ansi,
+                FfiKeyboardShape::Iso => KeyboardShape::Iso,
+                FfiKeyboardShape::Jis => KeyboardShape::Jis,
+            },
+            phone_layout: match c.phone_layout {
+                FfiPhoneLayout::EnglishUk => PhoneLayout::EnglishUk,
+                FfiPhoneLayout::EnglishUs => PhoneLayout::EnglishUs,
+            },
+            modifiers: ModifierMap { command: c.command.into(), control: c.control.into(), option: c.option.into() },
+        }
+    }
+}
+
+impl From<FfiKeyEvent> for KeyEvent {
+    fn from(e: FfiKeyEvent) -> Self {
+        KeyEvent {
+            code: e.code,
+            down: e.down,
+            repeat: e.repeat,
+            text: e.text,
+            modifiers: Modifiers { shift: e.shift, control: e.control, option: e.option, command: e.command, caps_lock: e.caps_lock },
+        }
+    }
+}
+
+impl From<FfiMouseButton> for MouseButton {
+    fn from(b: FfiMouseButton) -> Self {
+        match b {
+            FfiMouseButton::Left => MouseButton::Left,
+            FfiMouseButton::Right => MouseButton::Right,
+            FfiMouseButton::Middle => MouseButton::Middle,
+            FfiMouseButton::Back => MouseButton::Back,
+            FfiMouseButton::Forward => MouseButton::Forward,
+        }
+    }
+}
+
+/// The macOS defaults (D-020): ANSI, English (UK) on the phone, ⌘ → Ctrl, ⌃ → Ctrl, ⌥ → Alt.
+/// The app overrides `shape` from `KBGetLayoutType`.
+#[uniffi::export]
+pub fn default_keyboard_config() -> FfiKeyboardConfig {
+    let d = ModifierMap::default_for(Platform::MacOs);
+    let m = |m: PhoneModifier| match m {
+        PhoneModifier::Ctrl => FfiPhoneModifier::Ctrl,
+        PhoneModifier::Alt => FfiPhoneModifier::Alt,
+        PhoneModifier::Meta => FfiPhoneModifier::Meta,
+        PhoneModifier::None => FfiPhoneModifier::None,
+    };
+    FfiKeyboardConfig { shape: FfiKeyboardShape::Ansi, phone_layout: FfiPhoneLayout::EnglishUk, command: m(d.command), control: m(d.control), option: m(d.option) }
+}
+
+/// The name of the UHID keyboard as the phone lists it ("Phonestra Keyboard"), for the app's
+/// "choose English (UK) for …" hint.
+#[uniffi::export]
+pub fn keyboard_name() -> String {
+    input::KEYBOARD_NAME.to_string()
 }
 
 /// Implemented in Swift.
@@ -169,6 +305,8 @@ pub trait SessionListener: Send + Sync {
     /// without start codes. Frames that follow are length-prefixed (4-byte big-endian).
     fn on_video_config(&self, codec: FfiCodec, width: u32, height: u32, parameter_sets: Vec<Vec<u8>>);
     fn on_video_frame(&self, data: Vec<u8>, pts_us: u64, key_frame: bool);
+    /// The phone's clipboard text changed (put it on NSPasteboard; don't echo it back).
+    fn on_clipboard(&self, text: String);
     /// Last call, exactly once. `reason`: "stopped", "disconnected", or an error text.
     fn on_ended(&self, reason: String);
 }
@@ -186,6 +324,7 @@ impl session::SessionListener for ListenerAdapter {
                 self.0.on_video_config(c.codec.into(), c.width, c.height, sets)
             }
             SessionEvent::VideoFrame(f) => self.0.on_video_frame(f.data, f.pts_us, f.key_frame),
+            SessionEvent::Clipboard(text) => self.0.on_clipboard(text),
             SessionEvent::Ended(reason) => self.0.on_ended(match reason {
                 EndReason::Stopped => "stopped".to_string(),
                 EndReason::Disconnected => "disconnected".to_string(),
@@ -283,6 +422,8 @@ impl PhonestraCore {
             jitter_buffer_ms: options.jitter_buffer_ms,
             nal_format: NalFormat::LengthPrefixed,
             state_dir: Some(self.state_dir.clone()),
+            keyboard: Some(options.keyboard.into()),
+            clipboard_sync: options.clipboard_sync,
             ..defaults
         };
         let session = Session::start(&self.adb, &self.resources, endpoint, core_options, Arc::new(ListenerAdapter(listener)))?;
@@ -307,6 +448,40 @@ impl FfiSession {
     pub fn set_preset(&self, preset: FfiPreset) -> Result<(), FfiError> {
         Ok(self.session.set_preset(preset.into())?)
     }
+    // ---- Phase 2 input (D-020). Positions normalised to the video picture (0..1). Cheap; any
+    // thread; the app calls them from the main thread as events arrive. Mouse calls before the
+    // first `on_video_config` are ignored.
+
+    /// One key event. Blocks for at most 500 ms, and only for ⌘V while a `set_clipboard` is
+    /// still unacknowledged by the phone (so the phone pastes the new text).
+    pub fn key(&self, event: FfiKeyEvent) -> Result<(), FfiError> {
+        Ok(self.session.key(&event.into())?)
+    }
+    /// Release every held key and mouse button (window lost focus).
+    pub fn release_input(&self) -> Result<(), FfiError> {
+        Ok(self.session.release_input()?)
+    }
+    pub fn mouse_move(&self, x: f32, y: f32) -> Result<(), FfiError> {
+        Ok(self.session.mouse_move(x, y)?)
+    }
+    pub fn mouse_button(&self, button: FfiMouseButton, down: bool, x: f32, y: f32) -> Result<(), FfiError> {
+        Ok(self.session.mouse_button(button.into(), down, x, y)?)
+    }
+    /// Notches; positive `dy` scrolls up, positive `dx` scrolls right.
+    pub fn scroll(&self, x: f32, y: f32, dx: f32, dy: f32) -> Result<(), FfiError> {
+        Ok(self.session.scroll(x, y, dx, dy)?)
+    }
+    /// The Mac pasteboard's text changed. Skipped when it is the text the phone just sent
+    /// (`on_clipboard`) or the text last set. Call it before forwarding ⌘V if the pasteboard
+    /// changed since the last poll.
+    pub fn set_clipboard(&self, text: String) -> Result<(), FfiError> {
+        Ok(self.session.set_clipboard(&text)?)
+    }
+    /// Phone layout / modifier map / shape changed in the settings.
+    pub fn set_keyboard_config(&self, config: FfiKeyboardConfig) -> Result<(), FfiError> {
+        Ok(self.session.set_keyboard_config(config.into())?)
+    }
+
     /// Ask the phone for a fresh key frame after a decode error. A new `on_video_config` and a key
     /// frame follow. Cheap (one byte on the control socket); the app rate-limits it.
     pub fn request_key_frame(&self) -> Result<(), FfiError> {
@@ -352,9 +527,42 @@ mod tests {
         fn on_video_frame(&self, data: Vec<u8>, pts_us: u64, key_frame: bool) {
             self.0.lock().unwrap().push(format!("frame {} {pts_us} {key_frame}", data.len()));
         }
+        fn on_clipboard(&self, text: String) {
+            self.0.lock().unwrap().push(format!("clipboard {text}"));
+        }
         fn on_ended(&self, reason: String) {
             self.0.lock().unwrap().push(format!("ended {reason}"));
         }
+    }
+
+    #[test]
+    fn keyboard_config_and_events_map() {
+        let c: KeyboardConfig = default_keyboard_config().into();
+        assert_eq!(c, KeyboardConfig::default_for(Platform::MacOs));
+        let c: KeyboardConfig = FfiKeyboardConfig {
+            shape: FfiKeyboardShape::Iso,
+            phone_layout: FfiPhoneLayout::EnglishUs,
+            command: FfiPhoneModifier::Meta,
+            control: FfiPhoneModifier::None,
+            option: FfiPhoneModifier::Alt,
+        }
+        .into();
+        assert_eq!(c.shape, KeyboardShape::Iso);
+        assert_eq!(c.phone_layout, PhoneLayout::EnglishUs);
+        assert_eq!(c.modifiers, ModifierMap { command: PhoneModifier::Meta, control: PhoneModifier::None, option: PhoneModifier::Alt });
+        let e: KeyEvent =
+            FfiKeyEvent { code: 0x13, down: true, repeat: false, text: "@".into(), shift: true, control: false, option: false, command: false, caps_lock: true }.into();
+        assert_eq!(e.code, 0x13);
+        assert_eq!(e.text, "@");
+        assert_eq!(e.modifiers, Modifiers { shift: true, caps_lock: true, ..Modifiers::default() });
+        assert_eq!(MouseButton::from(FfiMouseButton::Forward), MouseButton::Forward);
+        assert_eq!(keyboard_name(), "Phonestra Keyboard");
+        // The whole path: Mac U.S. ⇧2 through the FFI types to a phone UK report.
+        let mut k = input::Keyboard::new(default_keyboard_config().into());
+        let shift = FfiKeyEvent { code: 0x38, down: true, repeat: false, text: String::new(), shift: true, control: false, option: false, command: false, caps_lock: false };
+        k.handle(&shift.into());
+        let two = FfiKeyEvent { code: 0x13, down: true, repeat: false, text: "@".into(), shift: true, control: false, option: false, command: false, caps_lock: false };
+        assert_eq!(k.handle(&two.into()), vec![phonestra_core::control::ControlMessage::UhidInput { id: 1, data: vec![0x02, 0, 0x34, 0, 0, 0, 0, 0] }]);
     }
 
     #[test]

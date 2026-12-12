@@ -268,7 +268,97 @@ size `1<<18` (`C/control_msg.h:15`).
 
 - Position = u32 x, u32 y, u16 screen width, u16 screen height (`control_msg.c:68-73`).
 - Pointer ids: mouse `-1`, generic finger `-2`, virtual finger `-3` (`control_msg.h:23-27`).
-- Exact semantics (fixed-point scroll, pressure) get their own section when Phase 2 starts.
+- Semantics: §6.3.
+
+### 6.3 Input and clipboard semantics (Phase 2)
+
+**Positions.** Every positional message carries `x, y` in **video pixels** plus the video size
+it was computed for (`C/control_msg.c:68-73`).
+- The server maps the position to the display, and **drops the event if that size isn't the
+  current video size** (`S/control/Controller.java:482-509`).
+- So after a preset switch (new session packet, §5.2), the client must use the new size.
+
+**Mouse (scrcpy's "SDK mouse")**, `C/mouse_sdk.c`:
+- The pointer id is `-1` (mouse, `C/control_msg.h:23`; `S/control/Controller.java:75`).
+- **Motion**: with no button held it is sent as `ACTION_HOVER_MOVE` = 7 (`C/android/input.h:256`),
+  and only if hover is enabled. With a button held it is `ACTION_MOVE` = 2 (`:224`). Pressure is
+  1.0, `buttons` = the current button state (`C/mouse_sdk.c:58-83`).
+- **Click**: `ACTION_DOWN` = 0 / `ACTION_UP` = 1 (`C/android/input.h:211`, `:217`).
+  - Pressure is 1.0 on down and 0.0 on up.
+  - `action_button` is the button that changed; `buttons` is the state after the change
+    (`C/mouse_sdk.c:85-105`).
+- **Buttons**: PRIMARY 1, SECONDARY 2, TERTIARY 4, BACK 8, FORWARD 16
+  (`C/android/input.h:693-701`; mapping `C/mouse_sdk.c:15-34`).
+- **How the server injects it** (`S/control/Controller.java:512-620`):
+  - A pointer `-1` event becomes a real *mouse* event (`SOURCE_MOUSE`, `TOOL_TYPE_MOUSE`) only
+    for hover moves or when a non-primary button is involved. A plain left-button
+    press/drag/release is injected as a **finger** on the touchscreen (`:533-544`).
+  - In Phase 0 you confirmed that this drags and resizes DeX windows (FINDINGS §2).
+  - For mouse events the server also synthesises `ACTION_BUTTON_PRESS` and
+    `ACTION_BUTTON_RELEASE` (`:564-616`).
+- **Pressure** is u16 fixed point of [0, 1] (`C/util/binary.h:70-78`; decoded at
+  `S/control/ControlMessageReader.java:115`).
+
+**Scroll** (`C/control_msg.c:128-141`, decoded at `S/control/ControlMessageReader.java:121-127`):
+- `hscroll` and `vscroll` are floats in **[-16, 16]**, divided by 16, clamped and sent as i16
+  fixed point of [-1, 1] (`C/util/binary.h:84-93`). The server multiplies by 16 again.
+- It injects `ACTION_SCROLL` with `AXIS_HSCROLL`/`AXIS_VSCROLL` as `SOURCE_MOUSE`
+  (`S/control/Controller.java:623-645`).
+- One unit is one wheel notch; positive `vscroll` scrolls up. scrcpy passes SDL's wheel values
+  through unchanged (`C/input_manager.c:1027-1031`). How trackpad deltas convert to notches is
+  host tuning, not protocol.
+
+**UHID keyboard** (the plan's keyboard, Architecture 6):
+- `UHID_CREATE` (`C/control_msg.c:157-172`): u16 id, u16 vendor, u16 product, u8 name length +
+  name (≤ 127 bytes), u16 descriptor size, descriptor.
+  - scrcpy sends id `1` (`C/hid/hid_keyboard.h:18`), vendor and product 0 and no name
+    (`C/uhid/keyboard_uhid.c:148-152`). The server then names the device "scrcpy"
+    (`S/control/UhidManager.java:190`).
+  - It creates a `UHID_CREATE2` device on bus `BUS_VIRTUAL` 0x06
+    (`S/control/UhidManager.java:27`, `:31`, `:165-207`).
+  - **Phonestra** sends the name **"Phonestra Keyboard"**. Android lists physical keyboards by
+    name, so the phone-side layout choice sticks to a stable name.
+- **Report descriptor**: scrcpy's boot-keyboard descriptor (`C/hid/hid_keyboard.c:54-125`).
+  - 8 input modifier bits, 1 reserved byte, 5 LED output bits plus padding, and 6 key slots for
+    usages 0 to 0x65 (`SC_HID_KEYBOARD_KEYS` = 0x66, `C/hid/hid_keyboard.h:16`).
+- **Input report**: 8 bytes `[modifiers, 0, k1 … k6]` (`C/hid/hid_keyboard.c:18-26`), sent in
+  `UHID_INPUT` (u16 id, u16 size, data; §6.2).
+  - Modifier bits: LCtrl 0x01, LShift 0x02, LAlt 0x04, LGUI 0x08, RCtrl 0x10, RShift 0x20,
+    RAlt 0x40, RGUI 0x80 (`:8-16`).
+  - Key slots hold USB HID usage ids, page 7 (SDL scancodes are the same numbers).
+  - More than 6 keys means the slots fill with ErrorRollOver 0x01 (`:28-29`, `:285-297`).
+- **Key repeat is Android's job**: scrcpy drops the computer's auto-repeat events
+  (`C/uhid/keyboard_uhid.c:64-69`).
+- **LEDs**: Android writes an output report, which arrives as a `UHID_OUTPUT` device message.
+  Byte 0 bit 0x01 is Num Lock and bit 0x02 is Caps Lock (`C/uhid/keyboard_uhid.c:91-100`).
+  scrcpy uses it to re-sync Caps/Num Lock with the computer (`:40-51`).
+- **The keyboard is tied to our display**, Android 15+: the server waits up to 1 s for the virtual
+  display id and associates the UHID input port with its unique id
+  (`S/control/Controller.java:182-213`; `S/control/UhidManager.java:272-280`). Confirmed on the
+  phone: keys go to the DeX desktop, not the phone's own screen.
+- **Characters come from the layout chosen *on the phone* for this keyboard.** A Mac British
+  keyboard typed against Android's "English (UK)" layout (a PC layout) disagrees on `@`/`"`,
+  `#`, `` ` ``/`§`. The host translates those (DECISIONS, Phase 2).
+
+**Text clipboard** (`S/control/Controller.java`):
+- With `clipboard_autosync=true`, the server sends a CLIPBOARD device message whenever the
+  phone's clipboard changes (`:144-163`). It is meant to skip the changes it makes itself.
+  **On One UI 9 our own text still comes back, and one phone change can be reported twice**
+  (Phase 2, measured). The core drops both duplicates.
+- **SET_CLIPBOARD** (`S/control/ControlMessageReader.java:138-144`; serialised at
+  `C/control_msg.c:148-153`): u64 sequence, u8 paste, text.
+  - The server sets the clipboard. If `paste` is set it presses `KEYCODE_PASTE` on our display.
+  - **Ordering**: the server handles control messages one at a time, in order. A SET_CLIPBOARD
+    written before a UHID Ctrl+V report is applied before the key reaches the app, with no need
+    to wait for the ACK. scrcpy relies on the same (`C/uhid/keyboard_uhid.c:137-139`).
+    If the sequence isn't `SEQUENCE_INVALID` = 0 (`S/control/ControlMessage.java:34`) it
+    answers ACK_CLIPBOARD with that sequence (`S/control/Controller.java:707-727`).
+  - Text is at most `(1<<18) - 14` bytes (`S/control/ControlMessageReader.java:16`).
+- **GET_CLIPBOARD** (copy key: NONE 0, COPY 1, CUT 2; `S/control/ControlMessage.java:36-38`):
+  - The server first presses `KEYCODE_COPY`/`KEYCODE_CUT` if asked.
+  - With autosync on, the resulting change arrives as a normal CLIPBOARD message
+    (`S/control/Controller.java:687-705`).
+- **While the phone is locked, its clipboard reads as empty** (FINDINGS §6).
 
 ## 7. What Phonestra does around the protocol (not scrcpy)
 | Step | Command | Why | Evidence |

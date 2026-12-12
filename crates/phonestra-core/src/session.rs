@@ -6,23 +6,26 @@
 //! 3. if `options.desktop_mode`: read `secure mirror_built_in_display`, write it to the journal,
 //!    set it to `0` (D-013);
 //! 4. launch the server ([`crate::server::launch`]);
-//! 5. start the reader threads (video → pacer → listener; control → log).
+//! 5. start the reader threads (video → pacer → listener; control → clipboard, ACKs, LEDs);
+//! 6. if `options.keyboard`: UHID_CREATE "Phonestra Keyboard" (D-020).
 //!
-//! Stop: close the sockets, wait up to 1 s for the server process, kill it if needed
-//! (PROTOCOL.md §4), restore the journalled settings, and check that the display is gone.
+//! Stop: release held keys and UHID_DESTROY the keyboard, close the sockets, wait up to 1 s for
+//! the server process, kill it if needed (PROTOCOL.md §4), restore the journalled settings, and
+//! check that the display is gone.
 
 use std::io::{BufReader, Write};
 use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
 use crate::adb::Adb;
 use crate::control::{ControlMessage, DeviceMessage, read_device_message};
 use crate::device::{Endpoint, EndpointState};
+use crate::input::{KEYBOARD_UHID_ID, KeyEvent, Keyboard, KeyboardConfig, Mouse, MouseButton};
 use crate::jitter::Pacer;
 use crate::preset::Preset;
 use crate::resources::Resources;
@@ -70,6 +73,11 @@ pub struct SessionOptions {
     /// Folder for the settings journal (`~/Library/Application Support/Phonestra/` on macOS,
     /// `$XDG_STATE_HOME/phonestra/` on Linux, chosen by the host). `None`: no journal.
     pub state_dir: Option<PathBuf>,
+    /// Phase 2 (D-020). `None`: no keyboard is created (view-only, the CLI's default).
+    pub keyboard: Option<crate::input::KeyboardConfig>,
+    /// Server `clipboard_autosync` (PROTOCOL.md §6.3): the phone's clipboard text arrives as
+    /// [`SessionEvent::Clipboard`]. Default false. [`Session::set_clipboard`] works either way.
+    pub clipboard_sync: bool,
 }
 
 impl Default for SessionOptions {
@@ -87,6 +95,8 @@ impl Default for SessionOptions {
             desktop_mode: true,
             keep_active: true,
             state_dir: None,
+            keyboard: None,
+            clipboard_sync: false,
         }
     }
 }
@@ -110,6 +120,11 @@ pub enum SessionEvent {
     /// (Re)initialise the decoder: first, and after every size change (preset switch).
     VideoConfig(VideoConfig),
     VideoFrame(VideoFrame),
+    /// The phone's clipboard text changed (server autosync, PROTOCOL.md §6.3). Not sent for the
+    /// text last exchanged with the phone: the host's own [`Session::set_clipboard`] coming
+    /// back, or a change the phone reports twice. Delivered from the session's
+    /// control thread, so it may arrive concurrently with video events; never after `Ended`.
+    Clipboard(String),
     /// Always the last event, exactly once.
     Ended(EndReason),
 }
@@ -166,7 +181,47 @@ struct Inner {
     thread_ids: OnceLock<[ThreadId; 2]>,
     /// Holds the report once `stop` has run; locked for the whole stop.
     report: Mutex<Option<StopReport>>,
+    /// Size of the latest session packet, `width << 32 | height`; 0 until the first one. Set when
+    /// the demuxer sees it (before the jitter pacer): that is when the server's size changes.
+    video_size: AtomicU64,
+    /// Keyboard and mouse state. Also serialises input writes, so reports keep their order.
+    input: Mutex<InputState>,
+    /// The keyboard's latest LED output report, `0x100 | byte` until the next key applies it (the
+    /// control thread never takes `input`: a paste may hold it while waiting for an ACK).
+    pending_led: AtomicU16,
+    clipboard: ClipboardSync,
+    /// Clipboard events are emitted under this lock, so `Ended` never overtakes one.
+    event_lock: Mutex<()>,
 }
+
+struct InputState {
+    keyboard: Option<Keyboard>,
+    mouse: Mouse,
+}
+
+/// Clipboard bookkeeping (D-020): sequence numbers, the SET_CLIPBOARD awaiting its ACK, echo
+/// suppression in both directions.
+#[derive(Default)]
+struct ClipboardSync {
+    state: Mutex<ClipboardState>,
+    /// Signalled when the pending SET_CLIPBOARD is acknowledged (or the session ends).
+    acked: Condvar,
+}
+
+#[derive(Default)]
+struct ClipboardState {
+    /// Last sequence number used (SET_CLIPBOARD sequences start at 1; 0 asks for no ACK).
+    sequence: u64,
+    /// The SET_CLIPBOARD waiting for its ACK.
+    pending: Option<u64>,
+    /// The text last received from or sent to the phone. `set_clipboard` skips it (the host
+    /// echoing what the phone sent), and a CLIPBOARD message with it is not forwarded: One UI
+    /// echoes our own SET_CLIPBOARD despite the server's guard (`S/control/Controller.java:150-153`)
+    /// and reports one change twice (measured, Phase 2).
+    last_text: Option<String>,
+}
+
+const LED_PENDING: u16 = 0x100;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -272,6 +327,11 @@ impl Session {
             drain: Mutex::new(None),
             thread_ids: OnceLock::new(),
             report: Mutex::new(None),
+            video_size: AtomicU64::new(0),
+            input: Mutex::new(InputState { keyboard: options.keyboard.map(Keyboard::new), mouse: Mouse::new() }),
+            pending_led: AtomicU16::new(0),
+            clipboard: ClipboardSync::default(),
+            event_lock: Mutex::new(()),
         });
 
         // 5. Threads: video -> pacer -> listener; control -> log.
@@ -295,6 +355,16 @@ impl Session {
         if let Err(e) = spawned {
             let _ = session.stop();
             return Err(e);
+        }
+        // 6. The keyboard (D-020). The server associates it with our display: it waits up to 1 s
+        //    for the virtual display (S/control/Controller.java:182-213, UhidManager.java:272-280).
+        let create = lock(&session.inner.input).keyboard.as_ref().map(Keyboard::create_message);
+        if let Some(create) = create {
+            if let Err(e) = session.write_control(&[create]) {
+                let _ = session.stop();
+                return Err(e);
+            }
+            crate::info!("keyboard \"{}\" created ({:?} layout expected on the phone)", crate::input::KEYBOARD_NAME, options.keyboard.map(|k| k.phone_layout));
         }
         Ok(session)
     }
@@ -345,6 +415,100 @@ impl Session {
         Ok(())
     }
 
+    // ---- Phase 2: input and clipboard (D-020, PROTOCOL.md §6.3) ----------------------------
+    //
+    // Positions are normalised to the video picture: (0,0) top-left, (1,1) bottom-right. The
+    // session scales them by the latest session-packet size. All calls are cheap (one socket
+    // write; `key` may wait for a clipboard ACK, see there) and may come from any thread. Mouse
+    // calls are ignored (Ok) before the first VideoConfig; keys work from the start.
+
+    /// Change the keyboard configuration (phone layout, modifier map) at runtime. Held keys are
+    /// released first. A session started without a keyboard gets one now (UHID_CREATE).
+    pub fn set_keyboard_config(&self, config: KeyboardConfig) -> Result<()> {
+        self.check_running()?;
+        let mut input = lock(&self.inner.input);
+        let messages = match input.keyboard.as_mut() {
+            Some(keyboard) => keyboard.set_config(config),
+            None => {
+                let keyboard = Keyboard::new(config);
+                let create = keyboard.create_message();
+                input.keyboard = Some(keyboard);
+                vec![create]
+            }
+        };
+        self.write_control(&messages)
+    }
+
+    /// One host key event ([`Keyboard::handle`]). Keys don't need the video: they work as soon
+    /// as the session is up. Errors if the session has no keyboard ([`SessionOptions::keyboard`]).
+    ///
+    /// No wait before a paste: the server handles control messages strictly in order, so a
+    /// SET_CLIPBOARD written before a Ctrl+V report is applied before the key reaches the app
+    /// (scrcpy relies on the same, `C/uhid/keyboard_uhid.c:137-139`; measured on the phone).
+    /// D-020's ACK wait only added latency on the caller's thread (up to 420 ms measured).
+    pub fn key(&self, event: &KeyEvent) -> Result<()> {
+        self.check_running()?;
+        let mut input = lock(&self.inner.input);
+        let Some(keyboard) = input.keyboard.as_mut() else {
+            return Err(Error::InvalidArgument("this session has no keyboard (SessionOptions::keyboard)".into()));
+        };
+        self.inner.apply_led_report(keyboard);
+        let messages = keyboard.handle(event);
+        self.write_control(&messages)
+    }
+
+    /// Release every held key and mouse button (window lost focus).
+    pub fn release_input(&self) -> Result<()> {
+        self.check_running()?;
+        let mut input = lock(&self.inner.input);
+        let mut messages = input.keyboard.as_mut().map(Keyboard::release_all).unwrap_or_default();
+        if let Some(video) = self.inner.video_size() {
+            messages.extend(input.mouse.release_all(video));
+        }
+        self.write_control(&messages)
+    }
+
+    pub fn mouse_move(&self, x: f32, y: f32) -> Result<()> {
+        self.check_running()?;
+        let Some(video) = self.inner.video_size() else { return Ok(()) };
+        let mut input = lock(&self.inner.input);
+        let message = input.mouse.moved(x, y, video);
+        self.write_control(message.as_slice())
+    }
+
+    pub fn mouse_button(&self, button: MouseButton, down: bool, x: f32, y: f32) -> Result<()> {
+        self.check_running()?;
+        let Some(video) = self.inner.video_size() else { return Ok(()) };
+        let mut input = lock(&self.inner.input);
+        let message = input.mouse.button(button, down, x, y, video);
+        self.write_control(&[message])
+    }
+
+    /// `dx`, `dy` in notches (1.0 = one wheel step; positive `dy` scrolls up, positive `dx` right).
+    pub fn scroll(&self, x: f32, y: f32, dx: f32, dy: f32) -> Result<()> {
+        self.check_running()?;
+        let Some(video) = self.inner.video_size() else { return Ok(()) };
+        let mut input = lock(&self.inner.input);
+        let message = input.mouse.scroll(x, y, dx, dy, video);
+        self.write_control(&[message])
+    }
+
+    /// The host's clipboard changed: SET_CLIPBOARD with a fresh sequence number. Skipped when
+    /// `text` equals what the phone last sent us (echo suppression) or what we last set.
+    ///
+    /// Measured on One UI 9: the phone takes ~0.4 s to apply it (ACK), during which a ⌘V waits.
+    pub fn set_clipboard(&self, text: &str) -> Result<()> {
+        self.check_running()?;
+        let Some(sequence) = self.inner.clipboard.prepare_set(text) else { return Ok(()) };
+        // Never log clipboard contents.
+        crate::debug!("SET_CLIPBOARD #{sequence} ({} bytes)", text.len());
+        let result = self.write_control(&[ControlMessage::SetClipboard { sequence, paste: false, text: text.to_string() }]);
+        if result.is_err() {
+            self.inner.clipboard.clear_pending();
+        }
+        result
+    }
+
     /// Ask the server for a fresh key frame (RESET_VIDEO). The capture restarts, so a new
     /// [`SessionEvent::VideoConfig`] and a key frame follow. Use it when the decoder fails.
     pub fn request_key_frame(&self) -> Result<()> {
@@ -352,15 +516,27 @@ impl Session {
     }
 
     fn send_control(&self, msg: ControlMessage) -> Result<()> {
+        self.check_running()?;
+        self.inner.write_messages(std::slice::from_ref(&msg))?;
+        crate::debug!("control message sent: {msg:?}");
+        Ok(())
+    }
+
+    fn check_running(&self) -> Result<()> {
         let inner = &self.inner;
         if inner.stopping.load(Ordering::SeqCst) || inner.ended.load(Ordering::SeqCst) {
             return Err(Error::InvalidArgument("the session has ended".into()));
         }
-        let mut w = lock(&inner.control_writer);
-        w.write_all(&msg.serialize())?;
-        w.flush()?;
-        crate::debug!("control message sent: {msg:?}");
         Ok(())
+    }
+
+    /// Input messages: written in one go, not logged (they carry what the user types).
+    fn write_control(&self, messages: &[ControlMessage]) -> Result<()> {
+        if messages.is_empty() {
+            return Ok(());
+        }
+        self.check_running()?;
+        self.inner.write_messages(messages)
     }
 
     /// Stop and clean up (see the module docs). Idempotent; also run on drop.
@@ -385,6 +561,20 @@ impl Session {
         }
         crate::info!("stopping the session on {}", inner.device_id);
         inner.stopping.store(true, Ordering::SeqCst);
+        // Release held keys and remove the keyboard while the socket is up. The server would
+        // close it anyway when it exits (S/control/Controller.java:286-288).
+        if !inner.ended.load(Ordering::SeqCst) {
+            let messages = lock(&inner.input).keyboard.as_mut().map(|k| {
+                let mut m = k.release_all();
+                m.push(k.destroy_message());
+                m
+            });
+            if let Some(messages) = messages
+                && let Err(e) = inner.write_messages(&messages)
+            {
+                crate::debug!("could not remove the keyboard: {e}");
+            }
+        }
         // Close the display's apps while it still exists. Otherwise a task that existed before
         // the session (Android reuses e.g. the Settings task and moves it onto our display) survives
         // the display's removal inside a DeX "Desk", and the window manager keeps an empty display
@@ -447,6 +637,7 @@ fn connect(adb: &Adb, resources: &Resources, serial: &str, options: &SessionOpti
         keep_active: options.keep_active,
         vd_destroy_content: true,
         tunnel_forward: false,
+        clipboard_autosync: options.clipboard_sync,
     };
     let mut conn = crate::server::launch(adb, resources, serial, &params, options.tunnel, options.tunnel_host.as_deref())?;
     // The codec id is the first thing on the video stream after the device name.
@@ -488,9 +679,93 @@ fn no_encoder(log_tail: &str, codec: &str) -> bool {
 
 impl Inner {
     fn emit_ended(&self, reason: EndReason) {
+        if self.ended.load(Ordering::SeqCst) {
+            return;
+        }
+        // Don't overtake a Clipboard event being delivered. On the control thread itself none
+        // can be (and taking the lock there would deadlock if a listener stops the session from
+        // inside `Clipboard`).
+        let on_control_thread = self.thread_ids.get().is_some_and(|ids| ids[1] == thread::current().id());
+        let _guard = (!on_control_thread).then(|| lock(&self.event_lock));
         if !self.ended.swap(true, Ordering::SeqCst) {
             self.listener.on_event(SessionEvent::Ended(reason));
         }
+    }
+
+    fn write_messages(&self, messages: &[ControlMessage]) -> Result<()> {
+        let mut bytes = Vec::new();
+        for m in messages {
+            bytes.extend_from_slice(&m.serialize());
+        }
+        let mut w = lock(&self.control_writer);
+        w.write_all(&bytes)?;
+        w.flush()?;
+        Ok(())
+    }
+
+    fn video_size(&self) -> Option<(u32, u32)> {
+        match self.video_size.load(Ordering::SeqCst) {
+            0 => None,
+            v => Some(((v >> 32) as u32, v as u32)),
+        }
+    }
+
+    fn apply_led_report(&self, keyboard: &mut Keyboard) {
+        let led = self.pending_led.swap(0, Ordering::SeqCst);
+        if led & LED_PENDING != 0 {
+            keyboard.on_led_report(&[led as u8]);
+        }
+    }
+
+    fn on_phone_clipboard(&self, text: String) {
+        if !self.clipboard.on_phone_text(&text) {
+            crate::debug!("phone clipboard is the text last exchanged (echo or repeat); not forwarded");
+            return;
+        }
+        let _guard = lock(&self.event_lock);
+        if !self.ended.load(Ordering::SeqCst) {
+            self.listener.on_event(SessionEvent::Clipboard(text));
+        }
+    }
+}
+
+impl ClipboardSync {
+    /// Before a SET_CLIPBOARD of `text`: its sequence number (never 0, `SEQUENCE_INVALID`), now
+    /// pending; `None` if `text` is what the phone last sent us or what we last set.
+    fn prepare_set(&self, text: &str) -> Option<u64> {
+        let mut c = lock(&self.state);
+        if c.last_text.as_deref() == Some(text) {
+            return None;
+        }
+        c.sequence = c.sequence.checked_add(1).unwrap_or(1);
+        c.pending = Some(c.sequence);
+        c.last_text = Some(text.to_string());
+        Some(c.sequence)
+    }
+
+    fn on_ack(&self, sequence: u64) {
+        let mut c = lock(&self.state);
+        // Sequences only grow and the server answers in order: an ACK covers everything before it.
+        if c.pending.is_some_and(|p| sequence >= p) {
+            c.pending = None;
+            self.acked.notify_all();
+        }
+    }
+
+    /// The phone's clipboard changed to `text`. False if it is the text last exchanged with the
+    /// phone (our own SET_CLIPBOARD echoed, or the same change reported twice).
+    fn on_phone_text(&self, text: &str) -> bool {
+        let mut c = lock(&self.state);
+        if c.last_text.as_deref() == Some(text) {
+            return false;
+        }
+        c.last_text = Some(text.to_string());
+        true
+    }
+
+    fn clear_pending(&self) {
+        lock(&self.state).pending = None;
+        self.acked.notify_all();
     }
 }
 
@@ -511,6 +786,8 @@ fn video_thread(inner: Arc<Inner>, mut demuxer: Demuxer<BufReader<TcpStream>>, j
             Ok(Some(event)) => {
                 if let VideoEvent::Config(c) = &event {
                     crate::info!("video config {}x{} ({} parameter sets)", c.width, c.height, c.parameter_sets.len());
+                    // Input positions use this size from now on (PROTOCOL.md §6.3).
+                    inner.video_size.store(u64::from(c.width) << 32 | u64::from(c.height), Ordering::SeqCst);
                 }
                 pacer.push(event);
             }
@@ -533,9 +810,23 @@ fn video_thread(inner: Arc<Inner>, mut demuxer: Demuxer<BufReader<TcpStream>>, j
 fn control_thread(inner: Arc<Inner>, mut control: BufReader<TcpStream>) {
     loop {
         match read_device_message(&mut control) {
-            // Never log clipboard contents.
-            Ok(Some(DeviceMessage::Clipboard(text))) => crate::debug!("device clipboard changed ({} bytes)", text.len()),
-            Ok(Some(message)) => crate::debug!("device message: {message:?}"),
+            Ok(Some(DeviceMessage::Clipboard(text))) => {
+                // Never log clipboard contents.
+                crate::debug!("device clipboard changed ({} bytes)", text.len());
+                inner.on_phone_clipboard(text);
+            }
+            Ok(Some(DeviceMessage::AckClipboard(sequence))) => {
+                crate::debug!("clipboard ACK #{sequence}");
+                inner.clipboard.on_ack(sequence);
+            }
+            Ok(Some(DeviceMessage::UhidOutput { id, data })) => {
+                crate::debug!("UHID output for device {id}: {data:02x?}");
+                if id == KEYBOARD_UHID_ID
+                    && let Some(&leds) = data.first()
+                {
+                    inner.pending_led.store(LED_PENDING | u16::from(leds), Ordering::SeqCst);
+                }
+            }
             Ok(None) => break,
             Err(e) => {
                 if !inner.stopping.load(Ordering::SeqCst) {
@@ -545,6 +836,8 @@ fn control_thread(inner: Arc<Inner>, mut control: BufReader<TcpStream>) {
             }
         }
     }
+    // Nobody will acknowledge anything any more: don't let a paste wait for it.
+    inner.clipboard.clear_pending();
 }
 
 /// Put back the settings this session changed. True if all of them were restored.
@@ -770,6 +1063,28 @@ mod tests {
 
     fn entry(device: &str, previous: Option<&str>) -> JournalEntry {
         JournalEntry { device: device.into(), namespace: "secure".into(), key: "mirror_built_in_display".into(), previous: previous.map(String::from) }
+    }
+
+    #[test]
+    fn clipboard_sequences_and_echo_suppression() {
+        let c = ClipboardSync::default();
+        assert_eq!(c.prepare_set("one"), Some(1));
+        assert_eq!(c.prepare_set("one"), None, "what we last set is not sent again");
+        // The phone echoes our text: not forwarded. Its own new text is, once (One UI reports a
+        // change twice).
+        assert!(!c.on_phone_text("one"));
+        assert!(c.on_phone_text("from phone"));
+        assert!(!c.on_phone_text("from phone"));
+        assert_eq!(c.prepare_set("from phone"), None, "the phone's text is not sent back");
+        assert_eq!(c.prepare_set("two"), Some(2));
+        // After the phone moved on, the same text from the phone again is a real change.
+        assert!(c.on_phone_text("x"));
+        assert!(c.on_phone_text("two"));
+        assert_eq!(c.prepare_set("one"), Some(3));
+        assert!(c.on_phone_text("two"), "the host moved on to \"one\": the phone's \"two\" is news");
+        // Never sequence 0 (SEQUENCE_INVALID), even after wrapping.
+        lock(&c.state).sequence = u64::MAX;
+        assert_eq!(c.prepare_set("wrap"), Some(1));
     }
 
     #[test]

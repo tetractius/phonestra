@@ -16,6 +16,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     private let videoView: VideoView
     private let placeholder = PlaceholderView()
+    /// Receives the video view's keyboard and pointer events.
+    var videoInput: VideoInputHandler? {
+        get { videoView.input }
+        set { videoView.input = newValue }
+    }
     /// Pixel size the aspect lock follows: the video's once a config arrived, else the preset's.
     private(set) var videoPixels: CGSize
     private var videoSizeKnown = false
@@ -24,6 +29,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     init(renderer: VideoRenderer, initialPixels: CGSize) {
         videoPixels = initialPixels
         videoView = VideoView(displayLayer: renderer.layer)
+        videoView.videoSize = initialPixels
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: CGSize(width: 960, height: 600)),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered, defer: false)
@@ -82,6 +88,17 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         placeholder.isHidden = true
     }
 
+    /// While streaming the video view takes the keyboard (first responder) and the pointer.
+    func setCapturing(_ on: Bool) {
+        videoView.capturing = on
+        guard let window else { return }
+        if on {
+            window.makeFirstResponder(videoView)
+        } else if window.firstResponder === videoView {
+            window.makeFirstResponder(nil)
+        }
+    }
+
     /// Back to "no session": forget the device and the video size, lock to `idlePixels`.
     func reset(idlePixels: CGSize) {
         deviceName = nil
@@ -118,6 +135,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private func setVideoPixels(_ pixels: CGSize) {
         let aspectChanged = !WindowGeometry.sameAspect(pixels, videoPixels)
         videoPixels = pixels
+        videoView.videoSize = pixels
         applyAspectLock()
         if aspectChanged { adaptToAspect() }
     }
@@ -208,5 +226,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         onClose?()
+    }
+
+    /// ⌘Tab away, a sheet, another window: the phone must not keep keys or buttons held.
+    func windowDidResignKey(_ notification: Notification) {
+        videoView.releaseAll()
     }
 }

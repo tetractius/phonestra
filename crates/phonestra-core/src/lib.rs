@@ -34,6 +34,7 @@ pub mod adb;
 pub mod control;
 pub mod device;
 pub mod error;
+pub mod input;
 pub mod jitter;
 pub mod log;
 pub mod preset;

@@ -371,3 +371,16 @@ Open items, each with the phase that settles it:
 | Install (v0.1.0 zip + fixed installer) | installs, creates "Phonestra Local Signing", signs **with no keychain prompt** (`-T /usr/bin/codesign`); designated requirement = `identifier "io.filtri.phonestra" and certificate root = H"…"`, stable across updates; app connects |
 | Bugs found by the end-to-end run, fixed in 0.1.1 | (1) the installer stopped silently before creating the certificate (`tr \| head` under `pipefail`); (2) quitting with the window open exited before the core had restored `mirror_built_in_display` (the journal repaired it). The app now waits for the core's stop |
 
+
+## 12. Phase 2 measurements (keyboard, mouse, text clipboard; USB, One UI 9)
+| What | Result |
+|---|---|
+| Typing through the Mac app (synthetic Mac key events → app → core → UHID) | `Hello, World! @ # £ " ~ \| \ ` ¬ €` arrived on the phone **exactly**, phone layout English (UK) |
+| Same text with the layout Android picks by itself | `Hello, World! " \ # @ \| \| \ ` ~`: a US layout reading UK combinations. Android 17 takes a new keyboard's layout from the on-screen keyboard's language (SwiftKey en-US here). Fixed per device with a shell helper (D-020) |
+| Mouse click | lands on the exact pixel (`raw=900,152`). Hover arrives as a mouse; a left click as a finger touch (PROTOCOL.md §6.3) |
+| Mac → phone paste (⌘V) | the copied text was pasted, with no ACK wait (the server keeps control messages in order) |
+| Phone → Mac | phone clipboard text reaches NSPasteboard |
+| Clipboard echo | One UI 9 sends our own SET text back and may report one change twice; the core drops both |
+| ⌘ held before the window had focus | ⌘V still pastes: the core reconciles modifiers with each event's flags |
+| Teardown with the keyboard | clean; no keyboard or display left; settings restored |
+| Not tried on the phone yet (unit tests only) | scroll feel and direction, right/middle/back/forward buttons, Caps Lock sync, Alt+Tab. These are items 4, 2, 10 and 11 of `docs/checklists/phase-2.md`, which need your hands |

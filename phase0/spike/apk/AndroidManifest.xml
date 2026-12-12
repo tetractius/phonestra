@@ -22,6 +22,15 @@
             android:resizeableActivity="true"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
 
+        <!-- Phase 2 typing test: a full-window EditText that logs "PhonestraType: <text>". -->
+        <activity
+            android:name=".TypeTestActivity"
+            android:exported="true"
+            android:label="Phonestra type test"
+            android:resizeableActivity="true"
+            android:windowSoftInputMode="stateHidden"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+
         <!-- Serves clipboard images. Writes and call() are restricted to the shell uid in code. -->
         <provider
             android:name=".ClipProvider"

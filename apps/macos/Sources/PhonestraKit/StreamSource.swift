@@ -19,9 +19,15 @@ public protocol StreamListener: AnyObject, Sendable {
     func onVideoConfig(codec: VideoCodec, width: Int, height: Int, parameterSets: [Data])
     /// One access unit as 4-byte big-endian length-prefixed NAL units (AVCC/HVCC sample format).
     func onVideoFrame(data: Data, ptsUs: UInt64, keyFrame: Bool)
+    /// The phone's clipboard text changed (Phase 2): put it on the Mac pasteboard, don't echo it.
+    func onClipboard(text: String)
     /// Last call, exactly once. `reason`: `EndReason.stopped`, `EndReason.disconnected`, or an
     /// error text.
     func onEnded(reason: String)
+}
+
+extension StreamListener {
+    public func onClipboard(text: String) {}
 }
 
 public enum EndReason {
@@ -54,7 +60,7 @@ public protocol StreamSource: AnyObject, Sendable {
     var kind: String { get }
     /// Starts streaming to `listener`; returns once the session runs (callbacks may already have
     /// started). Throws if no session could be started; `onEnded` is then never called.
-    func start(preset: Preset, listener: StreamListener) throws
+    func start(preset: Preset, input: InputOptions, listener: StreamListener) throws
     /// Live preset switch (D-012). A new `onVideoConfig` follows.
     func setPreset(_ preset: Preset) throws
     /// Stops the session; `onEnded(reason: "stopped")` has been delivered when it returns.
@@ -63,8 +69,33 @@ public protocol StreamSource: AnyObject, Sendable {
     /// Ask for a fresh key frame after a decode error (the core sends RESET_VIDEO; a new
     /// `onVideoConfig` and a key frame follow). Cheap, non-blocking. Sources that can't, ignore it.
     func requestKeyFrame()
+
+    // MARK: Phase 2 input (D-020)
+    //
+    // Called on the main thread as events arrive; must not block (the core source queues them).
+    // No-ops while no session runs. Positions are normalised to the video picture (0..1, origin
+    // top-left). Sources without a phone (the file source) ignore them.
+
+    func key(_ event: KeyEvent)
+    /// Release every held key and mouse button (the window lost focus).
+    func releaseInput()
+    func mouseMove(x: Float, y: Float)
+    func mouseButton(_ button: MouseButton, down: Bool, x: Float, y: Float)
+    /// `dx`, `dy` in wheel notches; positive `dy` scrolls up, positive `dx` scrolls right.
+    func scroll(x: Float, y: Float, dx: Float, dy: Float)
+    /// The Mac pasteboard's text changed.
+    func setClipboard(_ text: String)
+    /// Live change of the phone layout or modifier map.
+    func setKeyboardConfig(_ config: KeyboardConfig)
 }
 
 extension StreamSource {
     public func requestKeyFrame() {}
+    public func key(_ event: KeyEvent) {}
+    public func releaseInput() {}
+    public func mouseMove(x: Float, y: Float) {}
+    public func mouseButton(_ button: MouseButton, down: Bool, x: Float, y: Float) {}
+    public func scroll(x: Float, y: Float, dx: Float, dy: Float) {}
+    public func setClipboard(_ text: String) {}
+    public func setKeyboardConfig(_ config: KeyboardConfig) {}
 }

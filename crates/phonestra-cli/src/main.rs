@@ -16,6 +16,13 @@
 //!     --out <file.h265|file.h264>          # Annex-B elementary stream (ffprobe/ffmpeg read it)
 //!     --switch <sec>:<w>x<h>/<dpi>         # live preset switch at <sec>; repeatable
 //!     --no-desktop-mode --no-wake          # skip the mirror setting / the wake-up
+//!     --keyboard uk|us                     # create "Phonestra Keyboard" (phone layout English UK/US)
+//!     --clipboard-sync                     # server clipboard autosync; prints phone clipboard events
+//!   Phase 2 test helpers (repeatable; <sec> counts from the start of streaming):
+//!     --type-at <sec>:<text>               # type <text> as a Mac (U.S. input source) would send it
+//!     --key-at <sec>:<combo>               # e.g. cmd+v, ctrl+a, return, shift+left
+//!     --click-at <sec>:<x>,<y>             # left click, position normalised to the video (0..1)
+//!     --clipboard-at <sec>:<text>          # set the phone's clipboard (SET_CLIPBOARD)
 //! phonestra-cli [-v] repair                # restore settings left by a crashed session
 //! ```
 //! `stream` prints one line per second (`t=3s fps=60 kbps=4210 size=1920x1200`), each config
@@ -35,6 +42,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use phonestra_core::adb::Adb;
+use phonestra_core::input::{self, KeyboardConfig, MouseButton, PhoneLayout, Platform};
 use phonestra_core::device::{self, Device, Endpoint};
 use phonestra_core::log::{self, Level, LogSink};
 use phonestra_core::preset::Preset;
@@ -48,7 +56,10 @@ const USAGE: &str = "usage: phonestra-cli [-v] <info|devices|stream|repair> [opt
   stream options: --device <id|serial> --preset <w>x<h>/<dpi> --codec h265|h264
                   --bit-rate <bps> --max-fps <n> --tunnel auto|reverse|forward
                   --tunnel-host <host> --jitter-ms <n> --seconds <n> --out <file>
-                  --switch <sec>:<w>x<h>/<dpi> (repeatable) --no-desktop-mode --no-wake";
+                  --switch <sec>:<w>x<h>/<dpi> (repeatable) --no-desktop-mode --no-wake
+                  --keyboard uk|us --clipboard-sync
+                  --type-at <sec>:<text> --key-at <sec>:<combo> --click-at <sec>:<x>,<y>
+                  --clipboard-at <sec>:<text> (all repeatable)";
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -194,18 +205,35 @@ fn repair() -> Result<bool> {
 
 // ---- stream -------------------------------------------------------------------------------------
 
+/// Something `stream` does at a given time.
+#[derive(Debug, Clone, PartialEq)]
+enum Action {
+    Switch(Preset),
+    Type(String),
+    Key(String),
+    Click(f32, f32),
+    Clipboard(String),
+}
+
 struct StreamArgs {
     device: Option<String>,
     options: SessionOptions,
     seconds: f64,
     out: Option<PathBuf>,
-    switches: Vec<(f64, Preset)>,
+    /// Sorted by time (stable: same-time actions keep their command-line order).
+    actions: Vec<(f64, Action)>,
     launch: Option<String>,
+}
+
+/// `<sec>:<rest>`; the rest may contain ':'.
+fn timed<'a>(flag: &str, v: &'a str, expected: &str) -> Result<(f64, &'a str)> {
+    let (at, rest) = v.split_once(':').ok_or_else(|| Error::InvalidArgument(format!("{flag} {v}: expected <sec>:{expected}")))?;
+    Ok((number(flag, at)?, rest))
 }
 
 impl StreamArgs {
     fn parse(args: &[String]) -> Result<StreamArgs> {
-        let mut a = StreamArgs { device: None, options: SessionOptions::default(), seconds: 10.0, out: None, switches: Vec::new(), launch: None };
+        let mut a = StreamArgs { device: None, options: SessionOptions::default(), seconds: 10.0, out: None, actions: Vec::new(), launch: None };
         let mut it = args.iter();
         while let Some(flag) = it.next() {
             let mut value = || it.next().cloned().ok_or_else(|| Error::InvalidArgument(format!("{flag} needs a value")));
@@ -238,10 +266,44 @@ impl StreamArgs {
                 "--out" => a.out = Some(PathBuf::from(value()?)),
                 "--switch" => {
                     let v = value()?;
-                    let (at, preset) = v
-                        .split_once(':')
-                        .ok_or_else(|| Error::InvalidArgument(format!("--switch {v}: expected <sec>:<w>x<h>/<dpi>")))?;
-                    a.switches.push((number("--switch", at)?, Preset::parse(preset)?));
+                    let (at, preset) = timed(flag, &v, "<w>x<h>/<dpi>")?;
+                    a.actions.push((at, Action::Switch(Preset::parse(preset)?)));
+                }
+                "--keyboard" => {
+                    let phone_layout = match value()?.as_str() {
+                        "uk" => PhoneLayout::EnglishUk,
+                        "us" => PhoneLayout::EnglishUs,
+                        other => return Err(Error::InvalidArgument(format!("unknown phone layout \"{other}\" (uk or us)"))),
+                    };
+                    a.options.keyboard = Some(KeyboardConfig { phone_layout, ..KeyboardConfig::default_for(Platform::MacOs) });
+                }
+                "--clipboard-sync" => a.options.clipboard_sync = true,
+                "--type-at" => {
+                    let v = value()?;
+                    let (at, text) = timed(flag, &v, "<text>")?;
+                    if let Some(c) = text.chars().find(|&c| input::synth::mac_us_char_events(c).is_none()) {
+                        return Err(Error::InvalidArgument(format!("--type-at: {c:?} can't be typed on a Mac U.S. layout")));
+                    }
+                    a.actions.push((at, Action::Type(text.to_string())));
+                }
+                "--key-at" => {
+                    let v = value()?;
+                    let (at, combo) = timed(flag, &v, "<combo>")?;
+                    if input::synth::mac_shortcut_events(combo).is_none() {
+                        return Err(Error::InvalidArgument(format!("--key-at: unknown key combination \"{combo}\"")));
+                    }
+                    a.actions.push((at, Action::Key(combo.to_string())));
+                }
+                "--click-at" => {
+                    let v = value()?;
+                    let (at, pos) = timed(flag, &v, "<x>,<y>")?;
+                    let (x, y) = pos.split_once(',').ok_or_else(|| Error::InvalidArgument(format!("--click-at {v}: expected <sec>:<x>,<y>")))?;
+                    a.actions.push((at, Action::Click(number(flag, x)?, number(flag, y)?)));
+                }
+                "--clipboard-at" => {
+                    let v = value()?;
+                    let (at, text) = timed(flag, &v, "<text>")?;
+                    a.actions.push((at, Action::Clipboard(text.to_string())));
                 }
                 "--launch" => a.launch = Some(value()?),
                 "--no-desktop-mode" => a.options.desktop_mode = false,
@@ -249,7 +311,10 @@ impl StreamArgs {
                 other => return Err(Error::InvalidArgument(format!("unknown option \"{other}\"\n{USAGE}"))),
             }
         }
-        a.switches.sort_by(|x, y| x.0.total_cmp(&y.0));
+        a.actions.sort_by(|x, y| x.0.total_cmp(&y.0));
+        if a.actions.iter().any(|(_, act)| matches!(act, Action::Type(_) | Action::Key(_))) && a.options.keyboard.is_none() {
+            return Err(Error::InvalidArgument("--type-at and --key-at need --keyboard uk|us".into()));
+        }
         a.options.nal_format = NalFormat::AnnexB;
         a.options.state_dir = state_dir();
         Ok(a)
@@ -358,6 +423,11 @@ impl SessionListener for Printer {
                 stats.total_bytes += f.data.len() as u64;
                 self.write(&f.data, &mut stats);
             }
+            SessionEvent::Clipboard(text) => {
+                // A test client: the text is shown (shortened) so phone tests can check it.
+                let shown: String = text.chars().take(80).collect();
+                println!("phone clipboard: {} chars {shown:?}", text.chars().count());
+            }
             SessionEvent::Ended(reason) => {
                 println!("ended: {reason:?}");
                 stats.ended = Some(reason);
@@ -420,13 +490,13 @@ fn stream(args: StreamArgs) -> Result<bool> {
         stats.second_frames = 0;
         stats.second_bytes = 0;
     }
-    let mut switches = args.switches.iter().peekable();
+    let mut actions = args.actions.iter().peekable();
     let mut tick = 1u64;
     loop {
         let next_tick = begin + Duration::from_secs(tick);
-        let next_switch = switches.peek().map(|(at, _)| begin + Duration::from_secs_f64(*at));
+        let next_action = actions.peek().map(|(at, _)| begin + Duration::from_secs_f64(*at));
         let end_at = begin + Duration::from_secs_f64(args.seconds);
-        let wake_at = [Some(next_tick), next_switch, Some(end_at)].into_iter().flatten().min().expect("non-empty");
+        let wake_at = [Some(next_tick), next_action, Some(end_at)].into_iter().flatten().min().expect("non-empty");
         {
             let mut stats = printer.stats.lock().unwrap();
             while stats.ended.is_none() {
@@ -448,12 +518,10 @@ fn stream(args: StreamArgs) -> Result<bool> {
                 tick += 1;
             }
         }
-        if let Some((_, preset)) = switches.peek().filter(|(at, _)| Instant::now() >= begin + Duration::from_secs_f64(*at)) {
-            println!("switch at t={:.1}s to {preset}", begin.elapsed().as_secs_f64());
-            if let Err(e) = session.set_preset(*preset) {
-                eprintln!("warning: preset switch failed: {e}");
-            }
-            switches.next();
+        while let Some((_, action)) = actions.peek().filter(|(at, _)| Instant::now() >= begin + Duration::from_secs_f64(*at)) {
+            let has_video = printer.stats.lock().unwrap().size.is_some();
+            run_action(&session, action, begin, has_video);
+            actions.next();
         }
         if Instant::now() >= end_at {
             break;
@@ -489,6 +557,54 @@ fn stream(args: StreamArgs) -> Result<bool> {
         && report.settings_restored
         && report.display_removed == Some(true);
     Ok(clean)
+}
+
+/// One timeline action. Failures are warnings: the stream goes on.
+fn run_action(session: &Session, action: &Action, begin: Instant, has_video: bool) {
+    let t = begin.elapsed().as_secs_f64();
+    // Pause between synthetic key events, like a fast typist; keeps reports distinct on the phone.
+    const KEY_GAP: Duration = Duration::from_millis(12);
+    let keys = |events: Vec<input::KeyEvent>| -> Result<()> {
+        for e in &events {
+            session.key(e)?;
+            std::thread::sleep(KEY_GAP);
+        }
+        Ok(())
+    };
+    let result = match action {
+        Action::Switch(preset) => {
+            println!("switch at t={t:.1}s to {preset}");
+            session.set_preset(*preset)
+        }
+        Action::Type(text) => {
+            println!("type at t={t:.1}s: {} chars", text.chars().count());
+            text.chars().try_for_each(|c| keys(input::synth::mac_us_char_events(c).expect("checked when parsing")))
+        }
+        Action::Key(combo) => {
+            println!("key at t={t:.1}s: {combo}");
+            keys(input::synth::mac_shortcut_events(combo).expect("checked when parsing"))
+        }
+        Action::Click(x, y) => {
+            println!("click at t={t:.1}s: {x},{y}");
+            if !has_video {
+                eprintln!("warning: no video config yet; the click is ignored");
+            }
+            (|| {
+                session.mouse_move(*x, *y)?;
+                std::thread::sleep(Duration::from_millis(30));
+                session.mouse_button(MouseButton::Left, true, *x, *y)?;
+                std::thread::sleep(Duration::from_millis(60));
+                session.mouse_button(MouseButton::Left, false, *x, *y)
+            })()
+        }
+        Action::Clipboard(text) => {
+            println!("set clipboard at t={t:.1}s: {} chars", text.chars().count());
+            session.set_clipboard(text)
+        }
+    };
+    if let Err(e) = result {
+        eprintln!("warning: {action:?} failed: {e}");
+    }
 }
 
 /// Poll the activity manager until display `id` has a DeX desk task (`name=Desk`).
@@ -552,10 +668,38 @@ mod tests {
         assert_eq!(a.options.jitter_buffer_ms, 30);
         assert_eq!(a.seconds, 14.0);
         assert_eq!(a.out, Some(PathBuf::from("build/p1/x.h264")));
-        assert_eq!(a.switches, vec![(5.0, Preset::parse("1920x1080/200").unwrap()), (10.0, Preset::DEFAULT)]);
+        assert_eq!(a.actions, vec![(5.0, Action::Switch(Preset::parse("1920x1080/200").unwrap())), (10.0, Action::Switch(Preset::DEFAULT))]);
         assert!(!a.options.desktop_mode && !a.options.wake);
         assert_eq!(a.launch.as_deref(), Some("phonestra.spike/.AnimActivity"));
         assert_eq!(a.options.nal_format, NalFormat::AnnexB);
+        assert!(a.options.keyboard.is_none() && !a.options.clipboard_sync);
+    }
+
+    #[test]
+    fn parses_phase2_test_options() {
+        let a = args(&[
+            "--keyboard", "uk", "--clipboard-sync", "--type-at", "3:a: b £", "--click-at", "1.5:0.5,0.25", "--clipboard-at", "2:x:y",
+            "--key-at", "4:cmd+v",
+        ])
+        .unwrap();
+        assert_eq!(a.options.keyboard.map(|k| k.phone_layout), Some(PhoneLayout::EnglishUk));
+        assert_eq!(a.options.keyboard.map(|k| k.platform), Some(Platform::MacOs));
+        assert!(a.options.clipboard_sync);
+        assert_eq!(
+            a.actions,
+            vec![
+                (1.5, Action::Click(0.5, 0.25)),
+                (2.0, Action::Clipboard("x:y".into())),
+                (3.0, Action::Type("a: b £".into())),
+                (4.0, Action::Key("cmd+v".into())),
+            ]
+        );
+        assert_eq!(args(&["--keyboard", "us"]).unwrap().options.keyboard.map(|k| k.phone_layout), Some(PhoneLayout::EnglishUs));
+        assert!(args(&["--keyboard", "fr"]).is_err());
+        assert!(args(&["--type-at", "1:x"]).is_err(), "typing needs --keyboard");
+        assert!(args(&["--keyboard", "uk", "--type-at", "1:∞"]).is_err(), "not on a Mac U.S. layout");
+        assert!(args(&["--keyboard", "uk", "--key-at", "1:hyper+x"]).is_err());
+        assert!(args(&["--click-at", "1:0.5"]).is_err());
     }
 
     #[test]

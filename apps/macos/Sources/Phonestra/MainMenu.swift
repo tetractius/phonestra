@@ -3,8 +3,14 @@ import PhonestraKit
 
 /// The menu bar, built in code (no nib). Items without an explicit target go up the responder
 /// chain (standard AppKit actions); Phonestra's own items target the app delegate.
+///
+/// Shortcuts (D-020): while the video has focus every key goes to the phone, so the app's own
+/// shortcuts are ⌃⌘ combinations, which VideoView leaves to the menu (`ShortcutPolicy`). ⌘Q is
+/// the one plain ⌘ shortcut kept; ⌘W, ⌘H, ⌘M… reach the phone as Ctrl+W, Ctrl+H, Ctrl+M.
 @MainActor
 enum MainMenu {
+    private static let appShortcut: NSEvent.ModifierFlags = [.control, .command]
+
     static func build(target: AppDelegate, debugMenu: Bool) -> NSMenu {
         let main = NSMenu()
 
@@ -15,32 +21,41 @@ enum MainMenu {
         app.addItem(withTitle: "Services", action: nil, keyEquivalent: "").submenu = services
         NSApp.servicesMenu = services
         app.addItem(.separator())
-        app.addItem(withTitle: "Hide Phonestra", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
-        app.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
-            .keyEquivalentModifierMask = [.command, .option]
+        item(in: app, "Hide Phonestra", #selector(NSApplication.hide(_:)), "h")
+        item(in: app, "Hide Others", #selector(NSApplication.hideOtherApplications(_:)), "h", extra: .option)
         app.addItem(withTitle: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
         app.addItem(.separator())
-        app.addItem(withTitle: "Quit Phonestra", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        app.addItem(withTitle: "Quit Phonestra", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q") // ⌘Q
 
         let device = submenu(in: main, title: "Device")
-        device.addItem(withTitle: "Connect", action: #selector(AppDelegate.connect(_:)), keyEquivalent: "k").target = target
-        let disconnect = device.addItem(withTitle: "Disconnect", action: #selector(AppDelegate.disconnect(_:)), keyEquivalent: "k")
-        disconnect.keyEquivalentModifierMask = [.command, .shift]
-        disconnect.target = target
+        item(in: device, "Connect", #selector(AppDelegate.connect(_:)), "k", target: target)
+        item(in: device, "Disconnect", #selector(AppDelegate.disconnect(_:)), "k", extra: .shift, target: target)
 
         let presets = submenu(in: main, title: "Preset")
         for (index, preset) in Preset.builtin.enumerated() {
-            let item = presets.addItem(withTitle: preset.menuTitle, action: #selector(AppDelegate.selectPreset(_:)), keyEquivalent: "\(index + 1)")
-            item.tag = index
-            item.target = target
+            item(in: presets, preset.menuTitle, #selector(AppDelegate.selectPreset(_:)), "\(index + 1)", target: target).tag = index
         }
 
         let view = submenu(in: main, title: "View")
-        view.addItem(withTitle: "Actual Size", action: #selector(AppDelegate.actualSize(_:)), keyEquivalent: "0").target = target
-        view.addItem(withTitle: "Fit to Screen", action: #selector(AppDelegate.fitToScreen(_:)), keyEquivalent: "9").target = target
+        item(in: view, "Actual Size", #selector(AppDelegate.actualSize(_:)), "0", target: target)
+        item(in: view, "Fit to Screen", #selector(AppDelegate.fitToScreen(_:)), "9", target: target)
+
+        let keyboard = submenu(in: main, title: "Keyboard")
+        let layouts = NSMenu(title: "Phone Layout")
+        keyboard.addItem(withTitle: "Phone Layout", action: nil, keyEquivalent: "").submenu = layouts
+        for layout in PhoneLayout.allCases {
+            let entry = layouts.addItem(withTitle: layout.menuTitle, action: #selector(AppDelegate.selectPhoneLayout(_:)), keyEquivalent: "")
+            entry.representedObject = layout.rawValue
+            entry.target = target
+        }
+        // Disabled hints (no action): the phone must use the same layout for this keyboard.
+        layouts.addItem(.separator())
+        layouts.addItem(withTitle: "Choose the same layout on the phone for “Phonestra Keyboard”:", action: nil, keyEquivalent: "")
+        layouts.addItem(withTitle: "Settings › General management › Physical keyboard", action: nil, keyEquivalent: "")
 
         let window = submenu(in: main, title: "Window")
-        window.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        item(in: window, "Close", #selector(NSWindow.performClose(_:)), "w")
+        item(in: window, "Minimize", #selector(NSWindow.performMiniaturize(_:)), "m")
         window.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
         window.addItem(.separator())
         window.addItem(withTitle: "Phonestra", action: #selector(AppDelegate.showMainWindow(_:)), keyEquivalent: "").target = target
@@ -50,12 +65,20 @@ enum MainMenu {
 
         if debugMenu {
             let debug = submenu(in: main, title: "Debug")
-            debug.addItem(withTitle: "Simulate Size Change", action: #selector(AppDelegate.simulateSizeChange(_:)), keyEquivalent: "r")
-                .keyEquivalentModifierMask = [.command, .option]
-            debug.items.last?.target = target
+            item(in: debug, "Simulate Size Change", #selector(AppDelegate.simulateSizeChange(_:)), "r", extra: .option, target: target)
             debug.addItem(withTitle: "Corrupt Next 10 Frames", action: #selector(AppDelegate.corruptFrames(_:)), keyEquivalent: "").target = target
         }
         return main
+    }
+
+    /// An item with a ⌃⌘ (plus `extra`) shortcut.
+    @discardableResult
+    private static func item(in menu: NSMenu, _ title: String, _ action: Selector, _ key: String,
+                             extra: NSEvent.ModifierFlags = [], target: AnyObject? = nil) -> NSMenuItem {
+        let item = menu.addItem(withTitle: title, action: action, keyEquivalent: key)
+        item.keyEquivalentModifierMask = appShortcut.union(extra)
+        item.target = target
+        return item
     }
 
     private static func submenu(in main: NSMenu, title: String) -> NSMenu {

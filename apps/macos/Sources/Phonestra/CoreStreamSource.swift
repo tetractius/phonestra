@@ -12,6 +12,11 @@ final class CoreStreamSource: StreamSource, @unchecked Sendable {
     private let lock = NSLock()
     private var session: FfiSession?
     private static let logForwarder = CoreLogForwarder()
+    /// Input calls run here, in order, so the main thread never waits on the core (D-020 says
+    /// they're cheap; this keeps a stalled control socket from freezing the UI all the same).
+    private let inputQueue = DispatchQueue(label: "io.filtri.phonestra.input", qos: .userInteractive)
+    /// Failed input calls (inputQueue only), for rate-limited logging.
+    private var inputFailures = 0
 
     /// Blocks (locates adb, repairs leftover phone settings): call off the main thread.
     init(stateDir: URL, bundleResourcesDir: String?) throws {
@@ -29,7 +34,7 @@ final class CoreStreamSource: StreamSource, @unchecked Sendable {
         }
     }
 
-    func start(preset: Preset, listener: StreamListener) throws {
+    func start(preset: Preset, input: InputOptions, listener: StreamListener) throws {
         let devices: [FfiDevice]
         do { devices = try core.devices() } catch { throw StreamError(core: error) }
         Log.shared.info("devices: \(devices.map { "\($0.model) [\($0.id)] " + $0.endpoints.map { "\($0.transport)=\($0.state)" }.joined(separator: ",") })", tag: "core")
@@ -41,7 +46,8 @@ final class CoreStreamSource: StreamSource, @unchecked Sendable {
             }
             throw StreamError.deviceNotFound(message: devices.isEmpty ? "No phone is connected." : "No phone is ready (\(devices.map(\.model).joined(separator: ", "))).")
         }
-        let options = FfiSessionOptions(preset: FfiPreset(preset), codec: .h265, bitRate: 8_000_000, maxFps: 0, jitterBufferMs: 0)
+        let options = FfiSessionOptions(preset: FfiPreset(preset), codec: .h265, bitRate: 8_000_000, maxFps: 0, jitterBufferMs: 0,
+                                        keyboard: FfiKeyboardConfig(input.keyboard), clipboardSync: input.clipboardSync)
         do {
             let session = try core.startSession(deviceId: device.id, options: options, listener: ListenerAdapter(listener))
             lock.withLock { self.session = session }
@@ -58,6 +64,51 @@ final class CoreStreamSource: StreamSource, @unchecked Sendable {
     func requestKeyFrame() {
         guard let session = lock.withLock({ session }) else { return }
         do { try session.requestKeyFrame() } catch { Log.shared.warn("key frame request: \(error)", tag: "core") }
+    }
+
+    // MARK: Input (D-020)
+
+    func key(_ event: KeyEvent) {
+        send("key") { try $0.key(event: FfiKeyEvent(event)) }
+    }
+
+    func releaseInput() {
+        send("release") { try $0.releaseInput() }
+    }
+
+    func mouseMove(x: Float, y: Float) {
+        send("mouse move") { try $0.mouseMove(x: x, y: y) }
+    }
+
+    func mouseButton(_ button: MouseButton, down: Bool, x: Float, y: Float) {
+        send("mouse button") { try $0.mouseButton(button: FfiMouseButton(button), down: down, x: x, y: y) }
+    }
+
+    func scroll(x: Float, y: Float, dx: Float, dy: Float) {
+        send("scroll") { try $0.scroll(x: x, y: y, dx: dx, dy: dy) }
+    }
+
+    func setClipboard(_ text: String) {
+        send("clipboard") { try $0.setClipboard(text: text) }
+    }
+
+    func setKeyboardConfig(_ config: KeyboardConfig) {
+        send("keyboard config") { try $0.setKeyboardConfig(config: FfiKeyboardConfig(config)) }
+    }
+
+    /// Runs `call` on the input queue against the current session; nothing when none runs.
+    private func send(_ what: String, _ call: @escaping (FfiSession) throws -> Void) {
+        guard let session = lock.withLock({ session }) else { return }
+        inputQueue.async { [self] in
+            do {
+                try call(session)
+            } catch {
+                inputFailures += 1
+                if inputFailures <= 5 || inputFailures % 500 == 0 {
+                    Log.shared.warn("\(what) failed (\(inputFailures) so far): \(error)", tag: "core")
+                }
+            }
+        }
     }
 
     func stop() {
@@ -87,6 +138,10 @@ private final class ListenerAdapter: SessionListener, @unchecked Sendable {
         target.onVideoFrame(data: data, ptsUs: ptsUs, keyFrame: keyFrame)
     }
 
+    func onClipboard(text: String) {
+        target.onClipboard(text: text)
+    }
+
     func onEnded(reason: String) {
         target.onEnded(reason: reason)
     }
@@ -102,6 +157,62 @@ private final class CoreLogForwarder: LogListener, @unchecked Sendable {
 private extension FfiPreset {
     init(_ preset: Preset) {
         self.init(width: UInt32(preset.width), height: UInt32(preset.height), dpi: UInt32(preset.dpi))
+    }
+}
+
+private extension FfiKeyEvent {
+    init(_ event: KeyEvent) {
+        self.init(code: event.code, down: event.down, repeat: event.isRepeat, text: event.text,
+                  shift: event.shift, control: event.control, option: event.option, command: event.command, capsLock: event.capsLock)
+    }
+}
+
+private extension FfiMouseButton {
+    init(_ button: MouseButton) {
+        switch button {
+        case .left: self = .left
+        case .right: self = .right
+        case .middle: self = .middle
+        case .back: self = .back
+        case .forward: self = .forward
+        }
+    }
+}
+
+private extension FfiKeyboardConfig {
+    init(_ config: KeyboardConfig) {
+        self.init(shape: FfiKeyboardShape(config.shape), phoneLayout: FfiPhoneLayout(config.phoneLayout),
+                  command: FfiPhoneModifier(config.command), control: FfiPhoneModifier(config.control), option: FfiPhoneModifier(config.option))
+    }
+}
+
+private extension FfiKeyboardShape {
+    init(_ shape: KeyboardShape) {
+        switch shape {
+        case .ansi: self = .ansi
+        case .iso: self = .iso
+        case .jis: self = .jis
+        }
+    }
+}
+
+private extension FfiPhoneLayout {
+    init(_ layout: PhoneLayout) {
+        switch layout {
+        case .englishUK: self = .englishUk
+        case .englishUS: self = .englishUs
+        }
+    }
+}
+
+private extension FfiPhoneModifier {
+    init(_ modifier: PhoneModifier) {
+        switch modifier {
+        case .ctrl: self = .ctrl
+        case .alt: self = .alt
+        case .meta: self = .meta
+        case .none: self = .none
+        }
     }
 }
 

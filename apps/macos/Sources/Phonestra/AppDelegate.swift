@@ -111,6 +111,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         session.selectPreset(Preset.builtin[index])
     }
 
+    @objc func selectPhoneLayout(_ sender: NSMenuItem) {
+        guard let layout = (sender.representedObject as? String).flatMap(PhoneLayout.init(rawValue:)) else { return }
+        session.selectPhoneLayout(layout)
+    }
+
     @objc func actualSize(_ sender: Any?) { windowController.actualSize(sender) }
     @objc func fitToScreen(_ sender: Any?) { windowController.fitToScreen(sender) }
 
@@ -139,6 +144,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         case #selector(selectPreset(_:)):
             item.state = Preset.builtin.indices.contains(item.tag) && Preset.builtin[item.tag] == Settings.preset ? .on : .off
             return session.state != .stopping
+        case #selector(selectPhoneLayout(_:)):
+            item.state = item.representedObject as? String == Settings.phoneLayout.rawValue ? .on : .off
+            return true
         case #selector(actualSize(_:)), #selector(fitToScreen(_:)):
             return windowController.window?.isVisible == true
         case #selector(simulateSizeChange(_:)), #selector(corruptFrames(_:)):
