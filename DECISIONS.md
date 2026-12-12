@@ -349,7 +349,9 @@ The protocol facts are in PROTOCOL.md §6.3. The choices:
     fundamental"). One UI has none on this display. Hold ⌥ and press Tab n times; releasing ⌥
     brings the n-th window behind the front one to the front (⇧ goes backwards, Esc cancels).
     It starts the app's launcher activity, which brings its task forward. No on-screen list
-    yet; that's a Phase 4 candidate;
+    yet. **Planned for Phase 4**: a visual switcher with app icons and names (KDE/GNOME style,
+    your wish), fed by the Phase 3 phone helper, which can read labels and icons from
+    PackageManager;
   - **⌃⌥Tab: DeX's desktop overview** (`KEYCODE_APP_SWITCH`). One UI never closes it here, so the
     core removes the launcher's recents task after the next click, on Esc, or on a second
     ⌃⌥Tab;

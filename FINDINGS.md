@@ -391,3 +391,9 @@ Open items, each with the phase that settles it:
 | Some app windows are black | most likely apps that mark their windows **secure** (`FLAG_SECURE`: banking, authenticators, messengers with "screen security"). Android never lets a shell-created display capture them, which scrcpy documents too. The test: on the phone itself, a screenshot of that app is refused or black. In Signal it's Settings › Privacy › Screen security |
 | First frame of a session | for an instant (the first frame only), the stream can show the phone's own screen before DeX takes over the display. Only visible in recordings; noted for Phase 4 (privacy) |
 | Not tried on the phone yet (unit tests only) | scroll feel and direction, right/middle/back/forward buttons, Caps Lock sync, Alt+Tab. These are items 4, 2, 10 and 11 of `docs/checklists/phase-2.md`, which need your hands |
+
+**Phase 2 accepted (2026-12-12)** after hands-on use of 0.2.0–0.2.4: typing including `£` via
+the British input source, ⌘-shortcuts, browser tabs (⌘W), the app drawer (lone ⌘), app
+switching (⌥Tab), closing apps (⌘⌥Q). Your wish for later: an ⌥Tab switcher that *shows* the
+app icons while cycling. It is possible, and goes into Phase 4 using the Phase 3 phone helper
+for app names and icons.
