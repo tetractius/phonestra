@@ -117,12 +117,15 @@ public struct ConnectOptions: Equatable, Sendable {
     public var restoreTasks: [Int32]
     /// The phone (`ro.serialno`) to connect to; nil: the first one ready (D-024 picks one).
     public var deviceId: String?
+    /// Phase 4d: play the phone's sound on this Mac (the phone's speaker is silent meanwhile).
+    public var sound: Bool
 
-    public init(transport: Transport = .auto, wifiBitRateMbps: Int = 8, restoreTasks: [Int32] = [], deviceId: String? = nil) {
+    public init(transport: Transport = .auto, wifiBitRateMbps: Int = 8, restoreTasks: [Int32] = [], deviceId: String? = nil, sound: Bool = false) {
         self.transport = transport
         self.wifiBitRateMbps = wifiBitRateMbps
         self.restoreTasks = restoreTasks
         self.deviceId = deviceId
+        self.sound = sound
     }
 }
 

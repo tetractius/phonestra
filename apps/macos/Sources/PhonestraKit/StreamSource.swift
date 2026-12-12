@@ -23,6 +23,14 @@ public protocol StreamListener: AnyObject, Sendable {
     func onClipboard(text: String)
     /// The phone's clipboard now holds an image (Phase 3): put it on the Mac pasteboard.
     func onClipboardImage(mime: String, data: Data)
+    /// Phase 4d: the audio decoder's setup (`codec` "opus"; `config` the 19-byte OpusHead), before
+    /// any packet. Audio calls arrive on their own thread, concurrently with video calls.
+    func onAudioConfig(codec: String, sampleRate: Int, channels: Int, config: Data)
+    /// About 20 ms of sound; `ptsUs` is on the same phone clock as video frames. Nothing arrives
+    /// while the phone is silent.
+    func onAudioPacket(data: Data, ptsUs: UInt64)
+    /// No sound this session (the video goes on).
+    func onAudioUnavailable(reason: String)
     /// Last call, exactly once. `reason`: `EndReason.stopped`, `EndReason.disconnected`, or an
     /// error text.
     func onEnded(reason: String)
@@ -31,6 +39,9 @@ public protocol StreamListener: AnyObject, Sendable {
 extension StreamListener {
     public func onClipboard(text: String) {}
     public func onClipboardImage(mime: String, data: Data) {}
+    public func onAudioConfig(codec: String, sampleRate: Int, channels: Int, config: Data) {}
+    public func onAudioPacket(data: Data, ptsUs: UInt64) {}
+    public func onAudioUnavailable(reason: String) {}
 }
 
 public enum EndReason {

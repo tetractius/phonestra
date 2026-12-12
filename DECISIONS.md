@@ -654,6 +654,37 @@ placeholder.
   for 10 s after the last scan that saw it. `connect_wifi_phone` scans up to 4 times, 0.5 s
   apart.
 
+## D-025 Sound — Decided (2026-12-12)
+Asked by you after 0.6: "can we do the sound now?" (it was Phase 7, stretch).
+
+- **The phone's sound plays on the Mac; the phone's speaker is silent while connected.** That is
+  scrcpy's `audio_source=output` (REMOTE_SUBMIX), as for a desktop with speakers. The setting is
+  Device › Play Phone Sound on This Mac, also in the menu-bar menu, **on by default**. Off means
+  `audio=false`, so the phone plays its own sound. Changing it reconnects (about 2 s), keeping
+  the windows, because the server chooses its audio at start.
+  - Keeping the sound on both (`playback` + `audio_dup`) is possible, but not now: apps can opt
+    out of that capture, and it needs Android 13 (PROTOCOL.md §9.1).
+- **Opus, 128 kbit/s, on USB and Wi-Fi**, scrcpy's defaults. It costs about 21 kbit/s on average
+  (FINDINGS §17). The Mac decodes it with **AudioToolbox's own Opus decoder**, so no new
+  dependency. Linux (Phase 5) will use GStreamer's `opusdec`.
+- **Core**: a third socket, `audio.rs` (the demuxer), and `SessionEvent::AudioConfig`,
+  `AudioPacket` and `AudioUnavailable` from a `phonestra-audio` thread. If the phone can't
+  capture (codec id 0) or the audio stream fails, the session goes on without sound
+  (scrcpy's client would stop on a configuration error).
+- **Mac playback**: `AudioPlayer` (decoder, `AVAudioEngine` source node, output only, so no
+  microphone permission) and `AudioRing` (PhonestraKit, unit-tested), which:
+  - **buffers 50 ms on USB and 80 ms on Wi-Fi** before playing (measured, FINDINGS §17);
+  - **raises the buffer by 10 ms after each dropout** past the first 5 s, up to 150 ms;
+  - **skips at once** anything more than 60 ms over the buffer (the start-up backlog, a burst
+    after a stall);
+  - **follows clock drift** by playing 0.5 % faster or slower while the level stays off target.
+- **No lip sync** (as scrcpy): the picture isn't delayed for the sound, because typing and the
+  pointer matter more. Both streams carry pts on the phone's monotonic clock, so the app logs
+  the offset: sound about 50 ms after the picture on USB, in step on Wi-Fi (where the video
+  already waits 50 ms in its jitter buffer).
+- **Test tool**: `android/tone` + `scripts/sound-tone.sh` play generated beeps on the phone (not
+  part of the app). The CLI's `stream --audio` prints packet and timing figures.
+
 ## D-010 App icon — Decided (placeholder, 2026-12-11)
 Grey and orange, "a phone seen through a window frame". Source `assets/icon/phonestra.svg`
 (variant A: graphite tile, light window, orange phone); `assets/icon/make-icns.sh` renders

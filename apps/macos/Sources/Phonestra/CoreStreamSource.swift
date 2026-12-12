@@ -82,11 +82,12 @@ final class CoreStreamSource: StreamSource, @unchecked Sendable {
                                         imageClipboard: input.imageClipboard, screenOff: input.screenOff, appInfo: true,
                                         transport: wanted.map { $0 == .usb ? .usb : .wifi } ?? .auto,
                                         wifiBitRate: UInt32(max(1, connection.wifiBitRateMbps)) * 1_000_000,
-                                        wifiJitterBufferMs: nil, keepWindowsOnLoss: true, restoreTasks: connection.restoreTasks)
+                                        wifiJitterBufferMs: nil, keepWindowsOnLoss: true, restoreTasks: connection.restoreTasks,
+                                        audio: connection.sound)
         do {
             let session = try core.startSession(deviceId: device.id, options: options, listener: ListenerAdapter(listener))
             let transport = PhoneTransport(session.transport())
-            Log.shared.info("session over \(transport.rawValue) (\(session.serial()), \(session.tunnel()) tunnel, \(session.bitRate() / 1000) kbit/s, buffer \(session.jitterBufferMs()) ms\(connection.restoreTasks.isEmpty ? "" : ", restoring \(connection.restoreTasks.count) window(s)"))", tag: "core")
+            Log.shared.info("session over \(transport.rawValue) (\(session.serial()), \(session.tunnel()) tunnel, \(session.bitRate() / 1000) kbit/s, buffer \(session.jitterBufferMs()) ms\(connection.sound ? ", sound" : "")\(connection.restoreTasks.isEmpty ? "" : ", restoring \(connection.restoreTasks.count) window(s)"))", tag: "core")
             lock.withLock {
                 self.session = session
                 self.lastTransport = transport
@@ -381,6 +382,18 @@ private final class ListenerAdapter: SessionListener, @unchecked Sendable {
 
     func onClipboard(text: String) {
         target.onClipboard(text: text)
+    }
+
+    func onAudioConfig(codec: String, sampleRate: UInt32, channels: UInt32, config: Data) {
+        target.onAudioConfig(codec: codec, sampleRate: Int(sampleRate), channels: Int(channels), config: config)
+    }
+
+    func onAudioPacket(data: Data, ptsUs: UInt64) {
+        target.onAudioPacket(data: data, ptsUs: ptsUs)
+    }
+
+    func onAudioUnavailable(reason: String) {
+        target.onAudioUnavailable(reason: reason)
     }
 
     func onEnded(reason: String) {

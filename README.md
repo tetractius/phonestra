@@ -8,10 +8,10 @@ clipboard (text and images) drive it. Works with Samsung DeX.
 
 *Phonestra* = phone + *finestra*, Italian for "window".
 
-> **Status: preview (0.6).** The Mac app shows the phone's DeX desktop live (up to 120 fps over
-> USB), switches presets without losing windows, takes your Mac keyboard and trackpad, shares
-> the clipboard both ways (text and images), connects when you plug the phone in, lives in
-> the menu bar, and works over Wi-Fi too. It needs nothing else installed: it can fetch adb
+> **Status: preview (0.7).** The Mac app shows the phone's DeX desktop live (up to 120 fps over
+> USB), plays its sound, switches presets without losing windows, takes your Mac keyboard and
+> trackpad, shares the clipboard both ways (text and images), connects when you plug the phone
+> in, lives in the menu bar, and works over Wi-Fi too. It needs nothing else installed: it can fetch adb
 > from Google itself. Linux comes next ([roadmap](ROADMAP.md)).
 > Measurements are in [FINDINGS.md](FINDINGS.md), design choices in [DECISIONS.md](DECISIONS.md).
 
@@ -68,11 +68,13 @@ no drivers, no kernel extensions, no virtual display on the Mac.
       A paired phone connects with one click (from USB too, keeping your windows); another
       phone pairs first, with the code or QR code shown on it. Devices with an open,
       unencrypted adb port are never listed.
+  - Sound (0.7): the phone's sound plays on the Mac (its own speaker is silent meanwhile), about
+    50 ms after the picture over USB and in step over Wi-Fi. Device › Play Phone Sound on This
+    Mac turns it off.
   - Presets 1920x1200, 1920x1080, 1280x720 and 3840x2160, switched live without losing open
     windows.
   - Connects in about a second.
   - Clean disconnect: the phone's display and settings are restored, even after a crash.
-- **Measured with test scripts, not in the app yet**: audio.
 
 Details, limits and open questions: [FINDINGS.md](FINDINGS.md).
 
@@ -112,7 +114,7 @@ A `.dmg` with Developer ID signing and a Linux AppImage come later (Phase 6).
 | `docs/checklists/` | The test checklist for each phase |
 | `phase0/` | Feasibility scripts that produced FINDINGS.md ([how to run](phase0/README.md)) |
 | `phase0/spike/` | Throwaway Android spike (clipboard probe, test animation) |
-| `android/` | The phone helper (`app_process` jar) and the companion clipboard APK: sources, `build.sh`, committed builds |
+| `android/` | The phone helper (`app_process` jar) and the companion clipboard APK: sources, `build.sh`, committed builds. `tone/`: a test tool that plays generated beeps (`scripts/sound-tone.sh`; not shipped) |
 | `third_party/scrcpy/` | The scrcpy-server Phonestra ships: patch, build script, built binary, licence |
 | `assets/icon/` | App icon source (SVG) and generated `.icns` |
 | `scripts/` | `install-macos.sh` (the installer), `build-ffi.sh`, `test-linux.sh` (Linux build in a container), `dex-open.sh`, `readme-screenshot.sh` |

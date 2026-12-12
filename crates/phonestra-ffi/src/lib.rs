@@ -357,6 +357,10 @@ pub struct FfiSessionOptions {
     /// see `FfiSession.last_restore()`.
     #[uniffi(default = [])]
     pub restore_tasks: Vec<i32>,
+    /// Phase 4d: the phone's sound (Opus 48 kHz stereo) through `on_audio_config` and
+    /// `on_audio_packet`; the phone's own speaker is silent meanwhile. Default false.
+    #[uniffi(default = false)]
+    pub audio: bool,
 }
 
 /// One app window on the session's display (Phase 4 visual app switcher), front first in
@@ -549,6 +553,15 @@ pub trait SessionListener: Send + Sync {
     /// The phone's clipboard now holds an image (`mime` e.g. "image/jpeg"). Put it on
     /// NSPasteboard (stripping location metadata per the setting); don't echo it back.
     fn on_clipboard_image(&self, mime: String, data: Vec<u8>);
+    /// Phase 4d: the audio decoder's setup, before any packet. `codec` is "opus" (also "aac",
+    /// "flac", "raw"); `config` the codec's config (Opus: the 19-byte `OpusHead`). 48 kHz stereo.
+    /// Audio calls come on their own thread, concurrently with video calls.
+    fn on_audio_config(&self, codec: String, sample_rate: u32, channels: u32, config: Vec<u8>);
+    /// About 20 ms of sound; `pts_us` is on the same phone clock as video frames. None arrive
+    /// while the phone is silent.
+    fn on_audio_packet(&self, data: Vec<u8>, pts_us: u64);
+    /// No sound this session (the video goes on); `reason` is for the log.
+    fn on_audio_unavailable(&self, reason: String);
     /// Last call, exactly once. `reason`: "stopped", "disconnected", or an error text.
     fn on_ended(&self, reason: String);
 }
@@ -568,6 +581,9 @@ impl session::SessionListener for ListenerAdapter {
             SessionEvent::VideoFrame(f) => self.0.on_video_frame(f.data, f.pts_us, f.key_frame),
             SessionEvent::Clipboard(text) => self.0.on_clipboard(text),
             SessionEvent::ClipboardImage { mime, data } => self.0.on_clipboard_image(mime, data),
+            SessionEvent::AudioConfig(c) => self.0.on_audio_config(c.codec.server_arg().to_string(), c.sample_rate, c.channels, c.config),
+            SessionEvent::AudioPacket(p) => self.0.on_audio_packet(p.data, p.pts_us),
+            SessionEvent::AudioUnavailable(reason) => self.0.on_audio_unavailable(reason),
             SessionEvent::Ended(reason) => self.0.on_ended(match reason {
                 EndReason::Stopped => "stopped".to_string(),
                 EndReason::Disconnected => "disconnected".to_string(),
@@ -725,6 +741,7 @@ impl PhonestraCore {
             wifi_jitter_buffer_ms: options.wifi_jitter_buffer_ms,
             keep_windows_on_loss: options.keep_windows_on_loss,
             restore_tasks: options.restore_tasks,
+            audio: options.audio,
             ..defaults
         };
         let session = Session::start(&self.adb, &self.resources, endpoint, core_options, Arc::new(ListenerAdapter(listener)))?;
@@ -1020,6 +1037,15 @@ mod tests {
         fn on_clipboard_image(&self, mime: String, data: Vec<u8>) {
             self.0.lock().unwrap().push(format!("image {mime} {}", data.len()));
         }
+        fn on_audio_config(&self, codec: String, sample_rate: u32, channels: u32, config: Vec<u8>) {
+            self.0.lock().unwrap().push(format!("audio config {codec} {sample_rate} {channels} {}", config.len()));
+        }
+        fn on_audio_packet(&self, data: Vec<u8>, pts_us: u64) {
+            self.0.lock().unwrap().push(format!("audio {} {pts_us}", data.len()));
+        }
+        fn on_audio_unavailable(&self, reason: String) {
+            self.0.lock().unwrap().push(format!("no audio {reason}"));
+        }
         fn on_ended(&self, reason: String) {
             self.0.lock().unwrap().push(format!("ended {reason}"));
         }
@@ -1118,10 +1144,27 @@ mod tests {
         }));
         adapter.on_event(SessionEvent::VideoFrame(VideoFrame { data: vec![0, 0, 0, 1, 0x26], pts_us: 7, key_frame: true, received_us: 0 }));
         adapter.on_event(SessionEvent::ClipboardImage { mime: "image/png".into(), data: vec![0x89, b'P', b'N', b'G'] });
+        adapter.on_event(SessionEvent::AudioConfig(phonestra_core::audio::AudioConfig {
+            codec: phonestra_core::audio::AudioCodec::Opus,
+            sample_rate: 48_000,
+            channels: 2,
+            config: b"OpusHead...........".to_vec(),
+        }));
+        adapter.on_event(SessionEvent::AudioPacket(phonestra_core::audio::AudioPacket { data: vec![0xfc, 1, 2], pts_us: 9, received_us: 0 }));
+        adapter.on_event(SessionEvent::AudioUnavailable("capture failed".into()));
         adapter.on_event(SessionEvent::Ended(EndReason::Disconnected));
         assert_eq!(
             *collect.0.lock().unwrap(),
-            vec!["connected SM-S928B 6", "config H265 1920x1200 [32, 33, 34]", "frame 5 7 true", "image image/png 4", "ended disconnected"]
+            vec![
+                "connected SM-S928B 6",
+                "config H265 1920x1200 [32, 33, 34]",
+                "frame 5 7 true",
+                "image image/png 4",
+                "audio config opus 48000 2 19",
+                "audio 3 9",
+                "no audio capture failed",
+                "ended disconnected"
+            ]
         );
         assert_eq!(max_clipboard_image_bytes(), 20 * 1024 * 1024);
     }

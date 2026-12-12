@@ -52,6 +52,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
         add(menu, "Connect Automatically", #selector(AppDelegate.toggleConnectAutomatically(_:)), target)
         add(menu, "Turn Phone Screen Off While Connected", #selector(AppDelegate.toggleScreenOff(_:)), target)
+        add(menu, "Play Phone Sound on This Mac", #selector(AppDelegate.togglePlaySound(_:)), target)
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Phonestra", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
     }

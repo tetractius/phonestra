@@ -59,6 +59,8 @@ final class SessionController {
     var fileSource: FileStreamSource? { source as? FileStreamSource }
     /// The current session's bridge (debug: corrupt frames from any source).
     private(set) var bridge: ListenerBridge?
+    /// Phase 4d: the current session's sound, when Settings.playSound.
+    private var audioPlayer: AudioPlayer?
 
     // MARK: - Connect / disconnect
 
@@ -82,9 +84,13 @@ final class SessionController {
         inputOptions = options
         // Windows kept from the last session belong to its phone: reconnect to that one.
         let phone = deviceId ?? (keptWindows.isEmpty && reconnectDeadline == nil ? nil : lastDeviceId)
-        let connection = ConnectOptions(transport: transport, wifiBitRateMbps: Settings.wifiBitRateMbps, restoreTasks: keptWindows, deviceId: phone)
+        let connection = ConnectOptions(transport: transport, wifiBitRateMbps: Settings.wifiBitRateMbps, restoreTasks: keptWindows, deviceId: phone,
+                                        sound: Settings.playSound)
         if !keptWindows.isEmpty { Log.shared.info("restoring \(keptWindows.count) window(s) from the last session", tag: "session") }
-        let bridge = ListenerBridge(renderer: renderer) { [weak self] event in
+        audioPlayer?.stop()
+        let player = connection.sound ? AudioPlayer() : nil
+        audioPlayer = player
+        let bridge = ListenerBridge(renderer: renderer, audio: player) { [weak self] event in
             // Ordered hops to the main thread (a Task per event would not keep the order).
             onMainRunLoop { self?.handle(event, generation: gen) }
         }
@@ -177,6 +183,7 @@ final class SessionController {
             // The session may already have ended (onEnded overtook this completion).
             guard state == .connecting else { return }
             currentTransport = source?.transport
+            if let transport = currentTransport { audioPlayer?.setTransport(transport) }
             if let id = source?.deviceId {
                 if id != lastDeviceId { keptWindows = [] } // another phone: those windows aren't its
                 lastDeviceId = id
@@ -235,6 +242,8 @@ final class SessionController {
             input.receivedClipboard(text)
         case .clipboardImage(let image):
             input.receivedClipboardImage(image)
+        case .audioUnavailable(let reason):
+            Log.shared.warn("no sound this session: \(reason)", tag: "audio")
         case .ended(let reason):
             Log.shared.info("ended (\(reason))", tag: "session")
             guard state != .idle else { return }
@@ -306,6 +315,8 @@ final class SessionController {
         inputOptions = nil
         window.setCapturing(false)
         stopStatsTimer()
+        audioPlayer?.stop()
+        audioPlayer = nil
         renderer.clear()
         window.reset(idlePixels: Settings.preset.pixelSize)
         if stopsInFlight == 0 { flushStopWaiters() }
@@ -567,6 +578,14 @@ final class SessionController {
         return false
     }
 
+    /// Device ▸ Play Phone Sound on This Mac (D-025): saved; a running session reconnects with
+    /// it, keeping its windows (the server's audio is chosen at start).
+    func setPlaySound(_ on: Bool) {
+        Settings.playSound = on
+        Log.shared.info("play phone sound on this Mac: \(on ? "on" : "off")", tag: "session")
+        if state == .streaming, let transport = currentTransport { reconnect(over: transport) }
+    }
+
     /// Phone screen off while connected: saved; a running session follows at once.
     func setScreenOff(_ on: Bool) {
         Settings.turnScreenOff = on
@@ -684,10 +703,13 @@ final class ListenerBridge: StreamListener, @unchecked Sendable {
         case configFailed(String)
         case clipboard(String)
         case clipboardImage(ClipImage)
+        case audioUnavailable(String)
         case ended(String)
     }
 
     private let renderer: VideoRenderer
+    /// Phase 4d: the session's sound (nil: off). Audio calls come on the core's audio thread.
+    private let audio: AudioPlayer?
     private let post: (Event) -> Void
     private let corruptLock = NSLock()
     private var framesToCorrupt = 0
@@ -698,8 +720,9 @@ final class ListenerBridge: StreamListener, @unchecked Sendable {
         corruptLock.withLock { framesToCorrupt = count }
     }
 
-    init(renderer: VideoRenderer, post: @escaping (Event) -> Void) {
+    init(renderer: VideoRenderer, audio: AudioPlayer? = nil, post: @escaping (Event) -> Void) {
         self.renderer = renderer
+        self.audio = audio
         self.post = post
     }
 
@@ -717,6 +740,7 @@ final class ListenerBridge: StreamListener, @unchecked Sendable {
     }
 
     func onVideoFrame(data: Data, ptsUs: UInt64, keyFrame: Bool) {
+        audio?.noteVideo(ptsUs: ptsUs)
         let corrupt = corruptLock.withLock { () -> Bool in
             guard framesToCorrupt > 0 else { return false }
             framesToCorrupt -= 1
@@ -738,6 +762,23 @@ final class ListenerBridge: StreamListener, @unchecked Sendable {
 
     func onClipboardImage(mime: String, data: Data) {
         post(.clipboardImage(ClipImage(mime: mime, data: data)))
+    }
+
+    func onAudioConfig(codec: String, sampleRate: Int, channels: Int, config: Data) {
+        guard let audio else { return }
+        do {
+            try audio.configure(codec: codec, sampleRate: sampleRate, channels: channels, config: config)
+        } catch {
+            post(.audioUnavailable("\(error)"))
+        }
+    }
+
+    func onAudioPacket(data: Data, ptsUs: UInt64) {
+        audio?.push(packet: data, ptsUs: ptsUs)
+    }
+
+    func onAudioUnavailable(reason: String) {
+        post(.audioUnavailable(reason))
     }
 
     func onEnded(reason: String) {

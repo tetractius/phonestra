@@ -227,6 +227,10 @@ pub struct SessionOptions {
     /// (ids from [`Session::window_tasks`] or [`StopReport::kept_window_tasks`], bottom first).
     /// Runs in the background after `start` returns; [`Session::last_restore`] has the result.
     pub restore_tasks: Vec<i32>,
+    /// Phase 4d (PROTOCOL.md §9): the phone's sound, as [`SessionEvent::AudioConfig`] and
+    /// [`SessionEvent::AudioPacket`] (Opus, 128 kbit/s, 48 kHz stereo). While it streams, the
+    /// phone's own speaker is silent. Default false.
+    pub audio: bool,
 }
 
 impl SessionOptions {
@@ -273,6 +277,7 @@ impl Default for SessionOptions {
             wifi_bit_rate: None,
             wifi_jitter_buffer_ms: None,
             restore_tasks: Vec::new(),
+            audio: false,
         }
     }
 }
@@ -322,6 +327,15 @@ pub enum SessionEvent {
     /// has it, at most [`MAX_CLIPBOARD_IMAGE_BYTES`] (location metadata included: stripping it is
     /// the host's call, D-021). Delivered from the helper's thread; never after `Ended`.
     ClipboardImage { mime: String, data: Vec<u8> },
+    /// Phase 4d ([`SessionOptions::audio`]): the audio decoder's setup, before any
+    /// [`SessionEvent::AudioPacket`]. Delivered from the session's audio thread, so audio events
+    /// may arrive concurrently with video events; never after `Ended`.
+    AudioConfig(crate::audio::AudioConfig),
+    /// About 20 ms of sound. None arrive while the phone is silent (PROTOCOL.md §9.2).
+    AudioPacket(crate::audio::AudioPacket),
+    /// No sound this session (the phone couldn't capture it, or the audio stream failed); the
+    /// video goes on. The text is for the log.
+    AudioUnavailable(String),
     /// Always the last event, exactly once.
     Ended(EndReason),
 }
@@ -401,6 +415,10 @@ struct Inner {
     reader: Mutex<Option<JoinHandle<()>>>,
     drain: Mutex<Option<JoinHandle<()>>>,
     thread_ids: OnceLock<[ThreadId; 2]>,
+    /// Phase 4d: the audio socket (present with [`SessionOptions::audio`]) and its reader.
+    audio: Option<TcpStream>,
+    audio_reader: Mutex<Option<JoinHandle<()>>>,
+    audio_thread: OnceLock<ThreadId>,
     /// Holds the report once `stop` has run; locked for the whole stop.
     report: Mutex<Option<StopReport>>,
     /// Size of the latest session packet, `width << 32 | height`; 0 until the first one. Set when
@@ -576,7 +594,7 @@ impl Session {
             }
         };
         let log_tail = conn.log_tail_handle();
-        let crate::server::Connection { scid, video, control, device_name, display_id, process, tunnel, .. } = conn;
+        let crate::server::Connection { scid, video, audio, control, device_name, display_id, process, tunnel, .. } = conn;
         // Step 7's plan: the helper runs for the image clipboard (with the companion APK) and/or
         // for app info (without it).
         let helper_plan: Option<(PathBuf, Option<PathBuf>)> = if options.image_clipboard || options.app_info {
@@ -624,6 +642,9 @@ impl Session {
             reader: Mutex::new(None),
             drain: Mutex::new(None),
             thread_ids: OnceLock::new(),
+            audio,
+            audio_reader: Mutex::new(None),
+            audio_thread: OnceLock::new(),
             report: Mutex::new(None),
             video_size: AtomicU64::new(0),
             input: Mutex::new(InputState { keyboard: options.keyboard.map(Keyboard::new), mouse: Mouse::new() }),
@@ -671,6 +692,15 @@ impl Session {
             let _ = inner.thread_ids.set([reader.thread().id(), drain.thread().id()]);
             *lock(&inner.reader) = Some(reader);
             *lock(&inner.drain) = Some(drain);
+            if let Some(audio) = &inner.audio {
+                let stream = audio.try_clone()?;
+                let audio_reader = thread::Builder::new().name("phonestra-audio".into()).spawn({
+                    let inner = inner.clone();
+                    move || audio_thread(inner, stream)
+                })?;
+                let _ = inner.audio_thread.set(audio_reader.thread().id());
+                *lock(&inner.audio_reader) = Some(audio_reader);
+            }
             Ok(())
         })();
         let session = Session { inner };
@@ -1280,7 +1310,7 @@ impl Session {
     pub fn stop_with(&self, mode: StopMode) -> Result<StopReport> {
         let inner = &self.inner;
         let me = thread::current().id();
-        let on_session_thread = inner.thread_ids.get().is_some_and(|ids| ids.contains(&me)) || inner.helper_thread.get() == Some(&me);
+        let on_session_thread = inner.thread_ids.get().is_some_and(|ids| ids.contains(&me)) || inner.helper_thread.get() == Some(&me) || inner.audio_thread.get() == Some(&me);
         // Never block a session thread on a stop running elsewhere: that stop is joining it.
         let mut slot = if on_session_thread {
             match inner.report.try_lock() {
@@ -1360,6 +1390,9 @@ impl Session {
         }
         // Interrupt the sockets (C/server.c:1131-1146).
         let _ = inner.video.shutdown(Shutdown::Both);
+        if let Some(audio) = &inner.audio {
+            let _ = audio.shutdown(Shutdown::Both);
+        }
         let _ = inner.control.shutdown(Shutdown::Both);
 
         // Give the server 1 s, then kill it (C/server.c:1149-1162).
@@ -1382,7 +1415,7 @@ impl Session {
         // Usually gone already: it exits as soon as its socket closes.
         let helper_exited_cleanly = helper.map(|h| h.finish());
 
-        for handle in [&inner.reader, &inner.drain] {
+        for handle in [&inner.reader, &inner.drain, &inner.audio_reader] {
             let handle = lock(handle).take();
             if let Some(h) = handle.filter(|h| h.thread().id() != me) {
                 let _ = h.join();
@@ -1421,6 +1454,7 @@ fn connect(adb: &Adb, resources: &Resources, serial: &str, options: &SessionOpti
         vd_destroy_content: !options.keep_windows_on_loss,
         tunnel_forward: false,
         clipboard_autosync: options.clipboard_sync,
+        audio_bit_rate: options.audio.then_some(crate::audio::DEFAULT_BIT_RATE),
     };
     let mut conn = crate::server::launch(adb, resources, serial, &params, options.tunnel, options.tunnel_host.as_deref())?;
     // The codec id is the first thing on the video stream after the device name.
@@ -1436,6 +1470,9 @@ fn connect(adb: &Adb, resources: &Resources, serial: &str, options: &SessionOpti
         Err(e) => {
             let exited = matches!(conn.process.try_wait(), Ok(Some(_)));
             let _ = conn.video.shutdown(Shutdown::Both);
+            if let Some(audio) = &conn.audio {
+                let _ = audio.shutdown(Shutdown::Both);
+            }
             let _ = conn.control.shutdown(Shutdown::Both);
             if !matches!(crate::process::wait_timeout(&mut conn.process, SERVER_EXIT_WAIT), Ok(Some(_))) {
                 let _ = conn.process.kill();
@@ -1469,7 +1506,7 @@ impl Inner {
         // (control: text; helper: images) none can be, and taking the lock there would deadlock
         // if a listener stops the session from inside the event.
         let me = thread::current().id();
-        let on_event_thread = self.thread_ids.get().is_some_and(|ids| ids[1] == me) || self.helper_thread.get() == Some(&me);
+        let on_event_thread = self.thread_ids.get().is_some_and(|ids| ids[1] == me) || self.helper_thread.get() == Some(&me) || self.audio_thread.get() == Some(&me);
         let _guard = (!on_event_thread).then(|| lock(&self.event_lock));
         if !self.ended.swap(true, Ordering::SeqCst) {
             self.listener.on_event(SessionEvent::Ended(reason));
@@ -1559,6 +1596,9 @@ impl Inner {
         };
         crate::warn!("the phone stopped answering ({failed_probes} probes failed, no video for {silent_ms} ms): ending the session as disconnected");
         let _ = self.video.shutdown(Shutdown::Both);
+        if let Some(audio) = &self.audio {
+            let _ = audio.shutdown(Shutdown::Both);
+        }
         let _ = self.control.shutdown(Shutdown::Both);
     }
 
@@ -1893,6 +1933,52 @@ fn video_thread(inner: Arc<Inner>, mut demuxer: Demuxer<BufReader<TcpStream>>, j
         }
     }
     inner.emit_ended(reason);
+}
+
+/// Phase 4d: reads the audio socket (PROTOCOL.md §9) and delivers its events under the event
+/// lock, so `Ended` never overtakes one. The session's end closes the socket, which ends this
+/// thread quietly; an audio failure while the session runs only ends the sound.
+fn audio_thread(inner: Arc<Inner>, stream: TcpStream) {
+    let quiet = |inner: &Inner| inner.stopping.load(Ordering::SeqCst) || inner.ended.load(Ordering::SeqCst) || inner.lost.load(Ordering::SeqCst);
+    let emit = |event: SessionEvent| {
+        let _guard = lock(&inner.event_lock);
+        if !inner.ended.load(Ordering::SeqCst) {
+            inner.listener.on_event(event);
+        }
+    };
+    let unavailable = |why: String| {
+        crate::warn!("no sound this session: {why}");
+        emit(SessionEvent::AudioUnavailable(why));
+    };
+    let mut demuxer = match crate::audio::AudioDemuxer::new(BufReader::with_capacity(16 * 1024, stream), inner.epoch) {
+        Ok(Some(d)) => d,
+        Ok(None) => return unavailable("the phone turned sound off for this session (it could not capture it)".into()),
+        Err(e) if quiet(&inner) => return crate::debug!("audio: {e}"),
+        Err(e) => return unavailable(e.to_string()),
+    };
+    let mut packets = 0u64;
+    loop {
+        match demuxer.next() {
+            Ok(Some(crate::audio::AudioEvent::Config(c))) => {
+                crate::info!("audio config: {:?}, {} Hz, {} channels, {} config bytes", c.codec, c.sample_rate, c.channels, c.config.len());
+                emit(SessionEvent::AudioConfig(c));
+            }
+            Ok(Some(crate::audio::AudioEvent::Packet(p))) => {
+                packets += 1;
+                emit(SessionEvent::AudioPacket(p));
+            }
+            Ok(None) => break,
+            Err(e) if quiet(&inner) => {
+                crate::debug!("audio: {e}");
+                break;
+            }
+            Err(e) => {
+                unavailable(e.to_string());
+                break;
+            }
+        }
+    }
+    crate::debug!("audio stream ended after {packets} packets");
 }
 
 /// Phase 4b (D-023): keeps [`Inner::window_tasks`] fresh (every [`TRACK_INTERVAL`], sooner after

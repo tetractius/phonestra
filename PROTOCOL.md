@@ -70,7 +70,10 @@ adb -s <serial> shell CLASSPATH=/data/local/tmp/phonestra/scrcpy-server.jar \
 | `video_codec` | `h265` (fallback `h264`) | `h264` | `:31`, `:361` |
 | `video_bit_rate` | bits/s, e.g. `8000000` | `8000000` | `:36`, `:402-403` |
 | `max_fps` | float, e.g. `60` (omit = no cap) | none | `:408-409`; applied as `max-fps-to-encoder`, `S/video/SurfaceEncoder.java:331-336` |
-| `audio` | `false` (Phase 7 maybe) | `true` | `:28`, `:358` |
+| `audio` | `true` when the session plays the phone's sound (Phase 4d, §9), else `false` | `true` | `:28`, `:358` |
+| `audio_codec` | `opus` (written explicitly) | `opus` | `:32`, `:368-373`; ids `S/audio/AudioCodec.java:8-11` |
+| `audio_source` | `output` (written explicitly) | `output` | `:34`, `:382-387`; `S/audio/AudioSource.java:8` |
+| `audio_bit_rate` | `128000` (written explicitly) | `128000` | `:37`, `:405-406` |
 | `control` | `true` (needed for keep-active) | `true` | `:42`, `:422` |
 | `new_display` | `<w>x<h>/<dpi>` | none (mirror display 0) | `:524-525`, format `:642-670` |
 | `keep_active` | `true` | `false` | `:544-545`; effect `S/control/Controller.java:78`, `:251-257` |
@@ -133,7 +136,9 @@ With `flex_display=true` the `new_display` size and dpi are still the initial on
 ### 3.4 Socket order and handshake
 - Sockets are opened in the order **video, audio, control**, skipping disabled ones
   (`S/device/DesktopConnection.java:64-100`; client `C/server.c:613-707`). Phonestra Phase 1
-  has video + control (audio off).
+  has video + control (audio off); from Phase 4d, video + audio + control when the session plays
+  sound (§9). The forward tunnel's dummy byte still goes on the first socket only, video
+  (`S/device/DesktopConnection.java:66-78`).
 - Nagle is disabled on the control socket (`C/server.c:712`).
 - Once all sockets are connected, the tunnel is removed: "we don't need the adb tunnel anymore"
   (`C/server.c:716-718`).
@@ -403,3 +408,53 @@ Everything is big-endian.
 | 5 RESULT | helper → core | u8 request type, u8 ok, UTF-8 message (errors are for the log). Also sent unasked with request type 2 when a phone image over 20 MB was skipped |
 | 6 APP_INFO | core → helper | u16 icon size in px (16–512; the core asks for 96), u16 count, count × (u8 length, package name). A malformed request gets RESULT(6, ok=0) |
 | 7 APP_INFO reply | helper → core | u16 count, count × (u8 length, package, u16 length, UTF-8 label, u32 length, PNG icon), in request order. Unknown packages get an empty label and icon. Icons are drawn on a transparent square (adaptive icons keep their shape) |
+
+## 9. Audio stream (audio socket, Phase 4d)
+Phonestra plays the phone's sound on the computer: `audio=true`, `audio_codec=opus`,
+`audio_source=output`, `audio_bit_rate=128000` (§2.3). The server picks its capture and encoder in
+`S/Server.java:119-136`.
+
+### 9.1 Capture
+- `output` records Android's REMOTE_SUBMIX (`S/audio/AudioSource.java:8`) through an AudioRecord
+  (`S/audio/AudioDirectCapture.java:39-53`). While it records, **the phone's own speaker is
+  silent**: the sound goes to the computer instead (FINDINGS §5: heard on the Mac with no lag
+  noticed). It needs Android 11 or later (`S/audio/AudioDirectCapture.java:108-113`).
+- (Not used) `playback` with `audio_dup=true` keeps the sound on the phone too, through an audio
+  policy with `ROUTE_FLAG_LOOP_BACK_RENDER` (`S/audio/AudioPlaybackCapture.java:89-94`). It needs
+  Android 13 (`:130-135`).
+- Format, fixed: 48 kHz, stereo, 16-bit PCM in (`S/audio/AudioConfig.java:6-11`), read in
+  blocks of at most 1024 frames (`:16`). The client assumes stereo 48 kHz too
+  (`C/demuxer.c:261-264`).
+
+### 9.2 Stream
+- **Codec id** first: 4 bytes, big-endian (`S/device/Streamer.java:39-46`, written by the encoder's
+  output thread, `S/audio/AudioEncoder.java:118`). Opus is `0x6f707573` ("opus",
+  `S/audio/AudioCodec.java:8`; `C/demuxer.c:26`). AAC `0x00616163`, FLAC `0x666c6163`, raw
+  `0x00726177` (`S/audio/AudioCodec.java:9-11`).
+- Instead of a codec id, the server may write **`0`: audio is off for this session** (capture
+  failed or unsupported; video goes on, `S/audio/AudioEncoder.java:207-210`, `:269-271`;
+  `C/demuxer.c:199-205`). Or **`1`: configuration error** (`S/audio/AudioEncoder.java:273-275`;
+  `C/demuxer.c:207-212`). scrcpy then stops. Phonestra keeps the video and reports no sound.
+- **No session packet** on the audio stream: only video has one (`C/demuxer.c:236-259`).
+- Packets use the video packet header (§5.2): u64 pts and flags, u32 size, big-endian
+  (`S/device/Streamer.java:107-124`). The **first packet is a config packet** (flag bit 62). For
+  Opus, the server has already cut it down to the 19-byte `OpusHead` (`S/device/Streamer.java:126-167`).
+  The rest are Opus packets, about 20 ms each.
+- **pts** is the phone's CLOCK_MONOTONIC in µs: AudioRecord's timestamp
+  (`S/audio/AudioRecordReader.java:38-41`), or its estimate (`:42-52`), kept increasing
+  (`:54-61`). Android's own Opus encoder rewrites pts as "now − packet duration"
+  (`S/audio/AudioEncoder.java:134-150`, `:222-226`), monotonic too. Video pts come from the
+  display's frame timestamps on the same clock, so audio and video pts can be compared directly.
+- **Silence**: the Opus encoder produces **no packets** while nothing plays ("hard silences",
+  `S/audio/AudioEncoder.java:222-224`). A gap in the stream is normal, not a loss.
+- An audio I/O error on the phone ends the whole server, so the session ends like a video loss
+  (`S/audio/AudioEncoder.java:164-169`; `S/Server.java:48-65`). A capture failure doesn't
+  (`S/audio/AudioEncoder.java:162-163`).
+
+### 9.3 Playback (scrcpy's client, for reference)
+- Decodes with FFmpeg and plays through SDL with a target buffer of **50 ms** (120 ms for FLAC,
+  `C/cli.c:3088-3099`) and a 10 ms output buffer (`C/options.c:72`).
+- Clock drift between the phone and the computer is absorbed by resampling a little faster or
+  slower to hold the target (`C/audio_regulator.c:35-60`). It waits for the target before playing (`:77-79`) and inserts silence on underflow (`:105`).
+- No lip sync: audio plays as soon as its buffer allows; video is shown on arrival.
+

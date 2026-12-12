@@ -9,19 +9,19 @@ use std::time::Instant;
 use crate::{Error, Result};
 
 /// Packet header size (`C/demuxer.c:12`, `S/device/Streamer.java:26`).
-const PACKET_HEADER_SIZE: usize = 12;
+pub(crate) const PACKET_HEADER_SIZE: usize = 12;
 /// Session packet flag: top bit of byte 0 (`S/device/Streamer.java:17`, `C/demuxer.c:121-124`).
-const PACKET_FLAG_SESSION: u64 = 1 << 63;
+pub(crate) const PACKET_FLAG_SESSION: u64 = 1 << 63;
 /// `S/device/Streamer.java:18`, `C/demuxer.c:14`.
-const PACKET_FLAG_CONFIG: u64 = 1 << 62;
+pub(crate) const PACKET_FLAG_CONFIG: u64 = 1 << 62;
 /// `S/device/Streamer.java:19`, `C/demuxer.c:15`.
 const PACKET_FLAG_KEY_FRAME: u64 = 1 << 61;
 /// `C/demuxer.c:17`.
-const PACKET_PTS_MASK: u64 = PACKET_FLAG_KEY_FRAME - 1;
+pub(crate) const PACKET_PTS_MASK: u64 = PACKET_FLAG_KEY_FRAME - 1;
 /// Codec id 0: stream explicitly disabled by the device (`S/device/Streamer.java:57-66`, `C/demuxer.c:200-205`).
-const CODEC_ID_DISABLED: u32 = 0;
+pub(crate) const CODEC_ID_DISABLED: u32 = 0;
 /// Codec id 1: configuration error, the session must stop (`S/device/Streamer.java:57-66`, `C/demuxer.c:208-212`).
-const CODEC_ID_ERROR: u32 = 1;
+pub(crate) const CODEC_ID_ERROR: u32 = 1;
 /// Sanity limit for one packet (ours, not scrcpy's): a 4K key frame is a few MB at most, so a
 /// larger length means the stream is out of sync.
 const MAX_PACKET_SIZE: u32 = 64 << 20;
@@ -229,7 +229,7 @@ impl<R: Read> Demuxer<R> {
 }
 
 /// Read until `buf` is full or the stream ends; returns the number of bytes read.
-fn read_full<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<usize> {
+pub(crate) fn read_full<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<usize> {
     let mut filled = 0;
     while filled < buf.len() {
         match reader.read(&mut buf[filled..]) {

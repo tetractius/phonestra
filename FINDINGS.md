@@ -553,3 +553,38 @@ hiccups (intervals more than twice the median), stalls (> 200 ms) and pacer re-a
 - `phonestra phones` (CLI) on this network: 0.34 s, one phone. The neighbour's open adb port
   was advertised at the time and left out.
 
+## 17. Phase 4d measurements (sound; 2026-12-12)
+The test sound was generated beeps (`scripts/sound-tone.sh`: 200 ms at 660 or 880 Hz,
+-20 dBFS, every second). The phone's own speaker was silent throughout (`audio_source=output`).
+
+**The stream** (`phonestra stream --audio`, USB, 16 s)
+- Opus, 48 kHz stereo, a 19-byte `OpusHead` config, then about 50 packets/s (780 in 15.5 s).
+  They decode to 960 frames (20 ms) each; the first is 840.
+- **The stream never paused**: with nothing playing, before and after the beeps, packets kept
+  coming (0 gaps > 100 ms). The "no packets on silence" case (PROTOCOL.md §9.2) didn't happen on
+  this phone. The average was 21 kbit/s, since Opus spends little on silence.
+- **Sound and picture arrive together.** For the same phone moment (both pts are on the phone's
+  monotonic clock), audio was delivered 2.6 ms *earlier* than video (median; 7.8 ms later
+  min-to-min). Its delivery jitter was 0.8 ms (p90-p10).
+
+**In the app** (dev build, whole-app CPU 2.0–3.2 % with video and sound; the Mac's output
+latency was 12 ms)
+
+| Link, buffer | Time | Dropouts | Sound after picture | Buffer average |
+|---|---|---|---|---|
+| USB, 50 ms | 38 s | 0 | +50 to +70 ms | 57–62 ms |
+| USB, 30 ms | 35 s | 0 | +22 to +47 ms | 33–35 ms |
+| USB, 30 ms (again) | 30 s | 5 (2 ms each) | +21 to +42 ms | 29–33 ms |
+| USB, 40 ms, adaptive | 100 s | 3 (1–5 ms); raised to 50, then 60 ms | +42 to +64 ms | 43–63 ms |
+| Wi-Fi, 50 ms | 40 s | 15 in the first 5 s, then 3 (2–9 ms) | -16 to +11 ms | 48–70 ms |
+| Wi-Fi, 80 ms, adaptive | 53 s | 0 | -4 to 0 ms | 97–101 ms |
+
+- So: **50 ms on USB, 80 ms on Wi-Fi**, raised by 10 ms after a dropout (D-025). On Wi-Fi the
+  video's 50 ms jitter buffer puts the picture back in step with the sound.
+- Clock drift needed no correction within 100 s. The 0.5 % speed-up and slow-down are
+  unit-tested at ±0.3 % drift.
+- The first sound plays about 0.5 s after the session starts: the audio config arrives about
+  190 ms after it, then the output starts about 290 ms later. The backlog from that wait is
+  dropped, not played late.
+- Turning Device › Play Phone Sound on This Mac off or on reconnects in about 2 s.
+

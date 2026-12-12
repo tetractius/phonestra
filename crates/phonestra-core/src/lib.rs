@@ -31,6 +31,7 @@
 //! and never call back into the session from inside `on_event`.
 
 pub mod adb;
+pub mod audio;
 pub mod control;
 pub mod device;
 pub mod error;

@@ -12,6 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::adb::Adb;
+use crate::audio::AudioCodec;
 use crate::preset::Preset;
 use crate::resources::{DEVICE_SERVER_PATH, Resources, SERVER_SHA256, SERVER_VERSION};
 use crate::video::VideoCodec;
@@ -60,13 +61,17 @@ pub struct ServerParams {
     /// Server `clipboard_autosync` (PROTOCOL.md §6.3): the phone's clipboard changes arrive as
     /// CLIPBOARD device messages. Always written explicitly (the server's default is `true`).
     pub clipboard_autosync: bool,
+    /// Phase 4d (PROTOCOL.md §9): the phone's sound as Opus at this bit rate, on a third socket.
+    /// `None`: `audio=false`.
+    pub audio_bit_rate: Option<u32>,
 }
 
 impl ServerParams {
     /// The full argument vector after `adb`:
     /// `-s <serial> shell CLASSPATH=<DEVICE_SERVER_PATH> app_process / com.genymobile.scrcpy.Server 5.0.1 k=v …`.
-    /// Always sets: `scid`, `log_level=info`, `video_codec`, `video_bit_rate`, `audio=false`,
-    /// `control=true`, `new_display`, `keep_active`, `clipboard_autosync`; and `max_fps`,
+    /// Always sets: `scid`, `log_level=info`, `video_codec`, `video_bit_rate`, `audio` (with
+    /// `audio_codec`, `audio_source` and `audio_bit_rate` when on), `control=true`, `new_display`,
+    /// `keep_active`, `clipboard_autosync`; and `max_fps`,
     /// `tunnel_forward=true`, `vd_destroy_content=false` only when they differ from the default.
     pub fn adb_args(&self, serial: &str) -> Vec<String> {
         // C/server.c:218-253: adb -s SERIAL shell CLASSPATH=… app_process / CLASS VERSION
@@ -89,7 +94,16 @@ impl ServerParams {
         if let Some(fps) = self.max_fps {
             args.push(format!("max_fps={fps}")); // :408-409 (Java parseFloat)
         }
-        args.push("audio=false".into()); // :358, default true (:28)
+        match self.audio_bit_rate {
+            // Written explicitly though they are the server's defaults (PROTOCOL.md §2.3, §9).
+            Some(rate) => {
+                args.push("audio=true".into()); // :358, default true (:28)
+                args.push(format!("audio_codec={}", AudioCodec::Opus.server_arg())); // :368-373, default opus (:32)
+                args.push("audio_source=output".into()); // :382-387, default output (:34)
+                args.push(format!("audio_bit_rate={rate}")); // :405-406, default 128000 (:37)
+            }
+            None => args.push("audio=false".into()), // :358, default true (:28)
+        }
         args.push("control=true".into()); // :422
         if self.tunnel_forward {
             args.push("tunnel_forward=true".into()); // :414-415, default false
@@ -128,6 +142,8 @@ pub struct Connection {
     /// The session id the server runs with (socket names, PROTOCOL.md §3.1; the helper's, §8).
     pub scid: u32,
     pub video: TcpStream,
+    /// Phase 4d: present when [`ServerParams::audio_bit_rate`] is set.
+    pub audio: Option<TcpStream>,
     pub control: TcpStream,
     /// From the device meta (PROTOCOL.md §3.4), e.g. "SM-S928B".
     pub device_name: String,
@@ -350,18 +366,22 @@ pub fn launch(adb: &Adb, resources: &Resources, serial: &str, params: &ServerPar
         }
     };
 
-    // Sockets in the order video, control (S/device/DesktopConnection.java:64-100).
-    let (mut video, control) = match (&listener, port) {
+    // Sockets in the order video, audio, control (S/device/DesktopConnection.java:64-100). The
+    // forward tunnel's dummy byte comes on the first one only, video (:66-78).
+    let with_audio = params.audio_bit_rate.is_some();
+    let (mut video, audio, control) = match (&listener, port) {
         (Some(l), _) => {
             let video = accept(l, deadline, &mut undo, &exited)?;
+            let audio = if with_audio { Some(accept(l, deadline, &mut undo, &exited)?) } else { None };
             let control = accept(l, deadline, &mut undo, &exited)?;
-            (video, control)
+            (video, audio, control)
         }
         (None, Some(port)) => {
             let addr = resolve(tunnel_host.unwrap_or("127.0.0.1"), port)?;
             let video = connect_forward(addr, deadline, &mut undo, &exited)?;
+            let audio = if with_audio { Some(TcpStream::connect_timeout(&addr, remaining(deadline)?)?) } else { None };
             let control = TcpStream::connect_timeout(&addr, remaining(deadline)?)?;
-            (video, control)
+            (video, audio, control)
         }
         (None, None) => unreachable!("a tunnel is open"),
     };
@@ -394,7 +414,7 @@ pub fn launch(adb: &Adb, resources: &Resources, serial: &str, params: &ServerPar
 
     let process = undo.child.take().expect("child is running");
     drop(undo);
-    Ok(Connection { scid: params.scid, video, control, device_name, display_id, process, tunnel, output })
+    Ok(Connection { scid: params.scid, video, audio, control, device_name, display_id, process, tunnel, output })
 }
 
 /// `adb reverse` on the first port of [`PORT_RANGE`] that we can listen on
@@ -544,6 +564,7 @@ mod tests {
             vd_destroy_content: true,
             tunnel_forward: false,
             clipboard_autosync: false,
+            audio_bit_rate: None,
         }
     }
 
@@ -586,6 +607,7 @@ mod tests {
             vd_destroy_content: false,
             tunnel_forward: true,
             clipboard_autosync: true,
+            audio_bit_rate: None,
         };
         let args = p.adb_args("1.2.3.4:5555");
         assert_eq!(
@@ -606,7 +628,12 @@ mod tests {
                 "clipboard_autosync=true",
             ]
         );
-        assert_eq!(ServerParams { max_fps: Some(29.97), ..p }.adb_args("x")[12], "max_fps=29.97");
+        assert_eq!(ServerParams { max_fps: Some(29.97), ..p.clone() }.adb_args("x")[12], "max_fps=29.97");
+        // Phase 4d: sound (PROTOCOL.md §9).
+        let args = ServerParams { audio_bit_rate: Some(128_000), ..p }.adb_args("x");
+        let at = args.iter().position(|a| a == "audio=true").expect("audio on");
+        assert_eq!(args[at..at + 4], ["audio=true", "audio_codec=opus", "audio_source=output", "audio_bit_rate=128000"]);
+        assert!(!args.iter().any(|a| a == "audio=false"));
     }
 
     #[test]

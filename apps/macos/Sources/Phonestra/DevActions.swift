@@ -81,6 +81,8 @@ enum DevActions {
         case "phones": app.showWifiPhones(nil)
         case "phonesConnectFirst": PhonesWindowController.pressFirstRow()
         case "downloadAdb": app.devDownloadAdb()
+        // D-025: Device ▸ Play Phone Sound on This Mac.
+        case "togglePlaySound": app.togglePlaySound(nil)
         case let rate where rate.hasPrefix("wifiBitRate"):
             if let mbps = Int(rate.dropFirst("wifiBitRate".count)) {
                 let item = NSMenuItem()

@@ -30,6 +30,7 @@
 //!     --keyboard-at <sec>:uk|us            # change the phone layout mid-session (set_keyboard_config)
 //!   Phase 4 (D-022):
 //!     --screen-off                         # turn the phone's screen off after the first frame
+//!     --audio                              # the phone's sound (Opus); prints a summary with the audio/video timing
 //!     --screen-off-at <sec>:on|off         # set_screen_off mid-session (repeatable)
 //!     --push-at <sec>:<file>               # copy <file> to the phone's Download folder (repeatable)
 //!     --app-info                           # start the phone helper for app labels/icons
@@ -103,7 +104,7 @@ const USAGE: &str = "usage: phonestra-cli [-v] <info|devices|watch|stream|repair
                   --clipboard-at <sec>:<text> (all repeatable)
                   --image-clipboard --save-images <dir> --set-image-at <sec>:<file> (repeatable)
                   --keyboard-at <sec>:uk|us (repeatable)
-                  --screen-off --screen-off-at <sec>:on|off --push-at <sec>:<file>
+                  --screen-off --screen-off-at <sec>:on|off --audio --push-at <sec>:<file>
                   --app-info --windows-at <sec> --activate-at <sec>:<n> --show-startup-mirror
                   --transport auto|usb|wifi --reconnect --keep-windows --close-windows-on-loss
                   --restore-tasks <id,…> --restore-at <sec>:<id,…> --tasks-at <sec> --stats --stats-from <sec>
@@ -683,6 +684,7 @@ impl StreamArgs {
                     a.actions.push((at, Action::SetImage(PathBuf::from(file))));
                 }
                 "--screen-off" => a.options.screen_off = true,
+                "--audio" => a.options.audio = true,
                 "--screen-off-at" => {
                     let v = value()?;
                     let (at, state) = timed(flag, &v, "on|off")?;
@@ -789,6 +791,10 @@ struct Stats {
     last_frame: Option<Instant>,
     /// `--drop-at`: when the drop was caused.
     drop_at: Option<Instant>,
+    /// Phase 4d `--audio`: per packet (µs since `Printer::started`, pts µs, bytes).
+    audio: Vec<(u64, u64, usize)>,
+    audio_config: Option<String>,
+    audio_unavailable: Option<String>,
     /// When the current session's `Session::start` was called, until its first frame is
     /// delivered (then printed and cleared).
     session_started: Option<Instant>,
@@ -897,6 +903,21 @@ impl SessionListener for Printer {
                     }
                     None => println!("phone clipboard image at t={t:.1}s: {mime}, {} bytes", data.len()),
                 }
+            }
+            SessionEvent::AudioConfig(c) => {
+                let line = format!("{:?} {} Hz, {} channels, config {} B", c.codec, c.sample_rate, c.channels, c.config.len());
+                println!("audio config: t={:.1}s {line}", self.started.elapsed().as_secs_f64());
+                stats.audio_config = Some(line);
+            }
+            SessionEvent::AudioPacket(a) => {
+                if stats.audio.len() < STATS_MAX_FRAMES * 2 {
+                    let delivered = self.started.elapsed().as_micros() as u64;
+                    stats.audio.push((delivered, a.pts_us, a.data.len()));
+                }
+            }
+            SessionEvent::AudioUnavailable(why) => {
+                println!("no sound: {why}");
+                stats.audio_unavailable = Some(why);
             }
             SessionEvent::Clipboard(text) => {
                 // A test client: the text is shown (shortened) so phone tests can check it.
@@ -1116,6 +1137,9 @@ fn stream(args: StreamArgs) -> Result<bool> {
             None => String::new(),
         }
     );
+    if args.options.audio {
+        print_audio_stats(&stats);
+    }
     if args.stats {
         // Frame times count from `printer.started`; the timeline from the first session's start.
         let from_us = (begin.map_or(0.0, |b| b.duration_since(printer.started).as_secs_f64()) + args.stats_from) * 1e6;
@@ -1187,6 +1211,51 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 /// the delay beyond the steadiest path. A frame more than one 60 Hz period (16.7 ms) behind is
 /// "late": on screen it would show as a stutter (the analogue of Phase 0's "skipped" count).
 /// Arrival = when the demuxer read it (network + encoder); delivery = after the jitter buffer.
+/// Phase 4d `--audio`: packets, bit rate, silences, and how much later than video (for the same
+/// pts) audio is delivered. Both pts are the phone's CLOCK_MONOTONIC (PROTOCOL.md §9.2), so
+/// `delivered − pts` differs between the streams only by their pipeline latencies.
+fn print_audio_stats(stats: &Stats) {
+    let a = &stats.audio;
+    if a.len() < 2 {
+        println!("audio: {} packet(s){}", a.len(), stats.audio_unavailable.as_ref().map(|w| format!(" ({w})")).unwrap_or_default());
+        return;
+    }
+    let span_s = (a[a.len() - 1].0 - a[0].0) as f64 / 1e6;
+    let bytes: usize = a.iter().map(|p| p.2).sum();
+    let mut steps: Vec<u64> = a.windows(2).map(|w| w[1].1.saturating_sub(w[0].1)).collect();
+    let gaps = steps.iter().filter(|&&d| d > 100_000).count();
+    steps.sort_unstable();
+    let median = |v: &[i64]| -> f64 {
+        let mut v = v.to_vec();
+        v.sort_unstable();
+        v[v.len() / 2] as f64 / 1000.0
+    };
+    println!(
+        "audio: {}; {} packets in {span_s:.1} s, {:.0} kbit/s avg, pts step median {:.1} ms, {gaps} silence gap(s) > 100 ms",
+        stats.audio_config.as_deref().unwrap_or("no config"),
+        a.len(),
+        bytes as f64 * 8.0 / 1000.0 / (a.len() as f64 * steps[steps.len() / 2] as f64 / 1e6).max(0.001),
+        steps[steps.len() / 2] as f64 / 1000.0,
+    );
+    let audio_lag: Vec<i64> = a.iter().map(|p| p.0 as i64 - p.1 as i64).collect();
+    let video_lag: Vec<i64> = stats.frames.iter().map(|f| f.0 as i64 - f.1 as i64).collect();
+    if video_lag.is_empty() {
+        return;
+    }
+    let (am, vm) = (median(&audio_lag), median(&video_lag));
+    let (amin, vmin) = (*audio_lag.iter().min().unwrap() as f64 / 1000.0, *video_lag.iter().min().unwrap() as f64 / 1000.0);
+    println!(
+        "audio vs video (delivered − pts, same phone clock): audio arrives {:.1} ms later than video (median; min-to-min {:.1} ms); spread: audio p90−p10 {:.1} ms",
+        am - vm,
+        amin - vmin,
+        {
+            let mut v = audio_lag.clone();
+            v.sort_unstable();
+            (v[v.len() * 9 / 10] - v[v.len() / 10]) as f64 / 1000.0
+        }
+    );
+}
+
 fn print_frame_stats(frames: &[(u64, u64, u64)], fps_samples: &[u64]) {
     if frames.len() < 10 {
         println!("stats: too few frames ({})", frames.len());

@@ -204,6 +204,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         session.setScreenOff(!Settings.turnScreenOff)
     }
 
+    @objc func togglePlaySound(_ sender: Any?) {
+        session.setPlaySound(!Settings.playSound)
+    }
+
     @objc func toggleCaptureSystemShortcuts(_ sender: Any?) {
         // On but not permitted (the title says "Allow Phonestra in Accessibility"): the click
         // means "take me there", not "turn it off".
@@ -333,6 +337,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         case #selector(toggleScreenOff(_:)):
             item.state = Settings.turnScreenOff ? .on : .off
             return true
+        case #selector(togglePlaySound(_:)):
+            item.state = Settings.playSound ? .on : .off
+            return session.state != .stopping && session.state != .connecting
         case #selector(toggleCaptureSystemShortcuts(_:)):
             item.state = Settings.captureSystemShortcuts ? .on : .off
             item.title = "Capture System Shortcuts (⌘Tab, ⌘Space, ⌃Arrows)"

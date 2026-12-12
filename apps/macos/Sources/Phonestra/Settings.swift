@@ -28,11 +28,19 @@ enum Settings {
     private static let turnScreenOffKey = "turnPhoneScreenOff"
     private static let captureSystemShortcutsKey = "captureSystemShortcuts"
     private static let askedForAccessibilityKey = "askedForAccessibility"
+    private static let playSoundKey = "playSound"
 
     /// Connect when a phone is plugged in (Phase 4, D-022). Default on.
     static var connectAutomatically: Bool {
         get { UserDefaults.standard.object(forKey: connectAutomaticallyKey) as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: connectAutomaticallyKey) }
+    }
+
+    /// Phase 4d (D-025): play the phone's sound on this Mac (its speaker is silent meanwhile).
+    /// Default on.
+    static var playSound: Bool {
+        get { UserDefaults.standard.object(forKey: playSoundKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: playSoundKey) }
     }
 
     /// The phone's own screen off while connected (plan, Phase 4). Default on.

@@ -37,6 +37,7 @@ enum MainMenu {
         device.addItem(.separator())
         device.addItem(withTitle: "Connect Automatically", action: #selector(AppDelegate.toggleConnectAutomatically(_:)), keyEquivalent: "").target = target
         device.addItem(withTitle: "Turn Phone Screen Off While Connected", action: #selector(AppDelegate.toggleScreenOff(_:)), keyEquivalent: "").target = target
+        device.addItem(withTitle: "Play Phone Sound on This Mac", action: #selector(AppDelegate.togglePlaySound(_:)), keyEquivalent: "").target = target
 
         let presets = submenu(in: main, title: "Preset")
         for (index, preset) in Preset.builtin.enumerated() {
