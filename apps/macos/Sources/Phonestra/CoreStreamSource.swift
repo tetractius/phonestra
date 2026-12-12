@@ -47,7 +47,8 @@ final class CoreStreamSource: StreamSource, @unchecked Sendable {
             throw StreamError.deviceNotFound(message: devices.isEmpty ? "No phone is connected." : "No phone is ready (\(devices.map(\.model).joined(separator: ", "))).")
         }
         let options = FfiSessionOptions(preset: FfiPreset(preset), codec: .h265, bitRate: 8_000_000, maxFps: 0, jitterBufferMs: 0,
-                                        keyboard: FfiKeyboardConfig(input.keyboard), clipboardSync: input.clipboardSync)
+                                        keyboard: FfiKeyboardConfig(input.keyboard), clipboardSync: input.clipboardSync,
+                                        imageClipboard: input.imageClipboard)
         do {
             let session = try core.startSession(deviceId: device.id, options: options, listener: ListenerAdapter(listener))
             lock.withLock { self.session = session }
@@ -90,6 +91,12 @@ final class CoreStreamSource: StreamSource, @unchecked Sendable {
 
     func setClipboard(_ text: String) {
         send("clipboard") { try $0.setClipboard(text: text) }
+    }
+
+    /// On the input queue like keys: the core returns once the phone has the image (≤ 2 s), so a
+    /// ⌘V queued right after pastes it (D-021).
+    func setClipboardImage(_ image: ClipImage) {
+        send("clipboard image") { try $0.setClipboardImage(mime: image.mime, data: image.data) }
     }
 
     func setKeyboardConfig(_ config: KeyboardConfig) {
@@ -136,6 +143,10 @@ private final class ListenerAdapter: SessionListener, @unchecked Sendable {
 
     func onVideoFrame(data: Data, ptsUs: UInt64, keyFrame: Bool) {
         target.onVideoFrame(data: data, ptsUs: ptsUs, keyFrame: keyFrame)
+    }
+
+    func onClipboardImage(mime: String, data: Data) {
+        target.onClipboardImage(mime: mime, data: data)
     }
 
     func onClipboard(text: String) {

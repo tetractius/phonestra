@@ -31,6 +31,8 @@ pub enum Error {
     Timeout(&'static str),
     /// Invalid input from the caller, e.g. a preset string that does not parse.
     InvalidArgument(String),
+    /// The phone helper or the companion APK (image clipboard, D-021) failed or isn't running.
+    Helper(String),
     Io(io::Error),
 }
 
@@ -110,6 +112,7 @@ impl fmt::Display for Error {
                 "Timed out waiting for {step}. Check that the phone is unlocked and still connected."
             ),
             Error::InvalidArgument(what) => write!(f, "Invalid argument: {what}"),
+            Error::Helper(what) => write!(f, "Image clipboard: {what}"),
             Error::Io(e) => write!(f, "I/O error: {e}"),
         }
     }

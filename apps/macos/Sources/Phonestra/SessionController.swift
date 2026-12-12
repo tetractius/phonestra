@@ -187,6 +187,8 @@ final class SessionController {
             Log.shared.error("config rejected: \(message)", tag: "video")
         case .clipboard(let text):
             input.receivedClipboard(text)
+        case .clipboardImage(let image):
+            input.receivedClipboardImage(image)
         case .ended(let reason):
             Log.shared.info("ended (\(reason))", tag: "session")
             guard state != .idle else { return }
@@ -309,6 +311,7 @@ final class ListenerBridge: StreamListener, @unchecked Sendable {
         case config(VideoCodec, Int, Int)
         case configFailed(String)
         case clipboard(String)
+        case clipboardImage(ClipImage)
         case ended(String)
     }
 
@@ -359,6 +362,10 @@ final class ListenerBridge: StreamListener, @unchecked Sendable {
 
     func onClipboard(text: String) {
         post(.clipboard(text))
+    }
+
+    func onClipboardImage(mime: String, data: Data) {
+        post(.clipboardImage(ClipImage(mime: mime, data: data)))
     }
 
     func onEnded(reason: String) {

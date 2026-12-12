@@ -9,6 +9,7 @@ final class InputForwarder: VideoInputHandler {
     /// Set while streaming; input arriving at other times is dropped.
     private var source: StreamSource?
     private var clipboardSyncOn = false
+    private var imagesOn = false
     private let clipboard = ClipboardSync(pasteboard: NSPasteboard.general)
     private var clipboardTimer: Timer?
     static let clipboardPollInterval: TimeInterval = 0.25
@@ -32,7 +33,7 @@ final class InputForwarder: VideoInputHandler {
     func sessionOptions() -> InputOptions {
         updateKeyboardType(KeyboardShape.lastUsedKeyboardType, apply: false)
         keyboardConfig.phoneLayout = Settings.phoneLayout
-        return InputOptions(keyboard: keyboardConfig, clipboardSync: true)
+        return InputOptions(keyboard: keyboardConfig, clipboardSync: true, imageClipboard: Settings.imageClipboard)
     }
 
     /// The session streams: start forwarding (and polling the pasteboard).
@@ -44,6 +45,7 @@ final class InputForwarder: VideoInputHandler {
         // The layout was changed in the menu while connecting.
         if options.keyboard != keyboardConfig { applyKeyboardConfig() }
         clipboardSyncOn = options.clipboardSync
+        imagesOn = options.imageClipboard
         guard clipboardSyncOn else { return }
         clipboard.begin()
         clipboardTimer = scheduleOnMain(after: Self.clipboardPollInterval, repeats: true) { [weak self] _ in
@@ -63,6 +65,18 @@ final class InputForwarder: VideoInputHandler {
         guard keyboardConfig.phoneLayout != layout else { return }
         keyboardConfig.phoneLayout = layout
         applyKeyboardConfig()
+    }
+
+    /// The phone's clipboard now holds an image.
+    func receivedClipboardImage(_ image: ClipImage) {
+        guard source != nil, clipboardSyncOn, imagesOn else { return }
+        clipboard.received(image: image, stripLocation: Settings.stripImageLocation)
+        Log.shared.info("clipboard ← phone (\(image.mime), \(image.data.count) bytes\(Settings.stripImageLocation ? ", location removed if present" : ""))", tag: "input")
+    }
+
+    /// Clipboard ▸ Share Images changed while connected.
+    func setImagesEnabled(_ on: Bool) {
+        imagesOn = on && clipboardSyncOn
     }
 
     /// The phone's clipboard changed.
@@ -86,9 +100,12 @@ final class InputForwarder: VideoInputHandler {
     func inputKey(_ event: KeyEvent, keyboardType: Int) {
         guard let source else { return }
         updateKeyboardType(keyboardType, apply: true)
-        if clipboardSyncOn, KeyEventMapping.isPaste(event), let text = clipboard.pollBeforePaste() {
-            // Before the key: the core holds the phone's paste until the SET_CLIPBOARD is ACKed.
-            sendClipboard(text, to: source, reason: "before paste")
+        if clipboardSyncOn, KeyEventMapping.isPaste(event) {
+            // Before the key, on the same ordered queue: text goes in order with the key on the
+            // control socket; an image blocks the queue until the phone has it (D-021).
+            if let change = clipboard.pollBeforePaste(images: imagesOn) {
+                send(change, to: source, reason: "before paste")
+            }
         }
         count("key")
         source.key(event)
@@ -125,8 +142,19 @@ final class InputForwarder: VideoInputHandler {
     }
 
     private func pollClipboard() {
-        guard let source, clipboardSyncOn, let text = clipboard.poll() else { return }
-        sendClipboard(text, to: source, reason: "pasteboard changed")
+        guard let source, clipboardSyncOn, let change = clipboard.pollChange(images: imagesOn) else { return }
+        send(change, to: source, reason: "pasteboard changed")
+    }
+
+    private func send(_ change: ClipContent, to source: StreamSource, reason: String) {
+        switch change {
+        case .text(let text):
+            sendClipboard(text, to: source, reason: reason)
+        case .image(let image):
+            count("clipboard")
+            Log.shared.info("clipboard → phone (\(image.mime), \(image.data.count) bytes, \(reason))", tag: "input")
+            source.setClipboardImage(image)
+        }
     }
 
     private func sendClipboard(_ text: String, to source: StreamSource, reason: String) {

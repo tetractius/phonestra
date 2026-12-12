@@ -25,11 +25,42 @@ pub fn device_server_cache_path() -> String {
     format!("{DEVICE_DIR}/cache/scrcpy-server-{}.jar", &SERVER_SHA256[..16])
 }
 
+// ---- Phase 3: the phone helper and the companion APK (D-021, PROTOCOL.md §8) ---------------------
+// Built by android/build.sh; the values come from manifest.toml [phone_helper] (unit-tested).
+
+/// The helper's version string: passed on its command line, it exits if it isn't its own.
+pub const HELPER_VERSION: &str = "1";
+/// SHA-256 of `android/out/phonestra-helper.jar` (`[phone_helper] helper_sha256`).
+pub const HELPER_SHA256: &str = "8873cf3c032c79863cae35a066fc115b67941efb4a5fd84a03df95f4804ac706";
+/// SHA-256 of `android/out/phonestra-clipboard.apk` (`[phone_helper] apk_sha256`).
+pub const APK_SHA256: &str = "2463a540ccdb913bf1b11ea9019033535df126c125bbdf9d233dbfe408c1bdb3";
+/// The companion APK's package and versionCode (`[phone_helper] apk_package`, `apk_version_code`).
+pub const APK_PACKAGE: &str = "io.filtri.phonestra.clipboard";
+pub const APK_VERSION_CODE: u64 = 1;
+/// Where the helper runs from on the device (PROTOCOL.md §8). Unlike the server it does not delete
+/// itself, but it is still refreshed from [`device_helper_cache_path`] before each start, like the
+/// server: a copy left by another Phonestra version is then never used by mistake.
+pub const DEVICE_HELPER_PATH: &str = "/data/local/tmp/phonestra/helper.jar";
+/// File names in the app bundle (`<bundle_dir>/…`).
+pub const HELPER_FILE_NAME: &str = "phonestra-helper.jar";
+pub const APK_FILE_NAME: &str = "phonestra-clipboard.apk";
+
+/// Device-side cached copy of the helper, named after its checksum (see [`device_server_cache_path`]).
+pub fn device_helper_cache_path() -> String {
+    format!("{DEVICE_DIR}/cache/phonestra-helper-{}.jar", &HELPER_SHA256[..16])
+}
+
 /// Files the core needs, resolved to absolute paths.
 #[derive(Debug, Clone)]
 pub struct Resources {
     pub adb: PathBuf,
     pub server: PathBuf,
+    /// Phase 3 (D-021): the helper jar and the companion APK, located like the server
+    /// (`$PHONESTRA_HELPER` / `$PHONESTRA_APK`, `<bundle_dir>/phonestra-helper.jar` /
+    /// `<bundle_dir>/phonestra-clipboard.apk`, in development the committed copies under
+    /// `android/`) and checked against manifest.toml's SHA-256s. `None` when absent.
+    pub helper: Option<PathBuf>,
+    pub apk: Option<PathBuf>,
 }
 
 /// How to find [`Resources`].
@@ -47,6 +78,8 @@ impl ResourceLocator {
     }
 
     /// Find adb and the server, then verify the server's SHA-256 against [`SERVER_SHA256`].
+    /// Also looks for the Phase 3 helper jar and APK ([`ResourceLocator::locate_helper`]); those
+    /// are optional, so a missing or damaged one is a warning and `None`, not an error.
     ///
     /// adb, first match wins:
     /// 1. `$PHONESTRA_ADB`
@@ -73,8 +106,53 @@ impl ResourceLocator {
         if actual != SERVER_SHA256 {
             return Err(Error::ServerChecksum { path: server, expected: SERVER_SHA256.to_string(), actual });
         }
-        crate::debug!("resources: adb={} server={}", adb.display(), server.display());
-        Ok(Resources { adb, server })
+        let (helper, apk) = self.locate_helper();
+        crate::debug!(
+            "resources: adb={} server={} helper={} apk={}",
+            adb.display(),
+            server.display(),
+            helper.as_deref().map_or("-".into(), |p| p.display().to_string()),
+            apk.as_deref().map_or("-".into(), |p| p.display().to_string())
+        );
+        Ok(Resources { adb, server, helper, apk })
+    }
+
+    /// The helper jar and the companion APK (D-021), each checked against its SHA-256
+    /// ([`HELPER_SHA256`], [`APK_SHA256`]). First match wins:
+    /// 1. `$PHONESTRA_HELPER` / `$PHONESTRA_APK`
+    /// 2. `<bundle_dir>/phonestra-helper.jar` / `<bundle_dir>/phonestra-clipboard.apk`
+    /// 3. development only: `android/out/…` relative to this crate's source, if it exists
+    ///
+    /// `None` (with a warning) when a file is missing or its checksum differs: the session then
+    /// runs without the image clipboard.
+    pub fn locate_helper(&self) -> (Option<PathBuf>, Option<PathBuf>) {
+        let find = |var: &str, name: &str, expected: &str| -> Option<PathBuf> {
+            let mut candidates = Vec::new();
+            if let Some(p) = env_path(var) {
+                candidates.push(p);
+            }
+            if let Some(dir) = &self.bundle_dir {
+                candidates.push(dir.join(name));
+            }
+            candidates.push(dev_android_path(name));
+            let Some(found) = candidates.iter().find(|p| p.is_file()) else {
+                crate::debug!("{name} not found (searched {candidates:?}); no image clipboard");
+                return None;
+            };
+            let found = found.canonicalize().unwrap_or_else(|_| found.clone());
+            match sha256_file(&found) {
+                Ok(actual) if actual == expected => Some(found),
+                Ok(actual) => {
+                    crate::warn!("{} is not the build this core expects (SHA-256 {actual}, expected {expected}); no image clipboard", found.display());
+                    None
+                }
+                Err(e) => {
+                    crate::warn!("could not read {}: {e}; no image clipboard", found.display());
+                    None
+                }
+            }
+        };
+        (find("PHONESTRA_HELPER", HELPER_FILE_NAME, HELPER_SHA256), find("PHONESTRA_APK", APK_FILE_NAME, APK_SHA256))
     }
 
     /// The adb half of [`ResourceLocator::locate`] (same search order).
@@ -163,6 +241,11 @@ fn dev_server_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/scrcpy/scrcpy-server-v5.0.1-pr7055")
 }
 
+/// Development copies of the helper and the APK (D-021): `android/out/<name>`.
+fn dev_android_path(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../android/out").join(name)
+}
+
 /// SHA-256 of a file, lower-case hex (computed in-crate).
 pub fn sha256_file(path: &Path) -> Result<String> {
     Ok(crate::sha256::file_hex_digest(path)?)
@@ -243,6 +326,41 @@ mod tests {
     #[test]
     fn device_paths_agree() {
         assert_eq!(DEVICE_SERVER_PATH, format!("{DEVICE_DIR}/scrcpy-server.jar"));
+        assert_eq!(DEVICE_HELPER_PATH, format!("{DEVICE_DIR}/helper.jar"));
+        assert_eq!(device_helper_cache_path(), format!("{DEVICE_DIR}/cache/phonestra-helper-{}.jar", &HELPER_SHA256[..16]));
+    }
+
+    #[test]
+    fn phone_helper_constants_match_manifest() {
+        assert_eq!(HELPER_VERSION, manifest_value("phone_helper", "helper_version"));
+        assert_eq!(crate::helper::PROTOCOL_VERSION.to_string(), manifest_value("phone_helper", "protocol_version"));
+        assert_eq!(HELPER_SHA256, manifest_value("phone_helper", "helper_sha256"));
+        assert_eq!(APK_SHA256, manifest_value("phone_helper", "apk_sha256"));
+        assert_eq!(APK_PACKAGE, manifest_value("phone_helper", "apk_package"));
+        assert_eq!(APK_VERSION_CODE.to_string(), manifest_value("phone_helper", "apk_version_code"));
+        assert_eq!(dev_android_path(HELPER_FILE_NAME), Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(manifest_value("phone_helper", "helper")));
+        assert_eq!(dev_android_path(APK_FILE_NAME), Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(manifest_value("phone_helper", "apk")));
+    }
+
+    #[test]
+    fn helper_constants_match_the_java_source() {
+        let main = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../android/helper/src/io/filtri/phonestra/helper/Main.java")).unwrap();
+        assert!(main.contains(&format!("String VERSION = \"{HELPER_VERSION}\";")));
+        assert!(main.contains(&format!("int PROTOCOL_VERSION = {};", crate::helper::PROTOCOL_VERSION)));
+    }
+
+    #[test]
+    fn dev_helper_and_apk_found_and_verified() {
+        // Only the development copies (an env override would be checked against the same SHA-256s).
+        let (helper, apk) = ResourceLocator::default().locate_helper();
+        assert_eq!(sha256_file(&dev_android_path(HELPER_FILE_NAME)).unwrap(), HELPER_SHA256);
+        assert_eq!(sha256_file(&dev_android_path(APK_FILE_NAME)).unwrap(), APK_SHA256);
+        if std::env::var_os("PHONESTRA_HELPER").is_none() {
+            assert!(helper.unwrap().ends_with("android/out/phonestra-helper.jar"));
+        }
+        if std::env::var_os("PHONESTRA_APK").is_none() {
+            assert!(apk.unwrap().ends_with("android/out/phonestra-clipboard.apk"));
+        }
     }
 
     #[test]

@@ -164,6 +164,10 @@ pub struct FfiSessionOptions {
     pub keyboard: FfiKeyboardConfig,
     /// Server clipboard autosync, both directions (PROTOCOL.md §6.3).
     pub clipboard_sync: bool,
+    /// Phase 3 (D-021): images both ways (companion APK + helper, set up in the background about
+    /// a second after `start_session` returns). The helper also sets the phone-side layout of
+    /// "Phonestra Keyboard" to `keyboard.phone_layout`.
+    pub image_clipboard: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -290,6 +294,13 @@ pub fn default_keyboard_config() -> FfiKeyboardConfig {
     FfiKeyboardConfig { shape: FfiKeyboardShape::Ansi, phone_layout: FfiPhoneLayout::EnglishUk, command: m(d.command), control: m(d.control), option: m(d.option) }
 }
 
+/// The largest clipboard image that crosses either way (20 MB, D-021). Larger Mac images are
+/// refused by `FfiSession.set_clipboard_image`; larger phone images are not sent.
+#[uniffi::export]
+pub fn max_clipboard_image_bytes() -> u64 {
+    session::MAX_CLIPBOARD_IMAGE_BYTES as u64
+}
+
 /// The name of the UHID keyboard as the phone lists it ("Phonestra Keyboard"), for the app's
 /// "choose English (UK) for …" hint.
 #[uniffi::export]
@@ -307,6 +318,9 @@ pub trait SessionListener: Send + Sync {
     fn on_video_frame(&self, data: Vec<u8>, pts_us: u64, key_frame: bool);
     /// The phone's clipboard text changed (put it on NSPasteboard; don't echo it back).
     fn on_clipboard(&self, text: String);
+    /// The phone's clipboard now holds an image (`mime` e.g. "image/jpeg"). Put it on
+    /// NSPasteboard (stripping location metadata per the setting); don't echo it back.
+    fn on_clipboard_image(&self, mime: String, data: Vec<u8>);
     /// Last call, exactly once. `reason`: "stopped", "disconnected", or an error text.
     fn on_ended(&self, reason: String);
 }
@@ -325,6 +339,7 @@ impl session::SessionListener for ListenerAdapter {
             }
             SessionEvent::VideoFrame(f) => self.0.on_video_frame(f.data, f.pts_us, f.key_frame),
             SessionEvent::Clipboard(text) => self.0.on_clipboard(text),
+            SessionEvent::ClipboardImage { mime, data } => self.0.on_clipboard_image(mime, data),
             SessionEvent::Ended(reason) => self.0.on_ended(match reason {
                 EndReason::Stopped => "stopped".to_string(),
                 EndReason::Disconnected => "disconnected".to_string(),
@@ -397,9 +412,17 @@ impl PhonestraCore {
         Ok(Arc::new(PhonestraCore { resources, adb, state_dir }))
     }
 
-    /// Paths actually used, for the About box and logs: "adb=…; server=…".
+    /// Paths actually used, for the About box and logs: "adb=…; server=…; helper=…; apk=…"
+    /// (helper and apk are "none" when missing: no image clipboard).
     pub fn resources_description(&self) -> String {
-        format!("adb={}; server={}", self.resources.adb.display(), self.resources.server.display())
+        let opt = |p: &Option<PathBuf>| p.as_ref().map_or("none".to_string(), |p| p.display().to_string());
+        format!(
+            "adb={}; server={}; helper={}; apk={}",
+            self.resources.adb.display(),
+            self.resources.server.display(),
+            opt(&self.resources.helper),
+            opt(&self.resources.apk)
+        )
     }
 
     pub fn devices(&self) -> Result<Vec<FfiDevice>, FfiError> {
@@ -424,6 +447,7 @@ impl PhonestraCore {
             state_dir: Some(self.state_dir.clone()),
             keyboard: Some(options.keyboard.into()),
             clipboard_sync: options.clipboard_sync,
+            image_clipboard: options.image_clipboard,
             ..defaults
         };
         let session = Session::start(&self.adb, &self.resources, endpoint, core_options, Arc::new(ListenerAdapter(listener)))?;
@@ -452,8 +476,8 @@ impl FfiSession {
     // thread; the app calls them from the main thread as events arrive. Mouse calls before the
     // first `on_video_config` are ignored.
 
-    /// One key event. Blocks for at most 500 ms, and only for ⌘V while a `set_clipboard` is
-    /// still unacknowledged by the phone (so the phone pastes the new text).
+    /// One key event. Doesn't block: a `set_clipboard` written before it is applied first,
+    /// because the server handles control messages in order (D-020).
     pub fn key(&self, event: FfiKeyEvent) -> Result<(), FfiError> {
         Ok(self.session.key(&event.into())?)
     }
@@ -471,6 +495,16 @@ impl FfiSession {
     pub fn scroll(&self, x: f32, y: f32, dx: f32, dy: f32) -> Result<(), FfiError> {
         Ok(self.session.scroll(x, y, dx, dy)?)
     }
+    /// The Mac pasteboard now holds an image (and no text): PNG bytes preferred (`mime`
+    /// "image/png"; jpeg, gif, webp, bmp, heic, heif, tiff and avif also work). **Blocks** until
+    /// the phone has it: the transfer, then up to 2 s for the helper's answer (else an error).
+    /// Images travel on another socket than keys, so call it on the same serial queue *before*
+    /// forwarding ⌘V. Skipped (Ok) when it is the image the phone just sent (`on_clipboard_image`)
+    /// or the one last set. Errors when `image_clipboard` is off, the helper isn't up yet, or the
+    /// image is over `max_clipboard_image_bytes()`.
+    pub fn set_clipboard_image(&self, mime: String, data: Vec<u8>) -> Result<(), FfiError> {
+        Ok(self.session.set_clipboard_image(&mime, &data)?)
+    }
     /// The Mac pasteboard's text changed. Skipped when it is the text the phone just sent
     /// (`on_clipboard`) or the text last set. Call it before forwarding ⌘V if the pasteboard
     /// changed since the last poll.
@@ -487,7 +521,8 @@ impl FfiSession {
     pub fn request_key_frame(&self) -> Result<(), FfiError> {
         Ok(self.session.request_key_frame()?)
     }
-    /// Blocks up to ~3 s (server exit, settings restore, display check).
+    /// Blocks up to ~3 s (server exit, settings restore, display check); longer only if the
+    /// companion APK is being installed at that moment (first session on a phone, ~5 s).
     pub fn stop(&self) {
         // Idempotent: the core caches the report; errors are logged by the core.
         if let Err(e) = self.session.stop() {
@@ -529,6 +564,9 @@ mod tests {
         }
         fn on_clipboard(&self, text: String) {
             self.0.lock().unwrap().push(format!("clipboard {text}"));
+        }
+        fn on_clipboard_image(&self, mime: String, data: Vec<u8>) {
+            self.0.lock().unwrap().push(format!("image {mime} {}", data.len()));
         }
         fn on_ended(&self, reason: String) {
             self.0.lock().unwrap().push(format!("ended {reason}"));
@@ -581,10 +619,12 @@ mod tests {
             raw: vec![],
         }));
         adapter.on_event(SessionEvent::VideoFrame(VideoFrame { data: vec![0, 0, 0, 1, 0x26], pts_us: 7, key_frame: true, received_us: 0 }));
+        adapter.on_event(SessionEvent::ClipboardImage { mime: "image/png".into(), data: vec![0x89, b'P', b'N', b'G'] });
         adapter.on_event(SessionEvent::Ended(EndReason::Disconnected));
         assert_eq!(
             *collect.0.lock().unwrap(),
-            vec!["connected SM-S928B 6", "config H265 1920x1200 [32, 33, 34]", "frame 5 7 true", "ended disconnected"]
+            vec!["connected SM-S928B 6", "config H265 1920x1200 [32, 33, 34]", "frame 5 7 true", "image image/png 4", "ended disconnected"]
         );
+        assert_eq!(max_clipboard_image_bytes(), 20 * 1024 * 1024);
     }
 }

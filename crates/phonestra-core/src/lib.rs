@@ -43,6 +43,7 @@ pub mod server;
 pub mod session;
 pub mod video;
 
+mod helper;
 mod process;
 mod sha256;
 

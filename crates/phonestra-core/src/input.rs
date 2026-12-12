@@ -44,6 +44,18 @@ pub enum PhoneLayout {
     EnglishUs,
 }
 
+impl PhoneLayout {
+    /// Android's descriptor for this layout, as `IInputManager.getKeyboardLayouts()` lists it on
+    /// the phone (Phase 3; the system's InputDevices package, same names as AOSP). The phone
+    /// helper sets it for "Phonestra Keyboard" (SET_KEYBOARD_LAYOUT, PROTOCOL.md §8; D-020).
+    pub fn android_descriptor(self) -> &'static str {
+        match self {
+            PhoneLayout::EnglishUk => "com.android.inputdevices/com.android.inputdevices.InputDeviceReceiver/keyboard_layout_english_uk",
+            PhoneLayout::EnglishUs => "com.android.inputdevices/com.android.inputdevices.InputDeviceReceiver/keyboard_layout_english_us",
+        }
+    }
+}
+
 /// What a host modifier key becomes on the phone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PhoneModifier {

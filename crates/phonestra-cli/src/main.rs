@@ -23,6 +23,11 @@
 //!     --key-at <sec>:<combo>               # e.g. cmd+v, ctrl+a, return, shift+left
 //!     --click-at <sec>:<x>,<y>             # left click, position normalised to the video (0..1)
 //!     --clipboard-at <sec>:<text>          # set the phone's clipboard (SET_CLIPBOARD)
+//!   Phase 3 (D-021):
+//!     --image-clipboard                    # companion APK + phone helper; prints phone clipboard images
+//!     --save-images <dir>                  # also write them to <dir>/phone-<n>.<ext>
+//!     --set-image-at <sec>:<file>          # send <file> as the computer's clipboard image (repeatable)
+//!     --keyboard-at <sec>:uk|us            # change the phone layout mid-session (set_keyboard_config)
 //! phonestra-cli [-v] repair                # restore settings left by a crashed session
 //! ```
 //! `stream` prints one line per second (`t=3s fps=60 kbps=4210 size=1920x1200`), each config
@@ -59,7 +64,9 @@ const USAGE: &str = "usage: phonestra-cli [-v] <info|devices|stream|repair> [opt
                   --switch <sec>:<w>x<h>/<dpi> (repeatable) --no-desktop-mode --no-wake
                   --keyboard uk|us --clipboard-sync
                   --type-at <sec>:<text> --key-at <sec>:<combo> --click-at <sec>:<x>,<y>
-                  --clipboard-at <sec>:<text> (all repeatable)";
+                  --clipboard-at <sec>:<text> (all repeatable)
+                  --image-clipboard --save-images <dir> --set-image-at <sec>:<file> (repeatable)
+                  --keyboard-at <sec>:uk|us (repeatable)";
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -152,6 +159,14 @@ fn info() -> Result<bool> {
     let res = locator.locate()?;
     println!("server:  {} (sha256 {}, verified)", res.server.display(), resources::SERVER_SHA256);
     println!("device:  {}", resources::DEVICE_SERVER_PATH);
+    match &res.helper {
+        Some(p) => println!("helper:  {} (version {}, sha256 {}, verified)", p.display(), resources::HELPER_VERSION, resources::HELPER_SHA256),
+        None => println!("helper:  not found (no image clipboard)"),
+    }
+    match &res.apk {
+        Some(p) => println!("apk:     {} ({} versionCode {}, sha256 {}, verified)", p.display(), resources::APK_PACKAGE, resources::APK_VERSION_CODE, resources::APK_SHA256),
+        None => println!("apk:     not found (no image clipboard)"),
+    }
     match state_dir() {
         Some(dir) => {
             let pending = session::pending_repairs(&dir)?;
@@ -213,6 +228,10 @@ enum Action {
     Key(String),
     Click(f32, f32),
     Clipboard(String),
+    /// Send this file as the computer's clipboard image.
+    SetImage(PathBuf),
+    /// `set_keyboard_config` with this phone layout.
+    Layout(PhoneLayout),
 }
 
 struct StreamArgs {
@@ -223,6 +242,8 @@ struct StreamArgs {
     /// Sorted by time (stable: same-time actions keep their command-line order).
     actions: Vec<(f64, Action)>,
     launch: Option<String>,
+    /// Write received phone clipboard images here.
+    save_images: Option<PathBuf>,
 }
 
 /// `<sec>:<rest>`; the rest may contain ':'.
@@ -233,7 +254,7 @@ fn timed<'a>(flag: &str, v: &'a str, expected: &str) -> Result<(f64, &'a str)> {
 
 impl StreamArgs {
     fn parse(args: &[String]) -> Result<StreamArgs> {
-        let mut a = StreamArgs { device: None, options: SessionOptions::default(), seconds: 10.0, out: None, actions: Vec::new(), launch: None };
+        let mut a = StreamArgs { device: None, options: SessionOptions::default(), seconds: 10.0, out: None, actions: Vec::new(), launch: None, save_images: None };
         let mut it = args.iter();
         while let Some(flag) = it.next() {
             let mut value = || it.next().cloned().ok_or_else(|| Error::InvalidArgument(format!("{flag} needs a value")));
@@ -270,12 +291,13 @@ impl StreamArgs {
                     a.actions.push((at, Action::Switch(Preset::parse(preset)?)));
                 }
                 "--keyboard" => {
-                    let phone_layout = match value()?.as_str() {
-                        "uk" => PhoneLayout::EnglishUk,
-                        "us" => PhoneLayout::EnglishUs,
-                        other => return Err(Error::InvalidArgument(format!("unknown phone layout \"{other}\" (uk or us)"))),
-                    };
+                    let phone_layout = phone_layout(&value()?)?;
                     a.options.keyboard = Some(KeyboardConfig { phone_layout, ..KeyboardConfig::default_for(Platform::MacOs) });
+                }
+                "--keyboard-at" => {
+                    let v = value()?;
+                    let (at, layout) = timed(flag, &v, "uk|us")?;
+                    a.actions.push((at, Action::Layout(phone_layout(layout)?)));
                 }
                 "--clipboard-sync" => a.options.clipboard_sync = true,
                 "--type-at" => {
@@ -305,6 +327,13 @@ impl StreamArgs {
                     let (at, text) = timed(flag, &v, "<text>")?;
                     a.actions.push((at, Action::Clipboard(text.to_string())));
                 }
+                "--image-clipboard" => a.options.image_clipboard = true,
+                "--save-images" => a.save_images = Some(PathBuf::from(value()?)),
+                "--set-image-at" => {
+                    let v = value()?;
+                    let (at, file) = timed(flag, &v, "<file>")?;
+                    a.actions.push((at, Action::SetImage(PathBuf::from(file))));
+                }
                 "--launch" => a.launch = Some(value()?),
                 "--no-desktop-mode" => a.options.desktop_mode = false,
                 "--no-wake" => a.options.wake = false,
@@ -312,12 +341,23 @@ impl StreamArgs {
             }
         }
         a.actions.sort_by(|x, y| x.0.total_cmp(&y.0));
-        if a.actions.iter().any(|(_, act)| matches!(act, Action::Type(_) | Action::Key(_))) && a.options.keyboard.is_none() {
-            return Err(Error::InvalidArgument("--type-at and --key-at need --keyboard uk|us".into()));
+        if a.actions.iter().any(|(_, act)| matches!(act, Action::Type(_) | Action::Key(_) | Action::Layout(_))) && a.options.keyboard.is_none() {
+            return Err(Error::InvalidArgument("--type-at, --key-at and --keyboard-at need --keyboard uk|us".into()));
+        }
+        if (a.save_images.is_some() || a.actions.iter().any(|(_, act)| matches!(act, Action::SetImage(_)))) && !a.options.image_clipboard {
+            return Err(Error::InvalidArgument("--set-image-at and --save-images need --image-clipboard".into()));
         }
         a.options.nal_format = NalFormat::AnnexB;
         a.options.state_dir = state_dir();
         Ok(a)
+    }
+}
+
+fn phone_layout(v: &str) -> Result<PhoneLayout> {
+    match v {
+        "uk" => Ok(PhoneLayout::EnglishUk),
+        "us" => Ok(PhoneLayout::EnglishUs),
+        other => Err(Error::InvalidArgument(format!("unknown phone layout \"{other}\" (uk or us)"))),
     }
 }
 
@@ -356,6 +396,7 @@ struct Stats {
     ended: Option<EndReason>,
     write_error: Option<String>,
     written: u64,
+    images: u32,
 }
 
 struct Printer {
@@ -363,6 +404,7 @@ struct Printer {
     wake: Condvar,
     out: Mutex<Option<BufWriter<File>>>,
     started: Instant,
+    save_images: Option<PathBuf>,
 }
 
 impl Printer {
@@ -423,6 +465,20 @@ impl SessionListener for Printer {
                 stats.total_bytes += f.data.len() as u64;
                 self.write(&f.data, &mut stats);
             }
+            SessionEvent::ClipboardImage { mime, data } => {
+                stats.images += 1;
+                let t = self.started.elapsed().as_secs_f64();
+                match &self.save_images {
+                    Some(dir) => {
+                        let path = dir.join(format!("phone-{}.{}", stats.images, image_extension(&mime)));
+                        match std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&path, &data)) {
+                            Ok(()) => println!("phone clipboard image at t={t:.1}s: {mime}, {} bytes -> {}", data.len(), path.display()),
+                            Err(e) => eprintln!("warning: could not save the phone clipboard image to {}: {e}", path.display()),
+                        }
+                    }
+                    None => println!("phone clipboard image at t={t:.1}s: {mime}, {} bytes", data.len()),
+                }
+            }
             SessionEvent::Clipboard(text) => {
                 // A test client: the text is shown (shortened) so phone tests can check it.
                 let shown: String = text.chars().take(80).collect();
@@ -450,7 +506,13 @@ fn stream(args: StreamArgs) -> Result<bool> {
         }
         None => None,
     };
-    let printer = Arc::new(Printer { stats: Mutex::new(Stats::default()), wake: Condvar::new(), out: Mutex::new(out), started: Instant::now() });
+    let printer = Arc::new(Printer {
+        stats: Mutex::new(Stats::default()),
+        wake: Condvar::new(),
+        out: Mutex::new(out),
+        started: Instant::now(),
+        save_images: args.save_images.clone(),
+    });
     println!(
         "starting on {} via {} {} (preset {}, {:?}, {} bps)",
         endpoint.serial,
@@ -555,7 +617,8 @@ fn stream(args: StreamArgs) -> Result<bool> {
         && stats.ended == Some(EndReason::Stopped)
         && stats.write_error.is_none()
         && report.settings_restored
-        && report.display_removed == Some(true);
+        && report.display_removed == Some(true)
+        && report.helper_exited_cleanly != Some(false);
     Ok(clean)
 }
 
@@ -601,6 +664,17 @@ fn run_action(session: &Session, action: &Action, begin: Instant, has_video: boo
             println!("set clipboard at t={t:.1}s: {} chars", text.chars().count());
             session.set_clipboard(text)
         }
+        Action::SetImage(path) => std::fs::read(path).map_err(Error::from).and_then(|data| {
+            let mime = image_mime(&data, path);
+            let started = Instant::now();
+            session.set_clipboard_image(mime, &data)?;
+            println!("set clipboard image at t={t:.1}s: {mime}, {} bytes from {} (on the phone after {} ms)", data.len(), path.display(), started.elapsed().as_millis());
+            Ok(())
+        }),
+        Action::Layout(layout) => {
+            println!("keyboard layout at t={t:.1}s: {layout:?}");
+            session.set_keyboard_config(KeyboardConfig { phone_layout: *layout, ..KeyboardConfig::default_for(Platform::MacOs) })
+        }
     };
     if let Err(e) = result {
         eprintln!("warning: {action:?} failed: {e}");
@@ -635,9 +709,46 @@ fn has_desk(dump: &str, header: &str) -> bool {
 
 fn print_report(r: &StopReport) {
     println!(
-        "stop report: server_exited_cleanly={} display_removed={:?} settings_restored={}",
-        r.server_exited_cleanly, r.display_removed, r.settings_restored
+        "stop report: server_exited_cleanly={} display_removed={:?} settings_restored={} helper_exited_cleanly={:?}",
+        r.server_exited_cleanly, r.display_removed, r.settings_restored, r.helper_exited_cleanly
     );
+}
+
+/// The image type from the file's first bytes, else its extension (default PNG).
+fn image_mime(data: &[u8], path: &std::path::Path) -> &'static str {
+    let sniffed = if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if data.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if data.starts_with(b"GIF8") {
+        Some("image/gif")
+    } else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if data.starts_with(b"BM") {
+        Some("image/bmp")
+    } else if data.starts_with(b"II*\0") || data.starts_with(b"MM\0*") {
+        Some("image/tiff")
+    } else {
+        None
+    };
+    sniffed.unwrap_or_else(|| match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("heic") => "image/heic",
+        Some("heif") => "image/heif",
+        Some("avif") => "image/avif",
+        _ => "image/png",
+    })
+}
+
+/// File extension for a received image type.
+fn image_extension(mime: &str) -> &str {
+    match mime {
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/svg+xml" => "svg",
+        m => m.strip_prefix("image/").filter(|e| !e.is_empty() && e.bytes().all(|b| b.is_ascii_alphanumeric())).unwrap_or("bin"),
+    }
 }
 
 #[cfg(test)]
@@ -700,6 +811,34 @@ mod tests {
         assert!(args(&["--keyboard", "uk", "--type-at", "1:∞"]).is_err(), "not on a Mac U.S. layout");
         assert!(args(&["--keyboard", "uk", "--key-at", "1:hyper+x"]).is_err());
         assert!(args(&["--click-at", "1:0.5"]).is_err());
+    }
+
+    #[test]
+    fn parses_phase3_options() {
+        let a = args(&["--image-clipboard", "--save-images", "build/p3/in", "--set-image-at", "3:build/p3/a:b.png", "--set-image-at", "1:x.jpg"]).unwrap();
+        assert!(a.options.image_clipboard);
+        assert_eq!(a.save_images, Some(PathBuf::from("build/p3/in")));
+        assert_eq!(a.actions, vec![(1.0, Action::SetImage("x.jpg".into())), (3.0, Action::SetImage("build/p3/a:b.png".into()))]);
+        assert!(args(&["--set-image-at", "1:x.png"]).is_err(), "needs --image-clipboard");
+        assert!(args(&["--save-images", "d"]).is_err(), "needs --image-clipboard");
+        assert!(!args(&[]).unwrap().options.image_clipboard);
+        let a = args(&["--keyboard", "uk", "--keyboard-at", "4:us"]).unwrap();
+        assert_eq!(a.actions, vec![(4.0, Action::Layout(PhoneLayout::EnglishUs))]);
+        assert!(args(&["--keyboard-at", "4:us"]).is_err(), "needs --keyboard");
+        assert!(args(&["--keyboard", "uk", "--keyboard-at", "4:fr"]).is_err());
+    }
+
+    #[test]
+    fn image_types() {
+        let p = std::path::Path::new;
+        assert_eq!(image_mime(b"\x89PNG\r\n\x1a\nrest", p("a.jpg")), "image/png", "content wins over the name");
+        assert_eq!(image_mime(&[0xff, 0xd8, 0xff, 0xe0], p("a")), "image/jpeg");
+        assert_eq!(image_mime(b"RIFF\0\0\0\0WEBPVP8 ", p("a")), "image/webp");
+        assert_eq!(image_mime(b"????", p("a.HEIC")), "image/heic");
+        assert_eq!(image_mime(b"????", p("a")), "image/png");
+        assert_eq!(image_extension("image/jpeg"), "jpg");
+        assert_eq!(image_extension("image/png"), "png");
+        assert_eq!(image_extension("image/../x"), "bin");
     }
 
     #[test]

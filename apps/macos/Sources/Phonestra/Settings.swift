@@ -6,6 +6,20 @@ enum Settings {
     private static let presetKey = "preset"
     private static let phoneLayoutKey = "phoneLayout"
     private static let scrollScaleKey = "scrollScale"
+    private static let imageClipboardKey = "imageClipboard"
+    private static let stripImageLocationKey = "stripImageLocation"
+
+    /// Clipboard ▸ Share Images (Phase 3, D-021). Default on.
+    static var imageClipboard: Bool {
+        get { UserDefaults.standard.object(forKey: imageClipboardKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: imageClipboardKey) }
+    }
+
+    /// Clipboard ▸ Remove Location from Phone Photos. Default on: Gallery copies carry GPS.
+    static var stripImageLocation: Bool {
+        get { UserDefaults.standard.object(forKey: stripImageLocationKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: stripImageLocationKey) }
+    }
 
     /// The selected preset, stored as "1920x1200/200"; unknown values fall back to the default.
     static var preset: Preset {

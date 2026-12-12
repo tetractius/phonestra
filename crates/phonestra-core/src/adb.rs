@@ -135,6 +135,18 @@ impl Adb {
         Ok(())
     }
 
+    /// `adb -s <serial> forward tcp:0 localabstract:<socket>`: adb picks a free local port and
+    /// prints it (the phone helper's tunnel, PROTOCOL.md §8).
+    pub fn forward_any_port(&self, serial: &str, socket_name: &str) -> Result<u16> {
+        let remote = format!("localabstract:{socket_name}");
+        let out = self.run(&["-s", serial, "forward", "tcp:0", &remote], DEFAULT_TIMEOUT)?;
+        out.stdout
+            .split_whitespace()
+            .last()
+            .and_then(|p| p.parse().ok())
+            .ok_or_else(|| Error::AdbCommand { args: vec!["forward".into(), "tcp:0".into(), remote], status: out.status, stderr: format!("no port in {:?}", out.stdout) })
+    }
+
     pub fn forward_remove(&self, serial: &str, port: u16) -> Result<()> {
         // C/adb/adb.c:273-286: forward --remove tcp:PORT
         let local = format!("tcp:{port}");

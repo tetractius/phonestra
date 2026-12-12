@@ -1,6 +1,7 @@
 import AppKit
 import Carbon.HIToolbox
 import PhonestraKit
+import ImageIO
 import XCTest
 
 final class PointerMappingTests: XCTestCase {
@@ -263,12 +264,20 @@ final class ClipboardSyncTests: XCTestCase {
     final class FakePasteboard: PasteboardAccess {
         var changeCount = 10
         var text: String?
+        var image: ClipImage?
         var writes = 0
 
         /// Another app (or the user) copies.
         func copy(_ text: String?) {
             changeCount += 1
             self.text = text
+            image = nil
+        }
+
+        func copy(image: ClipImage) {
+            changeCount += 1
+            text = nil
+            self.image = image
         }
 
         func write(_ text: String) -> Int {
@@ -276,6 +285,72 @@ final class ClipboardSyncTests: XCTestCase {
             copy(text)
             return changeCount
         }
+
+        func write(image: ClipImage) -> Int {
+            writes += 1
+            copy(image: image)
+            return changeCount
+        }
+    }
+
+    func testImagesAreSentOnlyWhenEnabledAndNotEchoed() {
+        let board = FakePasteboard()
+        let sync = ClipboardSync(pasteboard: board)
+        sync.begin()
+        let shot = ClipImage(mime: "image/png", data: Data([1, 2, 3]))
+        board.copy(image: shot)
+        XCTAssertNil(sync.pollChange(images: false), "images off: an image change sends nothing")
+        board.copy(image: shot)
+        XCTAssertEqual(sync.pollChange(images: true), .image(shot))
+        XCTAssertNil(sync.pollChange(images: true))
+        board.copy(image: shot) // re-copied: the phone has it already
+        XCTAssertNil(sync.pollChange(images: true))
+        // From the phone: written, not echoed, and text still works afterwards.
+        let photo = ClipImage(mime: "image/jpeg", data: Data([9, 9]))
+        sync.received(image: photo, stripLocation: false)
+        XCTAssertEqual(board.image, photo)
+        XCTAssertNil(sync.pollChange(images: true), "our own write is not sent back")
+        board.copy("text again")
+        XCTAssertEqual(sync.pollChange(images: true), .text("text again"))
+    }
+
+    func testFirstPasteOfASessionSendsAnImageCopiedBeforeConnecting() {
+        let board = FakePasteboard()
+        let shot = ClipImage(mime: "image/png", data: Data([4, 5]))
+        board.copy(image: shot)
+        let sync = ClipboardSync(pasteboard: board)
+        sync.begin()
+        XCTAssertNil(sync.pollChange(images: true))
+        XCTAssertEqual(sync.pollBeforePaste(images: true), .image(shot))
+        XCTAssertNil(sync.pollBeforePaste(images: true), "once")
+        sync.begin()
+        XCTAssertNil(sync.pollBeforePaste(images: false), "images off: no text either, so nothing")
+    }
+
+    func testLocationIsStrippedLosslessly() throws {
+        // An 8×8 JPEG with a GPS dictionary, as phone photos have.
+        let ctx = CGContext(data: nil, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 0,
+                            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+        ctx.setFillColor(CGColor(red: 1, green: 0.5, blue: 0, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: 8, height: 8))
+        let out = NSMutableData()
+        let dest = try XCTUnwrap(CGImageDestinationCreateWithData(out, "public.jpeg" as CFString, 1, nil))
+        let gps: [CFString: Any] = [kCGImagePropertyGPSLatitude: 51.5, kCGImagePropertyGPSLatitudeRef: "N",
+                                    kCGImagePropertyGPSLongitude: 0.12, kCGImagePropertyGPSLongitudeRef: "W"]
+        CGImageDestinationAddImage(dest, ctx.makeImage()!, [kCGImagePropertyGPSDictionary: gps] as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+        let photo = ClipImage(mime: "image/jpeg", data: out as Data)
+        func hasGPS(_ image: ClipImage) -> Bool {
+            let src = CGImageSourceCreateWithData(image.data as CFData, nil)!
+            let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] ?? [:]
+            return props[kCGImagePropertyGPSDictionary] != nil
+        }
+        XCTAssertTrue(hasGPS(photo))
+        let clean = photo.strippingLocation()
+        XCTAssertFalse(hasGPS(clean))
+        XCTAssertEqual(clean.mime, "image/jpeg")
+        XCTAssertNotNil(NSBitmapImageRep(data: clean.data), "still a valid image")
+        XCTAssertEqual(clean.strippingLocation(), clean, "nothing to strip: unchanged")
     }
 
     func testMacChangesAreSentOnce() {

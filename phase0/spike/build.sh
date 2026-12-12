@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Builds the Phase 0 spike artefacts with the raw Android SDK tools (javac, d8,
 # aapt2, zipalign, apksigner). No Gradle/AGP download for a throwaway spike;
-# the product helper jar + APK use Gradle (Phase 3).
+# the product helper jar + APK are built the same way (android/build.sh, D-021).
 #
 # Outputs (phase0/spike/build/):
 #   clipdump.jar          dex jar for app_process (shell user)
 #   phonestra-spike.apk   provider (image clip) + AnimActivity (fps) + TypeTestActivity (Phase 2 typing)
+#                         + PasteTestActivity (Phase 3 image paste)
 source "$(dirname "$0")/../lib.sh"
 
 SPIKE="$P0_DIR/spike"

@@ -397,3 +397,16 @@ the British input source, ⌘-shortcuts, browser tabs (⌘W), the app drawer (lo
 switching (⌥Tab), closing apps (⌘⌥Q). Your wish for later: an ⌥Tab switcher that *shows* the
 app icons while cycling. It is possible, and goes into Phase 4 using the Phase 3 phone helper
 for app names and icons.
+
+## 13. Phase 3 measurements (image clipboard; USB, One UI 9)
+| What | Result |
+|---|---|
+| Another app pasting an image from **our** provider (FINDINGS §6.4's open question) | **works**: `PasteTestActivity`, a different uid, read the URI through the clipboard grant; the SHA-256 matched |
+| Mac → phone through the app (⌘V into the test activity) | byte-identical (PNG, SHA-256 matched); an image copied *before* connecting is sent on the first ⌘V |
+| Phone → Mac through the app | byte-identical on NSPasteboard (PNG); location data removed when present (setting, on by default) |
+| Timing | helper ready 0.6–1 s after the session starts (≈ 6 s on the first install, Play Protect scan); first image ≈ 350–400 ms, then 25–60 ms; a 15 MB image ≈ 136 ms |
+| Echo / duplicates | none: our own sets don't come back; One UI's double report of a change is collapsed |
+| Size cap | a 21.6 MB phone image is skipped with a warning (cap 20 MB) |
+| APK lifecycle | installed on first use; skipped when current; updated; downgrade or different key → uninstall and install |
+| Keyboard layout | the helper sets "Phonestra Keyboard" to the app's Phone Layout (US/UK) at session start and on change; no visit to phone Settings needed |
+| Not tested yet by hand | pasting into real apps (Samsung Notes, Gmail), and copying from the DeX Gallery into Preview: `docs/checklists/phase-3.md` |

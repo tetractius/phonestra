@@ -7,11 +7,15 @@
 //!    set it to `0` (D-013);
 //! 4. launch the server ([`crate::server::launch`]);
 //! 5. start the reader threads (video → pacer → listener; control → clipboard, ACKs, LEDs);
-//! 6. if `options.keyboard`: UHID_CREATE "Phonestra Keyboard" (D-020).
+//! 6. if `options.keyboard`: UHID_CREATE "Phonestra Keyboard" (D-020);
+//! 7. if `options.image_clipboard`: on a background thread, so the video isn't delayed, install or
+//!    update the companion APK, start the phone helper and connect to it (D-021, PROTOCOL.md §8;
+//!    [`crate::helper`]). Then it sets the keyboard's layout on the phone. If that fails, the session
+//!    goes on with the text clipboard only (a warning is logged).
 //!
-//! Stop: release held keys and UHID_DESTROY the keyboard, close the sockets, wait up to 1 s for
-//! the server process, kill it if needed (PROTOCOL.md §4), restore the journalled settings, and
-//! check that the display is gone.
+//! Stop: release held keys and UHID_DESTROY the keyboard, close the sockets (the helper's too),
+//! wait up to 1 s for the server process and the helper, kill them if needed (PROTOCOL.md §4),
+//! restore the journalled settings, and check that the display is gone.
 
 use std::io::{BufReader, Write};
 use std::net::{Shutdown, TcpStream};
@@ -25,7 +29,8 @@ use std::time::{Duration, Instant};
 use crate::adb::Adb;
 use crate::control::{ControlMessage, DeviceMessage, read_device_message};
 use crate::device::{Endpoint, EndpointState};
-use crate::input::{KEYBOARD_UHID_ID, KeyEvent, Keyboard, KeyboardConfig, Mouse, MouseButton};
+use crate::helper::{Helper, ImageSink, image_fingerprint};
+use crate::input::{KEYBOARD_NAME, KEYBOARD_UHID_ID, KeyEvent, Keyboard, KeyboardConfig, Mouse, MouseButton, PhoneLayout};
 use crate::jitter::Pacer;
 use crate::preset::Preset;
 use crate::resources::Resources;
@@ -48,6 +53,8 @@ const SERVER_EXIT_WAIT: Duration = Duration::from_secs(1);
 const DISPLAY_GONE_WAIT: Duration = Duration::from_millis(2500);
 /// Time allowed for the codec id after the sockets connect.
 const CODEC_ID_TIMEOUT: Duration = Duration::from_secs(5);
+/// The largest image [`Session::set_clipboard_image`] sends, and the phone sends (D-021).
+pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = crate::helper::MAX_IMAGE_BYTES;
 
 #[derive(Debug, Clone)]
 pub struct SessionOptions {
@@ -78,6 +85,10 @@ pub struct SessionOptions {
     /// Server `clipboard_autosync` (PROTOCOL.md §6.3): the phone's clipboard text arrives as
     /// [`SessionEvent::Clipboard`]. Default false. [`Session::set_clipboard`] works either way.
     pub clipboard_sync: bool,
+    /// Phase 3 (D-021): install/update the companion APK, start the helper, sync images both
+    /// ways. Needs `Resources::helper` and `Resources::apk`. Default false. The helper also sets
+    /// the keyboard's layout on the phone ([`crate::input::PhoneLayout`]).
+    pub image_clipboard: bool,
 }
 
 impl Default for SessionOptions {
@@ -97,6 +108,7 @@ impl Default for SessionOptions {
             state_dir: None,
             keyboard: None,
             clipboard_sync: false,
+            image_clipboard: false,
         }
     }
 }
@@ -125,6 +137,12 @@ pub enum SessionEvent {
     /// back, or a change the phone reports twice. Delivered from the session's
     /// control thread, so it may arrive concurrently with video events; never after `Ended`.
     Clipboard(String),
+    /// The phone's clipboard now holds an image (Phase 3, via the helper; PROTOCOL.md §8).
+    /// Not sent for images the host itself just set ([`Session::set_clipboard_image`]), nor for
+    /// the same image twice in a row. `mime` is e.g. "image/png"; `data` is the file as the phone
+    /// has it, at most [`MAX_CLIPBOARD_IMAGE_BYTES`] (location metadata included: stripping it is
+    /// the host's call, D-021). Delivered from the helper's thread; never after `Ended`.
+    ClipboardImage { mime: String, data: Vec<u8> },
     /// Always the last event, exactly once.
     Ended(EndReason),
 }
@@ -143,6 +161,9 @@ pub struct StopReport {
     pub display_removed: Option<bool>,
     /// Every journalled setting was put back.
     pub settings_restored: bool,
+    /// The phone helper (image clipboard) exited by itself within 1 s of its socket closing
+    /// (otherwise it was killed); `None` if it wasn't running.
+    pub helper_exited_cleanly: Option<bool>,
 }
 
 pub struct Session {
@@ -199,6 +220,19 @@ struct Inner {
     clipboard: ClipboardSync,
     /// Clipboard events are emitted under this lock, so `Ended` never overtakes one.
     event_lock: Mutex<()>,
+    // ---- Phase 3: the phone helper (D-021) ----
+    /// The server's scid; the helper's socket name derives from it (PROTOCOL.md §8).
+    scid: u32,
+    tunnel_host: Option<String>,
+    image_clipboard: bool,
+    /// Set once the helper is connected; taken at stop.
+    helper: Mutex<Option<Arc<Helper>>>,
+    /// The thread that installs and starts the helper (joined at stop).
+    helper_setup: Mutex<Option<JoinHandle<()>>>,
+    /// The helper's reader thread, which delivers `ClipboardImage` (a session thread for `stop`).
+    helper_thread: OnceLock<ThreadId>,
+    /// The phone layout last sent with SET_KEYBOARD_LAYOUT. Its lock also orders those sends.
+    layout_sent: Mutex<Option<PhoneLayout>>,
 }
 
 struct InputState {
@@ -226,6 +260,9 @@ struct ClipboardState {
     /// echoes our own SET_CLIPBOARD despite the server's guard (`S/control/Controller.java:150-153`)
     /// and reports one change twice (measured, Phase 2).
     last_text: Option<String>,
+    /// The same for images (Phase 3): a fingerprint of the image last received from or sent to
+    /// the phone. Text and images replace each other on a clipboard, so each clears the other.
+    last_image: Option<(usize, u64)>,
 }
 
 const LED_PENDING: u16 = 0x100;
@@ -310,7 +347,7 @@ impl Session {
             }
         };
         let log_tail = conn.log_tail_handle();
-        let crate::server::Connection { video, control, device_name, display_id, process, tunnel, .. } = conn;
+        let crate::server::Connection { scid, video, control, device_name, display_id, process, tunnel, .. } = conn;
         crate::info!("session on {device_id} ({serial}): {device_name}, display {display_id}, {:?}", demuxer.codec());
 
         let inner = Arc::new(Inner {
@@ -341,6 +378,13 @@ impl Session {
             pending_led: AtomicU16::new(0),
             clipboard: ClipboardSync::default(),
             event_lock: Mutex::new(()),
+            scid,
+            tunnel_host: options.tunnel_host.clone(),
+            image_clipboard: options.image_clipboard,
+            helper: Mutex::new(None),
+            helper_setup: Mutex::new(None),
+            helper_thread: OnceLock::new(),
+            layout_sent: Mutex::new(None),
         });
 
         // 5. Threads: video -> pacer -> listener; control -> log.
@@ -374,6 +418,19 @@ impl Session {
                 return Err(e);
             }
             crate::info!("keyboard \"{}\" created ({:?} layout expected on the phone)", crate::input::KEYBOARD_NAME, options.keyboard.map(|k| k.phone_layout));
+        }
+        // 7. The phone helper (D-021), in the background: the video is already flowing.
+        if options.image_clipboard {
+            match (&resources.helper, &resources.apk) {
+                (Some(jar), Some(apk)) => {
+                    let (inner, jar, apk) = (session.inner.clone(), jar.clone(), apk.clone());
+                    match thread::Builder::new().name("phonestra-helper-setup".into()).spawn(move || helper_setup(inner, jar, apk)) {
+                        Ok(handle) => *lock(&session.inner.helper_setup) = Some(handle),
+                        Err(e) => crate::warn!("image clipboard unavailable (text only): {e}"),
+                    }
+                }
+                _ => crate::warn!("image clipboard unavailable (text only): the helper jar or the companion APK was not found"),
+            }
         }
         Ok(session)
     }
@@ -432,7 +489,8 @@ impl Session {
     // calls are ignored (Ok) before the first VideoConfig; keys work from the start.
 
     /// Change the keyboard configuration (phone layout, modifier map) at runtime. Held keys are
-    /// released first. A session started without a keyboard gets one now (UHID_CREATE).
+    /// released first. A session started without a keyboard gets one now (UHID_CREATE). A new
+    /// phone layout is also set on the phone, if the helper runs (SET_KEYBOARD_LAYOUT, D-021).
     pub fn set_keyboard_config(&self, config: KeyboardConfig) -> Result<()> {
         self.check_running()?;
         let mut input = lock(&self.inner.input);
@@ -445,7 +503,10 @@ impl Session {
                 vec![create]
             }
         };
-        self.write_control(&messages)
+        let written = self.write_control(&messages);
+        drop(input);
+        self.inner.send_keyboard_layout();
+        written
     }
 
     /// One host key event ([`Keyboard::handle`]). Keys don't need the video: they work as soon
@@ -636,6 +697,45 @@ impl Session {
         result
     }
 
+    /// The host's clipboard now holds an image (PNG preferred): SET_CLIP_IMAGE to the helper,
+    /// which stores it in the companion APK and sets the phone's clip (D-021). Skipped (Ok) when
+    /// it equals the image last received from or sent to the phone. Errors if `image_clipboard`
+    /// is off, the helper isn't running (yet: it starts ~1 s after the session), the type isn't
+    /// `image/…`, or the image is over [`MAX_CLIPBOARD_IMAGE_BYTES`].
+    ///
+    /// **Blocks** until the phone has the image: the write (a few ms per MB over USB), then up to
+    /// 2 s for the helper's RESULT ([`crate::helper::SET_CLIP_IMAGE_TIMEOUT`]), else
+    /// [`Error::Timeout`]. Images travel on the helper's socket and the paste key on scrcpy's, so
+    /// only this wait guarantees that a ⌘V sent right after it pastes the new image. Call it off
+    /// the UI thread, before forwarding the paste key.
+    pub fn set_clipboard_image(&self, mime: &str, data: &[u8]) -> Result<()> {
+        self.check_running()?;
+        let inner = &self.inner;
+        if !inner.image_clipboard {
+            return Err(Error::InvalidArgument("the image clipboard is off (SessionOptions::image_clipboard)".into()));
+        }
+        crate::helper::check_image(mime, data)?;
+        let Some(helper) = lock(&inner.helper).clone() else {
+            return Err(Error::Helper("the phone helper is not running (it starts about a second after the session)".into()));
+        };
+        let fingerprint = image_fingerprint(data);
+        if !inner.clipboard.prepare_image(fingerprint) {
+            crate::debug!("clipboard image is the one last exchanged with the phone; not sent");
+            return Ok(());
+        }
+        // Never log clipboard contents.
+        let t = Instant::now();
+        let result = helper.set_clip_image(mime, data, crate::helper::SET_CLIP_IMAGE_TIMEOUT);
+        match &result {
+            Ok(()) => crate::debug!("SET_CLIP_IMAGE {mime}, {} bytes: on the phone after {} ms", data.len(), t.elapsed().as_millis()),
+            Err(e) => {
+                inner.clipboard.forget_image(fingerprint);
+                crate::warn!("could not put the {mime} image on the phone's clipboard: {e}");
+            }
+        }
+        result
+    }
+
     /// Ask the server for a fresh key frame (RESET_VIDEO). The capture restarts, so a new
     /// [`SessionEvent::VideoConfig`] and a key frame follow. Use it when the decoder fails.
     pub fn request_key_frame(&self) -> Result<()> {
@@ -670,7 +770,7 @@ impl Session {
     pub fn stop(&self) -> Result<StopReport> {
         let inner = &self.inner;
         let me = thread::current().id();
-        let on_session_thread = inner.thread_ids.get().is_some_and(|ids| ids.contains(&me));
+        let on_session_thread = inner.thread_ids.get().is_some_and(|ids| ids.contains(&me)) || inner.helper_thread.get() == Some(&me);
         // Never block a session thread on a stop running elsewhere: that stop is joining it.
         let mut slot = if on_session_thread {
             match inner.report.try_lock() {
@@ -714,6 +814,16 @@ impl Session {
                 Err(e) => crate::warn!("could not close the display's apps before stopping: {e}"),
             }
         }
+        // The phone helper: let its setup finish (it gives up between steps once `stopping` is
+        // set), then close its socket along with the server's; it exits when it closes.
+        let setup = lock(&inner.helper_setup).take();
+        if let Some(h) = setup.filter(|h| h.thread().id() != me) {
+            let _ = h.join();
+        }
+        let helper = lock(&inner.helper).take();
+        if let Some(h) = &helper {
+            h.shutdown();
+        }
         // Interrupt the sockets (C/server.c:1131-1146).
         let _ = inner.video.shutdown(Shutdown::Both);
         let _ = inner.control.shutdown(Shutdown::Both);
@@ -735,6 +845,8 @@ impl Session {
             None => true,
         };
         let server_gone = Instant::now();
+        // Usually gone already: it exits as soon as its socket closes.
+        let helper_exited_cleanly = helper.map(|h| h.finish());
 
         for handle in [&inner.reader, &inner.drain] {
             let handle = lock(handle).take();
@@ -746,7 +858,7 @@ impl Session {
 
         let settings_restored = restore(&inner.adb, &inner.serial, &inner.device_id, inner.state_dir.as_deref(), &inner.changed);
         let display_removed = display_removed(&inner.adb, &inner.serial, server_gone + DISPLAY_GONE_WAIT);
-        let report = StopReport { server_exited_cleanly, display_removed, settings_restored };
+        let report = StopReport { server_exited_cleanly, display_removed, settings_restored, helper_exited_cleanly };
         crate::info!("session stopped: {report:?}");
         *slot = Some(report.clone());
         Ok(report)
@@ -809,11 +921,12 @@ impl Inner {
         if self.ended.load(Ordering::SeqCst) {
             return;
         }
-        // Don't overtake a Clipboard event being delivered. On the control thread itself none
-        // can be (and taking the lock there would deadlock if a listener stops the session from
-        // inside `Clipboard`).
-        let on_control_thread = self.thread_ids.get().is_some_and(|ids| ids[1] == thread::current().id());
-        let _guard = (!on_control_thread).then(|| lock(&self.event_lock));
+        // Don't overtake a clipboard event being delivered. On the threads that deliver them
+        // (control: text; helper: images) none can be, and taking the lock there would deadlock
+        // if a listener stops the session from inside the event.
+        let me = thread::current().id();
+        let on_event_thread = self.thread_ids.get().is_some_and(|ids| ids[1] == me) || self.helper_thread.get() == Some(&me);
+        let _guard = (!on_event_thread).then(|| lock(&self.event_lock));
         if !self.ended.swap(true, Ordering::SeqCst) {
             self.listener.on_event(SessionEvent::Ended(reason));
         }
@@ -854,6 +967,71 @@ impl Inner {
             self.listener.on_event(SessionEvent::Clipboard(text));
         }
     }
+
+    /// CLIP_IMAGE from the helper (its reader thread).
+    fn on_phone_image(&self, mime: String, data: Vec<u8>) {
+        if !self.clipboard.on_phone_image(image_fingerprint(&data)) {
+            crate::debug!("phone clipboard image is the one last exchanged (echo or repeat); not forwarded");
+            return;
+        }
+        let _guard = lock(&self.event_lock);
+        if !self.ended.load(Ordering::SeqCst) {
+            self.listener.on_event(SessionEvent::ClipboardImage { mime, data });
+        }
+    }
+
+    /// SET_KEYBOARD_LAYOUT for the keyboard's current phone layout, if the helper runs and that
+    /// layout wasn't sent yet. Called when the helper connects and when the config changes;
+    /// `layout_sent`'s lock makes the last call send the latest layout.
+    fn send_keyboard_layout(&self) {
+        let Some(helper) = lock(&self.helper).clone() else { return };
+        let mut sent = lock(&self.layout_sent);
+        let Some(layout) = lock(&self.input).keyboard.as_ref().map(|k| k.config().phone_layout) else { return };
+        if *sent == Some(layout) {
+            return;
+        }
+        match helper.set_keyboard_layout(KEYBOARD_NAME, layout.android_descriptor()) {
+            Ok(()) => {
+                crate::debug!("SET_KEYBOARD_LAYOUT {layout:?} for \"{KEYBOARD_NAME}\"");
+                *sent = Some(layout);
+            }
+            Err(e) => crate::warn!("could not ask the phone to use the {layout:?} layout: {e}"),
+        }
+    }
+}
+
+/// Session step 7 (background thread): start the helper, then hand it to the session.
+fn helper_setup(inner: Arc<Inner>, jar: PathBuf, apk: PathBuf) {
+    let weak = Arc::downgrade(&inner);
+    let on_image: ImageSink = Box::new(move |mime, data| {
+        if let Some(inner) = weak.upgrade() {
+            // The reader thread registers itself before its first event (it may come before
+            // `Helper::start` returns), so a stop from inside the event never waits on itself.
+            let _ = inner.helper_thread.set(thread::current().id());
+            inner.on_phone_image(mime, data);
+        }
+    });
+    let cancelled = || inner.stopping.load(Ordering::SeqCst) || inner.ended.load(Ordering::SeqCst);
+    let helper = match Helper::start(&inner.adb, &inner.serial, &jar, &apk, inner.scid, inner.tunnel_host.as_deref(), &cancelled, on_image) {
+        Ok(h) => Arc::new(h),
+        Err(e) => {
+            if !cancelled() {
+                crate::warn!("image clipboard unavailable (text only): {e}");
+            }
+            return;
+        }
+    };
+    let _ = inner.helper_thread.set(helper.reader_thread_id());
+    {
+        let mut slot = lock(&inner.helper);
+        if cancelled() {
+            drop(slot);
+            helper.finish();
+            return;
+        }
+        *slot = Some(helper);
+    }
+    inner.send_keyboard_layout();
 }
 
 impl ClipboardSync {
@@ -867,6 +1045,7 @@ impl ClipboardSync {
         c.sequence = c.sequence.checked_add(1).unwrap_or(1);
         c.pending = Some(c.sequence);
         c.last_text = Some(text.to_string());
+        c.last_image = None;
         Some(c.sequence)
     }
 
@@ -887,7 +1066,37 @@ impl ClipboardSync {
             return false;
         }
         c.last_text = Some(text.to_string());
+        c.last_image = None;
         true
+    }
+
+    /// Before a SET_CLIP_IMAGE: false if it is the image last exchanged with the phone.
+    fn prepare_image(&self, fingerprint: (usize, u64)) -> bool {
+        self.note_image(fingerprint)
+    }
+
+    /// The phone's clipboard now holds this image: false if it is the image last exchanged
+    /// (our own coming back, or a repeat).
+    fn on_phone_image(&self, fingerprint: (usize, u64)) -> bool {
+        self.note_image(fingerprint)
+    }
+
+    fn note_image(&self, fingerprint: (usize, u64)) -> bool {
+        let mut c = lock(&self.state);
+        if c.last_image == Some(fingerprint) {
+            return false;
+        }
+        c.last_image = Some(fingerprint);
+        c.last_text = None;
+        true
+    }
+
+    /// A SET_CLIP_IMAGE failed: the phone doesn't have that image, so it may be sent again.
+    fn forget_image(&self, fingerprint: (usize, u64)) {
+        let mut c = lock(&self.state);
+        if c.last_image == Some(fingerprint) {
+            c.last_image = None;
+        }
     }
 
     fn clear_pending(&self) {
@@ -1212,6 +1421,27 @@ mod tests {
         // Never sequence 0 (SEQUENCE_INVALID), even after wrapping.
         lock(&c.state).sequence = u64::MAX;
         assert_eq!(c.prepare_set("wrap"), Some(1));
+    }
+
+    #[test]
+    fn clipboard_image_echo_suppression() {
+        let c = ClipboardSync::default();
+        let (a, b) = (image_fingerprint(b"image A"), image_fingerprint(b"image B"));
+        assert!(c.prepare_image(a));
+        assert!(!c.on_phone_image(a), "our own image coming back is not forwarded");
+        assert!(!c.prepare_image(a), "nor sent twice");
+        assert!(c.on_phone_image(b), "a new phone image is");
+        assert!(!c.on_phone_image(b), "once");
+        assert!(!c.prepare_image(b), "the phone's image is not sent back");
+        // Text in between: the clipboard moved on, so the same image is news again (both ways).
+        assert_eq!(c.prepare_set("text"), Some(1));
+        assert!(c.prepare_image(b));
+        assert!(c.on_phone_text("text"), "an image replaced the text on the phone");
+        assert!(c.on_phone_image(b));
+        // A failed send may be retried.
+        assert!(c.prepare_image(a));
+        c.forget_image(a);
+        assert!(c.prepare_image(a));
     }
 
     #[test]

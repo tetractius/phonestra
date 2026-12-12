@@ -371,3 +371,26 @@ it was computed for (`C/control_msg.c:68-73`).
 | Launching on a new display (tests) | wait until DeX's `Desk` task exists on the display, then `am start --display <id>` | An activity started earlier is moved into `MinimizedDesk_N` and stopped ~3 s later | FINDINGS §2 |
 | Keep awake | server option `keep_active=true` | userActivity every 4 s | FINDINGS §5 |
 | Identity | `adb -s <serial> shell getprop ro.serialno` | One phone = several serials | D-005 |
+
+## 8. Phonestra helper protocol (ours, Phase 3, D-021)
+
+Not scrcpy: this is between the core and our own helper jar, so there are no source references.
+Everything is big-endian.
+- **Start**:
+  `adb shell CLASSPATH=/data/local/tmp/phonestra/helper.jar app_process / io.filtri.phonestra.helper.Main <version> <socket name>`.
+  The helper exits if `<version>` isn't its own. It logs to stdout with the prefix `[helper] `.
+- **Socket**: the helper listens on `localabstract:phonestra_helper_<scid as %08x>`. The core runs
+  `adb forward tcp:0 localabstract:…` (adb picks the port) and connects, retrying for up to 5 s.
+  - adb accepts a forward connection before the helper listens, so **a connection counts only
+    once HELLO has arrived**.
+  - The forward is removed after HELLO, and the connection survives that.
+  - One connection. The helper exits when it closes, or after 15 s with no connection.
+- **Frame**: `u8 type, u32 length, payload[length]`. Unknown types are skipped.
+
+| Type | Dir | Payload |
+|---|---|---|
+| 1 HELLO | helper → core | u32 protocol version, UTF-8 helper version |
+| 2 CLIP_IMAGE | helper → core | u8 mime length, mime (e.g. `image/jpeg`), image bytes (≤ 20 MB) |
+| 3 SET_CLIP_IMAGE | core → helper | u8 mime length, mime, image bytes |
+| 4 SET_KEYBOARD_LAYOUT | core → helper | u8 name length, device name ("Phonestra Keyboard"), UTF-8 layout descriptor |
+| 5 RESULT | helper → core | u8 request type, u8 ok, UTF-8 message (errors are for the log). Also sent unasked with request type 2 when a phone image over 20 MB was skipped |

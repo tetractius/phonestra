@@ -23,3 +23,24 @@ binary = "third_party/scrcpy/scrcpy-server-v5.0.1-pr7055"
 patch_sha256 = "edeee0814e1e4fa39f7858f4708f1b5a8380f76b74b25f2d2555f7d6c8061feb"
 # Rebuilt byte-identical with JDK 17.0.21 + build-tools 36.0.0 (checked 2026-12-11).
 built_sha256 = "45bf908efd05d08a23a3f9529af317763fe6d901271dde772c11f640273c1936"
+
+# D-021: Phonestra's phone helper (app_process jar) and companion APK, built from android/ by
+# android/build.sh with raw SDK tools (JDK 17, build-tools below, platform below). The outputs are
+# committed; the core embeds helper_version, apk_version_code and both SHA-256s
+# (crates/phonestra-core/src/resources.rs; a unit test checks they agree with this section).
+# The APK signing key stays on the build Mac (android/build.sh says where); apk_signing_cert_sha256
+# identifies it.
+[phone_helper]
+helper_version = "1"
+protocol_version = "1"
+apk_package = "io.filtri.phonestra.clipboard"
+apk_version_code = "1"
+apk_version_name = "1.0"
+min_sdk = "29"
+platform = "35"
+build_tools = "36.0.0"
+helper = "android/out/phonestra-helper.jar"
+apk = "android/out/phonestra-clipboard.apk"
+helper_sha256 = "8873cf3c032c79863cae35a066fc115b67941efb4a5fd84a03df95f4804ac706"
+apk_sha256 = "2463a540ccdb913bf1b11ea9019033535df126c125bbdf9d233dbfe408c1bdb3"
+apk_signing_cert_sha256 = "4380ced0d13717eadfb8b05bedc6dce7206dc1d06899ead83816da20268c7eb9"

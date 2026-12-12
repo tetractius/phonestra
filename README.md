@@ -8,9 +8,10 @@ clipboard (text and images) drive it. Works with Samsung DeX.
 
 *Phonestra* = phone + *finestra*, Italian for "window".
 
-> **Status: preview (0.2).** The Mac app shows the phone's DeX desktop live (up to 120 fps over
-> USB), switches presets without losing windows, and takes your Mac keyboard, trackpad and text
-> clipboard. Image clipboard, menu-bar icon and Wi-Fi come next ([roadmap](ROADMAP.md)).
+> **Status: preview (0.3).** The Mac app shows the phone's DeX desktop live (up to 120 fps over
+> USB), switches presets without losing windows, takes your Mac keyboard and trackpad, and
+> shares the clipboard both ways, text and images. Menu-bar icon and Wi-Fi come next
+> ([roadmap](ROADMAP.md)).
 > Measurements are in [FINDINGS.md](FINDINGS.md), design choices in [DECISIONS.md](DECISIONS.md).
 
 ![The phone's DeX desktop at 1920x1200 / 200 dpi with three overlapping windows: Settings, Clock and Calculator](docs/screenshots/desktop.png)
@@ -43,12 +44,14 @@ no drivers, no kernel extensions, no virtual display on the Mac.
   - DeX in a Mac window, aspect-locked, with Fit and Actual Size (1:1 pixels).
   - Keyboard (characters follow your Mac's input source, e.g. U.S. or British), mouse/trackpad
     with scrolling, and text copy-paste both ways (0.2).
+  - Images on the clipboard both ways (0.3): Mac screenshots paste into phone apps, and phone
+    images paste on the Mac, with location data removed by default. A tiny companion app is
+    installed on the phone automatically.
   - Presets 1920x1200, 1920x1080, 1280x720 and 3840x2160, switched live without losing open
     windows.
   - Connects in about a second.
   - Clean disconnect: the phone's display and settings are restored, even after a crash.
 - **Measured with test scripts, coming to the app**:
-  - image clipboard (Phase 3);
   - Wi-Fi via Wireless debugging (Phase 4b);
   - audio.
 
@@ -87,6 +90,7 @@ A `.dmg` with Developer ID signing and a Linux AppImage come later (Phase 6).
 | `docs/checklists/` | The test checklist for each phase |
 | `phase0/` | Feasibility scripts that produced FINDINGS.md ([how to run](phase0/README.md)) |
 | `phase0/spike/` | Throwaway Android spike (clipboard probe, test animation) |
+| `android/` | The phone helper (`app_process` jar) and the companion clipboard APK: sources, `build.sh`, committed builds |
 | `third_party/scrcpy/` | The scrcpy-server Phonestra ships: patch, build script, built binary, licence |
 | `assets/icon/` | App icon source (SVG) and generated `.icns` |
 | `scripts/` | `install-macos.sh` (the installer), `build-ffi.sh`, `test-linux.sh` (Linux build in a container), `dex-open.sh`, `readme-screenshot.sh` |

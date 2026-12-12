@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Phonestra's companion APK (Phase 3, D-021): puts the computer's images on the phone's
+     clipboard. Installed and updated by Phonestra over adb; no activity, no permissions requested.
+     Version code/name and SDK levels come from android/build.sh (manifest.toml [phone_helper]). -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.filtri.phonestra.clipboard">
+
+    <!-- Only apps signed with our key could hold it, so other apps read our images only through
+         the per-URI grant the clipboard gives to whoever pastes (grantUriPermissions). -->
+    <permission
+        android:name="io.filtri.phonestra.clipboard.permission.READ_CLIP"
+        android:protectionLevel="signature" />
+
+    <application
+        android:allowBackup="false"
+        android:label="Phonestra clipboard">
+
+        <!-- Writes (openFile "w") and call() are accepted only from the shell user (the helper)
+             or this app, checked in code; reads need READ_CLIP or a URI grant. -->
+        <provider
+            android:name=".ClipProvider"
+            android:authorities="io.filtri.phonestra.clipboard.provider"
+            android:exported="true"
+            android:grantUriPermissions="true"
+            android:readPermission="io.filtri.phonestra.clipboard.permission.READ_CLIP" />
+    </application>
+</manifest>

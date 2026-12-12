@@ -31,6 +31,16 @@
             android:windowSoftInputMode="stateHidden"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
 
+        <!-- Phase 3 paste test: logs "PhonestraPaste: <mime> <size> <sha256>" for each image pasted
+             (Ctrl+V into its field) or read with its Paste button. -->
+        <activity
+            android:name=".PasteTestActivity"
+            android:exported="true"
+            android:label="Phonestra paste test"
+            android:resizeableActivity="true"
+            android:windowSoftInputMode="stateHidden"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+
         <!-- Serves clipboard images. Writes and call() are restricted to the shell uid in code. -->
         <provider
             android:name=".ClipProvider"

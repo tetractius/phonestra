@@ -87,6 +87,9 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/THIRD_PARTY/scrcpy"
 cp "$bin" "$app/Contents/MacOS/Phonestra"
 cp "$root/assets/icon/Phonestra.icns" "$app/Contents/Resources/Phonestra.icns"
 cp "$root/third_party/scrcpy/scrcpy-server-v5.0.1-pr7055" "$app/Contents/Resources/scrcpy-server"
+# Phase 3 (D-021): the phone helper and the companion APK (committed, built by android/build.sh).
+cp "$root/android/out/phonestra-helper.jar" "$app/Contents/Resources/phonestra-helper.jar"
+cp "$root/android/out/phonestra-clipboard.apk" "$app/Contents/Resources/phonestra-clipboard.apk"
 cp "$root/third_party/scrcpy/LICENSE" "$root/third_party/scrcpy/NOTICE.md" "$app/Contents/Resources/THIRD_PARTY/scrcpy/"
 
 cat > "$app/Contents/Info.plist" <<EOF

@@ -52,6 +52,11 @@ enum MainMenu {
         layouts.addItem(withTitle: "Choose the same layout on the phone for “Phonestra Keyboard”:", action: nil, keyEquivalent: "")
         layouts.addItem(withTitle: "Settings › General management › Physical keyboard", action: nil, keyEquivalent: "")
 
+        // Clipboard (Phase 3, D-021). Text always syncs; images need the phone helper.
+        let clipboard = submenu(in: main, title: "Clipboard")
+        clipboard.addItem(withTitle: "Share Images", action: #selector(AppDelegate.toggleImageClipboard(_:)), keyEquivalent: "").target = target
+        clipboard.addItem(withTitle: "Remove Location from Phone Photos", action: #selector(AppDelegate.toggleStripImageLocation(_:)), keyEquivalent: "").target = target
+
         let window = submenu(in: main, title: "Window")
         item(in: window, "Close", #selector(NSWindow.performClose(_:)), "w")
         item(in: window, "Minimize", #selector(NSWindow.performMiniaturize(_:)), "m")

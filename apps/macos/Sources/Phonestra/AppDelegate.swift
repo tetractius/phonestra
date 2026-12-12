@@ -116,6 +116,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         session.selectPhoneLayout(layout)
     }
 
+    /// Clipboard ▸ Share Images: applies to the next session (the helper starts with it); while
+    /// connected, turning it off stops sending and receiving at once.
+    @objc func toggleImageClipboard(_ sender: Any?) {
+        Settings.imageClipboard.toggle()
+        session.input.setImagesEnabled(Settings.imageClipboard)
+        Log.shared.info("share images: \(Settings.imageClipboard ? "on" : "off")", tag: "ui")
+    }
+
+    @objc func toggleStripImageLocation(_ sender: Any?) {
+        Settings.stripImageLocation.toggle()
+        Log.shared.info("remove location from phone photos: \(Settings.stripImageLocation ? "on" : "off")", tag: "ui")
+    }
+
     @objc func actualSize(_ sender: Any?) { windowController.actualSize(sender) }
     @objc func fitToScreen(_ sender: Any?) { windowController.fitToScreen(sender) }
 
@@ -144,6 +157,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         case #selector(selectPreset(_:)):
             item.state = Preset.builtin.indices.contains(item.tag) && Preset.builtin[item.tag] == Settings.preset ? .on : .off
             return session.state != .stopping
+        case #selector(toggleImageClipboard(_:)):
+            item.state = Settings.imageClipboard ? .on : .off
+            return true
+        case #selector(toggleStripImageLocation(_:)):
+            item.state = Settings.stripImageLocation ? .on : .off
+            return Settings.imageClipboard
         case #selector(selectPhoneLayout(_:)):
             item.state = item.representedObject as? String == Settings.phoneLayout.rawValue ? .on : .off
             return true

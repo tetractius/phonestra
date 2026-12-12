@@ -21,6 +21,8 @@ public protocol StreamListener: AnyObject, Sendable {
     func onVideoFrame(data: Data, ptsUs: UInt64, keyFrame: Bool)
     /// The phone's clipboard text changed (Phase 2): put it on the Mac pasteboard, don't echo it.
     func onClipboard(text: String)
+    /// The phone's clipboard now holds an image (Phase 3): put it on the Mac pasteboard.
+    func onClipboardImage(mime: String, data: Data)
     /// Last call, exactly once. `reason`: `EndReason.stopped`, `EndReason.disconnected`, or an
     /// error text.
     func onEnded(reason: String)
@@ -28,6 +30,7 @@ public protocol StreamListener: AnyObject, Sendable {
 
 extension StreamListener {
     public func onClipboard(text: String) {}
+    public func onClipboardImage(mime: String, data: Data) {}
 }
 
 public enum EndReason {
@@ -85,6 +88,9 @@ public protocol StreamSource: AnyObject, Sendable {
     func scroll(x: Float, y: Float, dx: Float, dy: Float)
     /// The Mac pasteboard's text changed.
     func setClipboard(_ text: String)
+    /// The Mac pasteboard now holds an image (Phase 3). The core source blocks its input queue
+    /// until the phone has the image, so a ⌘V sent right after pastes it.
+    func setClipboardImage(_ image: ClipImage)
     /// Live change of the phone layout or modifier map.
     func setKeyboardConfig(_ config: KeyboardConfig)
 }
@@ -97,5 +103,6 @@ extension StreamSource {
     public func mouseButton(_ button: MouseButton, down: Bool, x: Float, y: Float) {}
     public func scroll(x: Float, y: Float, dx: Float, dy: Float) {}
     public func setClipboard(_ text: String) {}
+    public func setClipboardImage(_ image: ClipImage) {}
     public func setKeyboardConfig(_ config: KeyboardConfig) {}
 }

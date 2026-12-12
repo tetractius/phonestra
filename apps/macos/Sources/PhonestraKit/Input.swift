@@ -111,9 +111,12 @@ public struct InputOptions: Equatable, Sendable {
     public var keyboard: KeyboardConfig
     /// Server clipboard autosync, both directions.
     public var clipboardSync: Bool
+    /// Images both ways (Phase 3, D-021).
+    public var imageClipboard: Bool
 
-    public init(keyboard: KeyboardConfig, clipboardSync: Bool) {
+    public init(keyboard: KeyboardConfig, clipboardSync: Bool, imageClipboard: Bool = false) {
         self.keyboard = keyboard
         self.clipboardSync = clipboardSync
+        self.imageClipboard = imageClipboard
     }
 }

@@ -363,6 +363,76 @@ The protocol facts are in PROTOCOL.md §6.3. The choices:
   Actual Size ⌃⌘0, Fit ⌃⌘9); ⌘Q still quits. ⌘Tab and ⌘Space stay with macOS until Phase 4's
   event tap.
 
+## D-021 Phase 3 image clipboard: helper + companion APK — Decided (2026-12-12; measured on the phone)
+Phase 0 evidence (FINDINGS §6):
+- A shell-user process can read the phone's image clips: the URI, plus the bytes through the
+  clipboard's grant.
+- An APK's ContentProvider can put a PNG on the phone's clipboard.
+- Pasting into apps was untested (being tested now).
+
+The design:
+- **Helper** `io.filtri.phonestra.helper` (jar, `app_process`, shell user), started by the core
+  next to the scrcpy server. It carries its own minimal copy of scrcpy's `FakeContext` and
+  `Workarounds` with Apache-2.0 attribution (D-003). It does not load the scrcpy jar, which
+  deletes itself at start.
+  - Phone → computer: it watches the clipboard. For an image clip, it reads the bytes and sends
+    them to the computer, at most 20 MB, skipping clips that are our own.
+  - Computer → phone: it receives an image, writes it into the companion APK's provider, and asks
+    the provider to set the clip.
+  - It also **sets the "Phonestra Keyboard" layout** at session start (the
+    `setKeyboardLayoutOverrideForInputDevice` call found in Phase 2), so nobody has to visit the
+    phone's Settings.
+  - Later (Phase 4): app labels and icons for the visual ⌥Tab switcher.
+- **Transport**: the helper listens on `localabstract:phonestra_helper_<scid>`; the core connects
+  through `adb forward`. The forward direction works over USB, Wi-Fi and from the Linux
+  container. The framing is ours (PROTOCOL.md §8).
+- **Companion APK** `io.filtri.phonestra.clipboard`:
+  - one ContentProvider, no activity, no permissions requested;
+  - writes and `call`s are accepted only from the shell user;
+  - reads are signature-protected, so other apps read only through the clipboard's URI grant
+    (`grantUriPermissions`);
+  - it keeps one image (the last one set).
+- **Installed and updated by Phonestra** at session start: compare the installed versionCode
+  with the bundled one, and `adb install -r --user 0` if it differs. On a signature mismatch,
+  uninstall and install, which is safe because the APK holds no data.
+- **Build**: raw SDK tools (javac/d8/aapt2/zipalign/apksigner), as for the Phase 0 spike and the
+  server (D-003, D-018). Gradle isn't used. **This deviates from the plan's "built with Gradle".**
+  - Why: two tiny targets with no libraries.
+  - No AGP download, and nothing in CI needs the Android SDK.
+  - Byte-reproducible, like the server.
+  - The built `helper.jar` and the APK are committed with SHA-256s in manifest.toml, like the
+    patched server.
+  - The APK signing key stays on the build Mac, outside the repo. A lost key only means the
+    uninstall-and-install path.
+- **Mac side**:
+  - Computer → phone: a pasteboard change with an image and *no text* (screenshots, Preview,
+    "Copy Image") is sent as PNG. TIFF is converted.
+  - Phone → computer: the image goes to NSPasteboard. **Location data (GPS) is stripped by
+    default** (Phase 0 found Gallery copies carry it); this is a setting.
+  - Text keeps the Phase 2 path. Loops are prevented as for text: the app ignores pasteboard
+    changes it made itself, and the helper ignores clips from our provider.
+- **Done when** (plan): a macOS screenshot (⌘⌃⇧4) pastes into a DeX app, and an image copied in
+  DeX pastes into Preview (File › New from Clipboard), with no loops or duplicate pastes.
+- **As built (Phase 3)**:
+  - **Forward**: `adb forward tcp:0` (adb picks the port). It is removed after HELLO, as scrcpy
+    does, and the connection survives that.
+  - **HELLO**: a connection counts only once HELLO arrives, because adb accepts forward
+    connections before the helper listens.
+  - **Unasked RESULTs**: the helper sends one for a phone image over 20 MB that it skipped. It
+    exits if nobody connects within 15 s.
+  - **Provider access**: writes and `call`s are accepted from the shell, root or its own uid.
+  - **Updates**: the APK is updated when its versionCode **or** the installed `base.apk`'s
+    SHA-256 differs. A downgrade or a different key means uninstall and install.
+  - **Waiting for the phone**: `set_clipboard_image` waits up to 2 s for the helper's RESULT, so
+    a ⌘V right after it pastes the new image. Images use the helper's socket and keys use
+    scrcpy's, so nothing else orders them.
+  - **Something copied before connecting**: it is sent on the session's first ⌘V, images
+    included.
+  - **Formats**: png, jpeg, gif, webp, bmp, heic, heif, tiff and avif.
+  - **Signing key**: `~/Library/Application Support/Phonestra-dev/apk-signing.keystore` on the
+    build Mac. The artefacts rebuild byte-identically.
+  - **This supersedes D-003's "built with Gradle as planned"** for the helper.
+
 ## D-010 App icon — Decided (placeholder, 2026-12-11)
 Grey and orange, "a phone seen through a window frame". Source `assets/icon/phonestra.svg`
 (variant A: graphite tile, light window, orange phone); `assets/icon/make-icns.sh` renders

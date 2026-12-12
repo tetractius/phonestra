@@ -14,3 +14,12 @@ and later it creates the virtual display with `VIRTUAL_DISPLAY_FLAG_ALLOWS_CONTE
 instead of `SHOULD_SHOW_SYSTEM_DECORATIONS` + `OWN_CONTENT_ONLY`, and adds the
 `API_37_ANDROID_17` constant that change needs. Nothing else differs from the tag. The file
 `build-server.sh` reproduces the binary.
+
+# Phonestra phone helper (derived code)
+
+`android/helper/src/io/filtri/phonestra/helper/FakeContext.java` and `Workarounds.java`, built
+into `android/out/phonestra-helper.jar`, are derived from scrcpy 5.0.1's
+`server/src/main/java/com/genymobile/scrcpy/FakeContext.java`, `Workarounds.java` and
+`wrappers/ActivityManager.java` (same copyright and Apache License 2.0 as above). They are
+modified: a new package, only the context set-up kept, and a ContentResolver that also serves
+unstable providers and releases the provider references it takes. Each file's header says so.

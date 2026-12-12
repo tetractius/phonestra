@@ -125,6 +125,8 @@ pub fn random_scid() -> u32 {
 
 /// A running server with its sockets connected and the 64-byte device name read.
 pub struct Connection {
+    /// The session id the server runs with (socket names, PROTOCOL.md §3.1; the helper's, §8).
+    pub scid: u32,
     pub video: TcpStream,
     pub control: TcpStream,
     /// From the device meta (PROTOCOL.md §3.4), e.g. "SM-S928B".
@@ -392,7 +394,7 @@ pub fn launch(adb: &Adb, resources: &Resources, serial: &str, params: &ServerPar
 
     let process = undo.child.take().expect("child is running");
     drop(undo);
-    Ok(Connection { video, control, device_name, display_id, process, tunnel, output })
+    Ok(Connection { scid: params.scid, video, control, device_name, display_id, process, tunnel, output })
 }
 
 /// `adb reverse` on the first port of [`PORT_RANGE`] that we can listen on
