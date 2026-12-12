@@ -159,7 +159,7 @@ GStreamer or VA-API.
 pass; the CLI streams from the phone via `ADB_SERVER_SOCKET=tcp:192.168.5.2:5037` and the forward
 tunnel. The adb versions must match: both speak "1.0.41"; the script checks.
 
-## D-015 Wi-Fi transport: Wireless debugging (TLS) only — Proposed (decide at Phase 4b)
+## D-015 Wi-Fi transport: Wireless debugging (TLS) only — Decided (Phase 4b, see D-023)
 Measured in Phase 0 (FINDINGS §8): both `adb tcpip` and Wireless debugging carry DeX fine.
 `adb tcpip` sends video and input unencrypted over the LAN and leaves port 5555 open until
 `adb usb` or a reboot. Wireless debugging is paired and TLS-encrypted, and reconnects by
@@ -168,8 +168,10 @@ Proposal:
 - Phonestra offers Wireless debugging only: pair once, then auto-connect.
 - Discovery only considers `_adb-tls-connect._tcp` services whose `ro.serialno` matches a
   known device. Your LAN already has another device advertising open adb (`_adb._tcp`).
-- Defaults: Wi-Fi jitter buffer 30 ms (adjustable), USB 0 ms.
+- Defaults: Wi-Fi jitter buffer 30 ms (adjustable), USB 0 ms. (As built: 50 ms, D-023.)
 - On Wi-Fi, keep-active is always on (FINDINGS §5).
+- As built (D-023, D-024): `adb tcpip` exists in the core and CLI only; the app's phone scanner
+  lists `_adb-tls-connect._tcp` phones (unpaired ones too, to pair them) and never `_adb._tcp`.
 
 ## D-016 Releases and an installer from the start (pulled forward from Phase 6) — Decided (2026-12-11)
 You asked for end-to-end use and installation now, like `tetractius/claude-code-board`, with an
@@ -609,6 +611,48 @@ Builds on FINDINGS §8 (Phase 0 Wi-Fi runs) and the plan's Phase 4b.
   needs a design for the warning.
 - **Locked phone**: the scrcpy display is `ALWAYS_UNLOCKED`, so the lock screen may not cover
   DeX in the window. To be confirmed by hand (checklist 4b).
+
+## D-024 Self-contained adb and a phone scanner — Decided (2026-12-12)
+Asked by you after 0.5: "make the package more self standing and redistribute adb", and "a
+scanner that scans for local wireless debugger enabled [phones] and allow to connect to it".
+
+**adb: downloaded from Google on first run, never redistributed** (your choice, 2026-12-12)
+- Google's Platform-Tools come under the Android SDK License Agreement, which forbids
+  redistributing the SDK "or any part" except parts under open-source licences. adb's source is
+  Apache-2.0, but the binary is Google's build, so shipping it in a public release is a grey zone.
+  Building adb from AOSP ourselves would be clean but is a large build to maintain.
+- So, when no adb is found, the window says so and offers **Download adb…**. A dialog names what
+  is fetched (Platform-Tools 37.0.3, 16.6 MB, from dl.google.com), where it goes, and links
+  Google's terms. The app downloads with URLSession; the core checks the zip's SHA-256 and the
+  adb inside it, and keeps only adb, `NOTICE.txt` and `source.properties` in
+  `~/Library/Application Support/Phonestra/platform-tools/`.
+- The pinned URL and checksums live in manifest.toml `[platform_tools]`. The core embeds them; a
+  unit test checks they agree.
+- The resource locator tries a downloaded adb **last** (step 7). An adb you already have
+  (Homebrew, Android Studio, `$PATH`) wins, so two adb versions don't fight over the adb server.
+  The download is the same build Homebrew installs (adb SHA-256 `a1c4253c…`), so they agree
+  anyway.
+- Linux: Phase 5 (`platform_tools_offer()` returns none there until a Linux zip is pinned).
+
+**Phones on Wi-Fi (scanner)**: Device › Phones on Wi-Fi…, the menu-bar menu, and the "no phone"
+placeholder.
+- Every 2 s while open: one `adb mdns services`, one `adb devices -l` and adb's known hosts
+  (~50 ms). It lists each `_adb-tls-connect._tcp` phone with its serial (from the mDNS name
+  `adb-<serial>-<suffix>`), address, model when adb knows it, and whether it is paired,
+  connected, or showing a pairing code.
+- **Connect** (paired phones): `adb connect` by the core if adb's mDNS hasn't connected it yet,
+  then a Wi-Fi session on **that** phone. Sessions now carry a device id, so reconnects and
+  switches return to the same phone, and kept windows are only restored to their own phone.
+- **Pair…** (unpaired phones): the pairing window, in code mode with the address filled in when
+  the phone already shows its pairing code, else QR. Pairing needs the code or QR shown on that
+  phone, which is its owner's consent.
+- **Never listed**: `_adb._tcp` (open, unencrypted adb). One is a neighbour's device on this LAN
+  (FINDINGS §8). The core's `connect_wifi_phone` refuses anything not listed as paired.
+- As built, after the first live run (FINDINGS §16): with its screen off, as during a session, the
+  phone drops out of `adb mdns services` every few seconds. So a phone adb is connected to over
+  Wireless debugging is listed even when its announcement is missed. The window keeps a phone
+  for 10 s after the last scan that saw it. `connect_wifi_phone` scans up to 4 times, 0.5 s
+  apart.
 
 ## D-010 App icon — Decided (placeholder, 2026-12-11)
 Grey and orange, "a phone seen through a window frame". Source `assets/icon/phonestra.svg`

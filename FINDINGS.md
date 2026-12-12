@@ -537,3 +537,19 @@ hiccups (intervals more than twice the median), stalls (> 200 ms) and pacer re-a
   (`S/video/NewDisplayCapture.java:224-228`; confirmed in `dumpsys display`). In stock Android
   the lock screen then doesn't cover it, so DeX may be usable from the Mac while the phone is
   locked. Checklist 4b asks you to confirm this; One UI may differ.
+
+## 16. Phase 4c measurements (adb download, Phones on Wi-Fi; 2026-12-12)
+- **adb download** (dev build with `PHONESTRA_IGNORE_INSTALLED_ADB=1`): Platform-Tools 37.0.3,
+  16.6 MB from dl.google.com, plus the checksum checks and unzip, took 1.5 s on this
+  connection. The session was up over USB 1.8 s later.
+- **mDNS with the screen off**: during a USB session (the phone's screen off), the scanner's
+  2-second scans saw the phone's `_adb-tls-connect._tcp` service in only every other scan
+  (1, 0, 1, 0, 1, 0, 1 phones over 36 s). This was while adb stayed connected to it over Wi-Fi.
+  After the session, 8 of 8 one-second samples listed it. Hence the as-built notes in D-024;
+  with them, the list stayed at 1 phone for the whole of the second run.
+- **Connect from the list** (same phone, from USB): from the click to the Wi-Fi session up took
+  2.0 s, then "2 back by DeX itself" and "windows back: 2 of 2". The phone's settings were
+  restored after the final disconnect.
+- `phonestra phones` (CLI) on this network: 0.34 s, one phone. The neighbour's open adb port
+  was advertised at the time and left out.
+

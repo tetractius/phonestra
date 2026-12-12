@@ -145,3 +145,39 @@ final class WindowRestoreTests: XCTestCase {
         XCTAssertFalse(WindowTitle.streaming(transport: .usb, fps: 60, kbitPerSecond: 7900).contains("Mbit/s"))
     }
 }
+
+final class WifiPhoneTests: XCTestCase {
+    func testRowsOfferConnectPairOrInUse() {
+        let mine = WifiPhone(deviceId: "R5CX00TEST01", hostPort: "192.168.1.50:37123", paired: true, connected: true, model: "SM_S928B")
+        let stranger = WifiPhone(deviceId: "R5CX00TEST02", hostPort: "192.168.1.60:39001", paired: false, connected: false)
+        XCTAssertEqual(mine.displayName, "SM-S928B")
+        XCTAssertEqual(stranger.displayName, "Android phone")
+        XCTAssertEqual(mine.detail, "R5CX00TEST01 · 192.168.1.50")
+        XCTAssertEqual(mine.action(sessionDeviceId: nil, sessionTransport: nil), .connect)
+        XCTAssertEqual(mine.action(sessionDeviceId: "R5CX00TEST01", sessionTransport: .usb), .connect, "switch to Wi-Fi")
+        XCTAssertEqual(mine.action(sessionDeviceId: "R5CX00TEST01", sessionTransport: .wifi), .inUse)
+        XCTAssertEqual(stranger.action(sessionDeviceId: "R5CX00TEST01", sessionTransport: .wifi), .pair)
+        XCTAssertEqual(mine.status, "Connected over Wi-Fi")
+        XCTAssertEqual(stranger.status, "Not paired with this Mac")
+        var showingCode = stranger
+        showingCode.pairingHostPort = "192.168.1.60:41234"
+        XCTAssertEqual(showingCode.status, "Showing a pairing code")
+        XCTAssertEqual(WifiPhone(deviceId: "X", hostPort: "[fe80::1]:5", paired: true, connected: false).detail, "X · [fe80::1]")
+        XCTAssertEqual(WifiPhone(deviceId: "X", hostPort: "", paired: true, connected: true).detail, "X")
+    }
+
+    func testListKeepsAPhoneAScanMissedForTenSeconds() {
+        let mine = WifiPhone(deviceId: "R5CX00TEST01", hostPort: "192.168.1.50:37123", paired: true, connected: true)
+        let stranger = WifiPhone(deviceId: "R5CX00TEST02", hostPort: "192.168.1.60:39001", paired: false, connected: false)
+        var list = WifiPhoneList()
+        let t0 = Date(timeIntervalSince1970: 1_000)
+        XCTAssertEqual(list.update([stranger, mine], now: t0), [mine, stranger], "paired first")
+        XCTAssertEqual(list.update([], now: t0 + 2), [mine, stranger], "a scan that missed both")
+        // Connected, announcement missed: the address seen before is kept.
+        var unannounced = mine
+        unannounced.hostPort = ""
+        XCTAssertEqual(list.update([unannounced], now: t0 + 9), [mine, stranger])
+        XCTAssertEqual(list.update([unannounced], now: t0 + 11), [mine], "gone after 10 s")
+        XCTAssertEqual(list.update([], now: t0 + 22), [])
+    }
+}

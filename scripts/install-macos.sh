@@ -12,7 +12,7 @@
 #  4. signs it with a certificate that lives only on this Mac ("Phonestra Local Signing", created
 #     on the first run in your login keychain). macOS ties permissions such as Accessibility to the
 #     app's signature; a certificate that stays the same keeps those permissions across updates;
-#  5. checks that adb is available, and opens the app.
+#  5. checks whether adb is available (the app can download it), and opens the app.
 #
 # It never asks for or handles your password. macOS may show one keychain prompt the first time
 # the certificate is used ("codesign wants to sign using key…"): choose "Always Allow".
@@ -137,13 +137,15 @@ for c in "$(command -v adb 2>/dev/null || true)" \
          "$("${SHELL:-/bin/zsh}" -lc 'command -v adb' 2>/dev/null || true)" \
          "${ANDROID_HOME:+$ANDROID_HOME/platform-tools/adb}" \
          "$HOME/Library/Android/sdk/platform-tools/adb" \
-         /opt/homebrew/bin/adb /usr/local/bin/adb; do
+         /opt/homebrew/bin/adb /usr/local/bin/adb \
+         "$HOME/Library/Application Support/Phonestra/platform-tools/adb"; do
   if [ -n "$c" ] && [ -x "$c" ]; then ADB="$c"; break; fi
 done
 if [ -n "$ADB" ]; then
   say "Found $ADB ($("$ADB" version 2>/dev/null | sed -n 1p))."
 else
-  say "adb was not found. Phonestra needs it to talk to the phone. Install it with Homebrew:"
+  say "adb was not found. Phonestra needs it to talk to the phone: the app offers to download"
+  say "it from Google on first launch (17 MB). Or install it yourself with Homebrew:"
   say "    brew install --cask android-platform-tools"
 fi
 

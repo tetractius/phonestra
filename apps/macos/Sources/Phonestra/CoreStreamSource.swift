@@ -12,6 +12,7 @@ final class CoreStreamSource: StreamSource, @unchecked Sendable {
     private let lock = NSLock()
     private var session: FfiSession?
     private var lastTransport: PhoneTransport?
+    private var lastDeviceId: String?
     private static let logForwarder = CoreLogForwarder()
     /// Input calls run here, in order, so the main thread never waits on the core (D-020 says
     /// they're cheap; this keeps a stalled control socket from freezing the UI all the same).
@@ -36,8 +37,22 @@ final class CoreStreamSource: StreamSource, @unchecked Sendable {
     }
 
     func start(preset: Preset, input: InputOptions, connection: ConnectOptions, listener: StreamListener) throws {
-        let devices: [FfiDevice]
+        var devices: [FfiDevice]
         do { devices = try core.devices() } catch { throw StreamError(core: error) }
+        // Phones on Wi-Fi ▸ Connect for a paired phone adb's mDNS hasn't connected yet (D-024).
+        if let id = connection.deviceId, connection.transport == .only(.wifi),
+           !devices.contains(where: { $0.id == id && $0.endpoints.contains { $0.transport == .wifi && $0.state == "ready" } }) {
+            do {
+                try connectWifiPhone(deviceId: id)
+                for _ in 0..<10 {
+                    devices = (try? core.devices()) ?? devices
+                    if devices.contains(where: { $0.id == id && $0.endpoints.contains { $0.transport == .wifi && $0.state == "ready" } }) { break }
+                    Thread.sleep(forTimeInterval: 0.3)
+                }
+            } catch {
+                Log.shared.warn("adb connect for \(id): \(error)", tag: "core")
+            }
+        }
         Log.shared.info("devices: \(devices.map { "\($0.model) [\($0.id)] " + $0.endpoints.map { "\($0.transport)=\($0.state)" }.joined(separator: ",") })", tag: "core")
 
         // The first phone with a usable endpoint on the wanted transport (the core picks the
@@ -45,7 +60,12 @@ final class CoreStreamSource: StreamSource, @unchecked Sendable {
         var wanted: FfiTransport?
         if case .only(let transport) = connection.transport { wanted = FfiTransport(transport) }
         func usable(_ e: FfiEndpoint) -> Bool { e.state == "ready" && (wanted == nil || e.transport == wanted) }
-        guard let device = devices.first(where: { $0.endpoints.contains(where: usable) }) else {
+        if let id = connection.deviceId, !devices.contains(where: { $0.id == id && $0.endpoints.contains(where: usable) }) {
+            throw StreamError.deviceNotFound(message: wanted == .wifi
+                ? "That phone isn't reachable over Wi-Fi yet. On the phone: Settings › Developer options › Wireless debugging: On, on the same Wi-Fi as this Mac."
+                : "That phone isn't connected any more.")
+        }
+        guard let device = devices.first(where: { (connection.deviceId == nil || $0.id == connection.deviceId) && $0.endpoints.contains(where: usable) }) else {
             if let waiting = devices.first(where: { $0.endpoints.contains { $0.state == "unauthorized" } }) {
                 throw StreamError.deviceUnauthorized(message: "\(waiting.model) is waiting for you to allow USB debugging.")
             }
@@ -70,6 +90,7 @@ final class CoreStreamSource: StreamSource, @unchecked Sendable {
             lock.withLock {
                 self.session = session
                 self.lastTransport = transport
+                self.lastDeviceId = device.id
             }
         } catch {
             throw StreamError(core: error)
@@ -77,6 +98,7 @@ final class CoreStreamSource: StreamSource, @unchecked Sendable {
     }
 
     var transport: PhoneTransport? { lock.withLock { lastTransport } }
+    var deviceId: String? { lock.withLock { lastDeviceId } }
 
     /// After a drop or for a transport switch: the windows stay on the phone (D-023).
     func stopKeepingWindows() -> [Int32] {
@@ -229,6 +251,38 @@ extension CoreStreamSource: WirelessPairing {
 
     func pair(hostPort: String, code: String) throws -> String {
         do { return try core.pair(hostPort: hostPort, password: code).pairedTo } catch { throw StreamError(core: error) }
+    }
+}
+
+// MARK: Phones on Wi-Fi (D-024)
+
+extension CoreStreamSource: WifiScanning {
+    func scanWifiPhones() throws -> [WifiPhone] {
+        do {
+            return try core.scanWifiPhones().map {
+                WifiPhone(deviceId: $0.deviceId, hostPort: $0.hostPort, paired: $0.paired, connected: $0.connected,
+                          model: $0.model, pairingHostPort: $0.pairingHostPort)
+            }
+        } catch {
+            throw StreamError(core: error)
+        }
+    }
+
+    func connectWifiPhone(deviceId: String) throws {
+        do { _ = try core.connectWifiPhone(deviceId: deviceId) } catch { throw StreamError(core: error) }
+    }
+}
+
+// MARK: adb from Google (D-024)
+
+enum CoreAdbDownload {
+    static func offer() -> AdbOffer? {
+        platformToolsOffer().map { AdbOffer(version: $0.version, url: URL(string: $0.url)!, sizeBytes: Int64($0.sizeBytes), termsURL: URL(string: $0.termsUrl)!) }
+    }
+
+    /// Checks the zip and installs its adb into `stateDir`. Blocks ~1 s.
+    static func install(zip: URL, stateDir: URL) throws -> String {
+        do { return try installPlatformTools(zipPath: zip.path, stateDir: stateDir.path) } catch { throw StreamError(core: error) }
     }
 }
 

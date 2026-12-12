@@ -46,9 +46,10 @@ impl fmt::Display for Error {
             Error::AdbNotFound { searched } => {
                 write!(
                     f,
-                    "adb (Android platform-tools) was not found. Install it with \
-                     `brew install --cask android-platform-tools` on macOS, or your distribution's \
-                     `adb` package on Linux, or set PHONESTRA_ADB to the adb executable."
+                    "adb (Android platform-tools) was not found. The Phonestra app can download it \
+                     from Google; or install it with `brew install --cask android-platform-tools` \
+                     on macOS, or your distribution's `adb` package on Linux, or set PHONESTRA_ADB \
+                     to the adb executable."
                 )?;
                 write_searched(f, searched)
             }

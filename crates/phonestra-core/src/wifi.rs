@@ -442,6 +442,124 @@ pub fn wifi_status(adb: &Adb, device_id: &str) -> Result<WifiState> {
     Ok(decide_wifi_state(device_id, &endpoints, &services, &known_wifi_guids()))
 }
 
+// ---- Phones on this network (D-024 scanner) ------------------------------------------------------
+
+/// A phone on the local network with Wireless debugging on ([`scan_wifi_phones`]). Only
+/// `_adb-tls-connect._tcp` services count: an open `_adb._tcp` port is never listed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WifiPhone {
+    /// `ro.serialno`, from the mDNS name `adb-<serial>-<suffix>`.
+    pub device_id: String,
+    /// Its Wireless debugging service, `ip:port`; empty for a connected phone whose mDNS
+    /// announcement adb missed this time (a phone with its screen off answers irregularly).
+    pub host_port: String,
+    /// This computer has paired with it (adb's known hosts).
+    pub paired: bool,
+    /// adb has a ready Wi-Fi endpoint for it.
+    pub connected: bool,
+    /// adb's `model:` (e.g. `SM_S928B`) when it lists the phone; `None` for phones never connected.
+    pub model: Option<String>,
+    /// The phone shows "Pair device with pairing code" right now: its pairing service's `ip:port`.
+    pub pairing_host_port: Option<String>,
+}
+
+/// `adb-<serial>-<suffix>` → `<serial>`.
+pub(crate) fn device_id_from_instance(instance: &str) -> Option<&str> {
+    let (id, suffix) = instance.strip_prefix("adb-")?.rsplit_once('-')?;
+    (!id.is_empty() && !suffix.is_empty()).then_some(id)
+}
+
+/// The decision of [`scan_wifi_phones`] (unit-tested): one entry per advertised phone, plus any
+/// phone adb is connected to over Wireless debugging (`adb-<serial>-<suffix>._adb-tls-connect._tcp`)
+/// whose announcement this `adb mdns services` missed: during a session the phone's screen is
+/// off and its mDNS answers come and go (measured: listed, then not, every few seconds). Sorted
+/// paired first, then by id.
+pub(crate) fn decide_wifi_phones(listed: &[(device::Endpoint, Option<String>)], services: &[MdnsService], known_guids: &[String]) -> Vec<WifiPhone> {
+    let paired = |id: &str| {
+        let prefix = format!("adb-{id}-");
+        known_guids.iter().any(|g| g.starts_with(&prefix))
+    };
+    let mut phones: Vec<WifiPhone> = Vec::new();
+    for s in services.iter().filter(|s| s.kind == MdnsKind::TlsConnect) {
+        let Some(id) = device_id_from_instance(&s.instance) else { continue };
+        if phones.iter().any(|p| p.device_id == id) {
+            continue;
+        }
+        let tls_serial = format!("{}{TLS_SERIAL_SUFFIX}", s.instance);
+        let listed_here = listed.iter().find(|(e, _)| e.transport == Transport::Wifi && (e.serial == tls_serial || e.serial == s.host_port));
+        phones.push(WifiPhone {
+            device_id: id.to_string(),
+            host_port: s.host_port.clone(),
+            paired: paired(id),
+            connected: listed_here.is_some_and(|(e, _)| e.state == EndpointState::Ready),
+            model: listed_here.and_then(|(_, m)| m.clone()),
+            pairing_host_port: services
+                .iter()
+                .find(|p| p.kind == MdnsKind::TlsPairing && p.instance == s.instance)
+                .map(|p| p.host_port.clone()),
+        });
+    }
+    for (e, model) in listed {
+        let Some(instance) = e.serial.strip_suffix(TLS_SERIAL_SUFFIX) else { continue };
+        let Some(id) = device_id_from_instance(instance) else { continue };
+        if e.state != EndpointState::Ready || phones.iter().any(|p| p.device_id == id) {
+            continue;
+        }
+        phones.push(WifiPhone {
+            device_id: id.to_string(),
+            host_port: String::new(),
+            paired: paired(id),
+            connected: true,
+            model: model.clone(),
+            pairing_host_port: None,
+        });
+    }
+    phones.sort_by(|a, b| b.paired.cmp(&a.paired).then_with(|| a.device_id.cmp(&b.device_id)));
+    phones
+}
+
+/// Phones on this network with Wireless debugging on: one `adb mdns services`, one
+/// `adb devices -l`, adb's known-hosts file. Never connects to anything. ~50 ms.
+pub fn scan_wifi_phones(adb: &Adb) -> Result<Vec<WifiPhone>> {
+    let services = mdns_services(adb)?;
+    let listed = device::parse_devices_l(&adb.run(&["devices", "-l"], DEFAULT_TIMEOUT)?.stdout);
+    Ok(decide_wifi_phones(&listed, &services, &known_wifi_guids()))
+}
+
+/// `adb connect` to a **paired** phone's Wireless debugging service (adb's mDNS normally does
+/// this by itself within seconds). Refuses anything [`scan_wifi_phones`] doesn't list as paired
+/// right now, so it can never reach an open `_adb._tcp` port or a stranger's phone. Returns its
+/// `ip:port` (empty if it was already connected and adb missed its announcement).
+pub fn connect_wifi_phone(adb: &Adb, device_id: &str) -> Result<String> {
+    // The phone's announcements come and go (see decide_wifi_phones): a few scans, 0.5 s apart.
+    let mut found = None;
+    for attempt in 0..4 {
+        if attempt > 0 {
+            thread::sleep(Duration::from_millis(500));
+        }
+        if let Some(p) = scan_wifi_phones(adb)?.into_iter().find(|p| p.device_id == device_id) {
+            found = Some(p);
+            break;
+        }
+    }
+    let phone = found.ok_or_else(|| Error::TransportUnavailable { device: device_id.to_string(), transport: Transport::Wifi })?;
+    if !phone.paired {
+        return Err(Error::Pairing(format!("{device_id} isn't paired with this computer yet: pair it first")));
+    }
+    if phone.connected {
+        return Ok(phone.host_port.clone());
+    }
+    check_host_port(&phone.host_port)?;
+    let out = adb.run(&["connect", &phone.host_port], DEFAULT_TIMEOUT)?;
+    let said = format!("{}{}", out.stdout, out.stderr);
+    if said.contains("connected to") {
+        crate::info!("connected to {device_id} over Wi-Fi ({})", phone.host_port);
+        Ok(phone.host_port.clone())
+    } else {
+        Err(Error::Pairing(format!("adb connect {}: {}", phone.host_port, said.trim())))
+    }
+}
+
 // ---- "Wi-Fi through USB": adb tcpip (unencrypted fallback) ---------------------------------------
 
 /// The phone's Wi-Fi IPv4 address from `ip -f inet addr show wlan0` (`inet <a.b.c.d>/<n> …`).
@@ -597,6 +715,43 @@ adb-192168150	_adb._tcp	192.168.1.77:5555\n\
 adb-R5CX00TEST01-gQ7xYz	_adb-tls-connect._tcp	192.168.1.50:37123\n\
 adb-R5CX00TEST01-gQ7xYz	_adb-tls-pairing._tcp	192.168.1.50:41234\n\
 \n";
+
+    #[test]
+    fn scanner_lists_tls_phones_only_and_marks_paired_connected_pairing() {
+        let services = parse_mdns_services(&format!("{SERVICES}adb-R5CX00TEST02-aB3dEf\t_adb-tls-connect._tcp\t192.168.1.60:39001\n"));
+        let listed = device::parse_devices_l(
+            "List of devices attached\nadb-R5CX00TEST01-gQ7xYz._adb-tls-connect._tcp device product:x model:SM_S928B device:e3q transport_id:9\n",
+        );
+        let phones = decide_wifi_phones(&listed, &services, &["adb-R5CX00TEST01-gQ7xYz".to_string()]);
+        assert_eq!(phones.len(), 2, "the open _adb._tcp port is never listed: {phones:?}");
+        assert_eq!(
+            phones[0],
+            WifiPhone {
+                device_id: "R5CX00TEST01".into(),
+                host_port: "192.168.1.50:37123".into(),
+                paired: true,
+                connected: true,
+                model: Some("SM_S928B".into()),
+                pairing_host_port: Some("192.168.1.50:41234".into()),
+            }
+        );
+        assert_eq!(phones[1].device_id, "R5CX00TEST02");
+        assert!(!phones[1].paired && !phones[1].connected && phones[1].model.is_none() && phones[1].pairing_host_port.is_none());
+        // Same phone, not connected yet, nothing paired.
+        let phones = decide_wifi_phones(&[], &services, &[]);
+        assert!(phones.iter().all(|p| !p.paired && !p.connected));
+        // Connected, but this `adb mdns services` missed its announcement (screen off): still
+        // listed, without an address; a connecting (not ready) endpoint alone isn't.
+        let phones = decide_wifi_phones(&listed, &[], &["adb-R5CX00TEST01-gQ7xYz".to_string()]);
+        assert_eq!(phones.len(), 1);
+        assert_eq!((phones[0].device_id.as_str(), phones[0].host_port.as_str()), ("R5CX00TEST01", ""));
+        assert!(phones[0].paired && phones[0].connected && phones[0].model.as_deref() == Some("SM_S928B"));
+        let offline = device::parse_devices_l("List of devices attached\nadb-R5CX00TEST01-gQ7xYz._adb-tls-connect._tcp offline transport_id:9\n");
+        assert!(decide_wifi_phones(&offline, &[], &[]).is_empty());
+        assert_eq!(device_id_from_instance("adb-R5CX00TEST01-gQ7xYz"), Some("R5CX00TEST01"));
+        assert_eq!(device_id_from_instance("adb-192168150"), None);
+        assert_eq!(device_id_from_instance("phonestra-abc"), None);
+    }
 
     #[test]
     fn parses_mdns_services() {

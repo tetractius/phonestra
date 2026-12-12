@@ -44,3 +44,17 @@ apk = "android/out/phonestra-clipboard.apk"
 helper_sha256 = "08d465f3771d4edbcfb517b62da48fe86b2e294469b953f866730ea5aa6272cf"
 apk_sha256 = "2463a540ccdb913bf1b11ea9019033535df126c125bbdf9d233dbfe408c1bdb3"
 apk_signing_cert_sha256 = "4380ced0d13717eadfb8b05bedc6dce7206dc1d06899ead83816da20268c7eb9"
+
+# D-024: Android SDK Platform-Tools. Never redistributed (Google's Android SDK terms): when no adb
+# is found, the app offers to download this zip straight from Google, the core checks both
+# SHA-256s and keeps only adb (plus NOTICE.txt and source.properties) in the app's state folder.
+# The core embeds these values (crates/phonestra-core/src/resources.rs; a unit test checks they
+# agree). Linux: Phase 5. Release notes: https://developer.android.com/tools/releases/platform-tools
+[platform_tools]
+version = "37.0.3"
+terms_url = "https://developer.android.com/studio/terms"
+darwin_url = "https://dl.google.com/android/repository/platform-tools_r37.0.3-darwin.zip"
+darwin_size = "16597626"
+darwin_sha256 = "df21339b9371fef9b19264404338dc686f59a88a1dce634b963da344909001d6"
+# adb inside it: universal (arm64, x86_64), signed by Google (team EQHXZ8M8AV), system libraries only.
+darwin_adb_sha256 = "a1c4253c2f7336dd3e600689aef1c451ca0c74a614ea8495a79058fcd7299de3"

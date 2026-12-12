@@ -50,6 +50,87 @@ pub fn device_helper_cache_path() -> String {
     format!("{DEVICE_DIR}/cache/phonestra-helper-{}.jar", &HELPER_SHA256[..16])
 }
 
+// ---- D-024: adb downloaded from Google when none is installed ------------------------------------
+// From manifest.toml [platform_tools] (unit-tested). Never redistributed: the app downloads the
+// zip from Google (the person accepts Google's terms), the core checks it and keeps only adb.
+
+/// One pinned Android SDK Platform-Tools download for this OS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlatformToolsOffer {
+    pub version: &'static str,
+    pub url: &'static str,
+    pub size: u64,
+    pub sha256: &'static str,
+    /// SHA-256 of `platform-tools/adb` inside it.
+    pub adb_sha256: &'static str,
+    /// Google's Android SDK License Agreement, to link from the download button.
+    pub terms_url: &'static str,
+}
+
+pub const PLATFORM_TOOLS_VERSION: &str = "37.0.3";
+pub const PLATFORM_TOOLS_TERMS_URL: &str = "https://developer.android.com/studio/terms";
+const PLATFORM_TOOLS_DARWIN: PlatformToolsOffer = PlatformToolsOffer {
+    version: PLATFORM_TOOLS_VERSION,
+    url: "https://dl.google.com/android/repository/platform-tools_r37.0.3-darwin.zip",
+    size: 16_597_626,
+    sha256: "df21339b9371fef9b19264404338dc686f59a88a1dce634b963da344909001d6",
+    adb_sha256: "a1c4253c2f7336dd3e600689aef1c451ca0c74a614ea8495a79058fcd7299de3",
+    terms_url: PLATFORM_TOOLS_TERMS_URL,
+};
+
+/// The download for this OS; `None` where none is pinned yet (Linux: Phase 5).
+pub fn platform_tools_offer() -> Option<PlatformToolsOffer> {
+    cfg!(target_os = "macos").then_some(PLATFORM_TOOLS_DARWIN)
+}
+
+/// Where [`install_platform_tools`] puts adb: `<state_dir>/platform-tools/adb`.
+pub fn downloaded_adb_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("platform-tools").join(ADB_NAME)
+}
+
+/// Check a downloaded Platform-Tools zip against the pinned SHA-256s and install its adb (plus
+/// `NOTICE.txt` and `source.properties`) as [`downloaded_adb_path`], replacing an older copy.
+/// Uses `unzip` (`/usr/bin/unzip` on macOS). Blocks for a second or two.
+pub fn install_platform_tools(zip: &Path, state_dir: &Path) -> Result<PathBuf> {
+    let offer = platform_tools_offer().ok_or_else(|| Error::InvalidArgument("no adb download is pinned for this system".into()))?;
+    let actual = sha256_file(zip)?;
+    if actual != offer.sha256 {
+        return Err(Error::InvalidArgument(format!(
+            "the downloaded platform-tools zip is not the expected one (SHA-256 {actual}, expected {}); try again",
+            offer.sha256
+        )));
+    }
+    let final_dir = state_dir.join("platform-tools");
+    let partial = state_dir.join("platform-tools.partial");
+    let _ = std::fs::remove_dir_all(&partial);
+    std::fs::create_dir_all(&partial)?;
+    let unzip = if Path::new("/usr/bin/unzip").exists() { PathBuf::from("/usr/bin/unzip") } else { PathBuf::from("unzip") };
+    let files = ["platform-tools/adb", "platform-tools/NOTICE.txt", "platform-tools/source.properties"];
+    let mut cmd = Command::new(&unzip);
+    cmd.args(["-o", "-j", "-q"]).arg(zip).args(files).arg("-d").arg(&partial);
+    let out = crate::process::run(&mut cmd, Duration::from_secs(60))?;
+    if !out.status.is_some_and(|s| s.success()) {
+        let _ = std::fs::remove_dir_all(&partial);
+        return Err(Error::InvalidArgument(format!("could not unpack the platform-tools zip: {}", out.stderr.trim())));
+    }
+    let adb = partial.join(ADB_NAME);
+    let adb_sha = sha256_file(&adb)?;
+    if adb_sha != offer.adb_sha256 {
+        let _ = std::fs::remove_dir_all(&partial);
+        return Err(Error::InvalidArgument(format!("adb inside the zip is not the expected one (SHA-256 {adb_sha})")));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&adb, std::fs::Permissions::from_mode(0o755))?;
+    }
+    let _ = std::fs::remove_dir_all(&final_dir);
+    std::fs::rename(&partial, &final_dir)?;
+    let installed = downloaded_adb_path(state_dir);
+    crate::info!("installed adb {} from Google's platform-tools at {}", offer.version, installed.display());
+    Ok(installed)
+}
+
 /// Files the core needs, resolved to absolute paths.
 #[derive(Debug, Clone)]
 pub struct Resources {
@@ -70,11 +151,20 @@ pub struct ResourceLocator {
     /// `Phonestra.app/Contents/Resources` on macOS, `$APPDIR/usr/share/phonestra` in the AppImage.
     /// `None` in development (cargo run / tests).
     pub bundle_dir: Option<PathBuf>,
+    /// The app's state folder (`~/Library/Application Support/Phonestra`), where a downloaded adb
+    /// lives ([`downloaded_adb_path`], D-024). `None`: not searched.
+    pub state_dir: Option<PathBuf>,
 }
 
 impl ResourceLocator {
     pub fn new(bundle_dir: Option<PathBuf>) -> Self {
-        Self { bundle_dir }
+        Self { bundle_dir, state_dir: None }
+    }
+
+    /// Also look for an adb the app downloaded into `state_dir` (D-024).
+    pub fn with_state_dir(mut self, state_dir: Option<PathBuf>) -> Self {
+        self.state_dir = state_dir;
+        self
     }
 
     /// Find adb and the server, then verify the server's SHA-256 against [`SERVER_SHA256`].
@@ -90,6 +180,9 @@ impl ResourceLocator {
     /// 5. `$ANDROID_HOME/platform-tools/adb`, `$ANDROID_SDK_ROOT/platform-tools/adb`
     /// 6. the SDK's default location: `~/Library/Android/sdk/platform-tools/adb` (macOS),
     ///    `~/Android/Sdk/platform-tools/adb` (Linux)
+    /// 7. the adb the app downloaded from Google: `<state_dir>/platform-tools/adb` (D-024)
+    ///
+    /// `PHONESTRA_IGNORE_INSTALLED_ADB=1` (testing the download) skips 2–6.
     ///
     /// Server, first match wins:
     /// 1. `$PHONESTRA_SERVER`
@@ -171,6 +264,10 @@ impl ResourceLocator {
             }
             crate::warn!("PHONESTRA_ADB={} is not an executable file; searching elsewhere", p.display());
         }
+        if std::env::var_os("PHONESTRA_IGNORE_INSTALLED_ADB").is_some_and(|v| v == "1") {
+            crate::warn!("PHONESTRA_IGNORE_INSTALLED_ADB=1: only a downloaded adb is used");
+            return self.downloaded_adb(&mut searched).ok_or(Error::AdbNotFound { searched });
+        }
         // 2. <bundle_dir>/adb
         if let Some(p) = self.bundle_dir.as_ref().and_then(|dir| try_path(dir.join(ADB_NAME), &mut searched)) {
             return Ok(p);
@@ -210,7 +307,17 @@ impl ResourceLocator {
                 return Ok(p);
             }
         }
+        // 7. downloaded by the app
+        if let Some(p) = self.downloaded_adb(&mut searched) {
+            return Ok(p);
+        }
         Err(Error::AdbNotFound { searched })
+    }
+
+    fn downloaded_adb(&self, searched: &mut Vec<PathBuf>) -> Option<PathBuf> {
+        let p = downloaded_adb_path(self.state_dir.as_ref()?);
+        searched.push(p.clone());
+        is_executable(&p).then_some(p)
     }
 
     /// The server half of [`ResourceLocator::locate`] (no checksum check).
@@ -308,6 +415,69 @@ mod tests {
             }
         }
         panic!("{section}.{key} not in manifest.toml");
+    }
+
+    #[test]
+    fn platform_tools_constants_match_manifest() {
+        let o = PLATFORM_TOOLS_DARWIN;
+        assert_eq!(o.version, manifest_value("platform_tools", "version"));
+        assert_eq!(o.terms_url, manifest_value("platform_tools", "terms_url"));
+        assert_eq!(o.url, manifest_value("platform_tools", "darwin_url"));
+        assert_eq!(o.size.to_string(), manifest_value("platform_tools", "darwin_size"));
+        assert_eq!(o.sha256, manifest_value("platform_tools", "darwin_sha256"));
+        assert_eq!(o.adb_sha256, manifest_value("platform_tools", "darwin_adb_sha256"));
+        assert!(o.url.starts_with("https://dl.google.com/") && o.url.contains(o.version));
+    }
+
+    #[test]
+    fn downloaded_adb_is_the_last_place_searched() {
+        let dir = std::env::temp_dir().join(format!("phonestra-adb-test-{}", std::process::id()));
+        let locator = ResourceLocator::new(None).with_state_dir(Some(dir.clone()));
+        let mut searched = Vec::new();
+        assert_eq!(locator.downloaded_adb(&mut searched), None, "nothing downloaded yet");
+        assert_eq!(searched, vec![dir.join("platform-tools").join(ADB_NAME)]);
+        std::fs::create_dir_all(dir.join("platform-tools")).unwrap();
+        std::fs::write(downloaded_adb_path(&dir), b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(downloaded_adb_path(&dir), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(locator.downloaded_adb(&mut Vec::new()), Some(downloaded_adb_path(&dir)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_rejects_a_zip_with_the_wrong_checksum() {
+        let dir = std::env::temp_dir().join(format!("phonestra-pt-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip = dir.join("not-platform-tools.zip");
+        std::fs::write(&zip, b"PK not really").unwrap();
+        if platform_tools_offer().is_some() {
+            let e = install_platform_tools(&zip, &dir).unwrap_err().to_string();
+            assert!(e.contains("not the expected one"), "{e}");
+            assert!(!downloaded_adb_path(&dir).exists());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "needs PHONESTRA_TEST_PLATFORM_TOOLS_ZIP: the real platform-tools download"]
+    fn installs_the_real_platform_tools_zip() {
+        let Some(zip) = env_path("PHONESTRA_TEST_PLATFORM_TOOLS_ZIP") else { return };
+        let dir = std::env::temp_dir().join(format!("phonestra-pt-real-{}", std::process::id()));
+        let adb = install_platform_tools(&zip, &dir).unwrap();
+        assert_eq!(adb, downloaded_adb_path(&dir));
+        assert!(is_executable(&adb));
+        assert!(dir.join("platform-tools/NOTICE.txt").is_file() && dir.join("platform-tools/source.properties").is_file());
+        // `adb version` doesn't start or touch the adb server.
+        let out = Command::new(&adb).arg("version").output().unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains(PLATFORM_TOOLS_VERSION));
+        assert_eq!(ResourceLocator::new(None).with_state_dir(Some(dir.clone())).downloaded_adb(&mut Vec::new()), Some(adb.clone()));
+        // Installing again replaces it cleanly.
+        assert_eq!(install_platform_tools(&zip, &dir).unwrap(), adb);
+        assert!(!dir.join("platform-tools.partial").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

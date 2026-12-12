@@ -20,7 +20,7 @@ enum ErrorAlert {
         switch streamError {
         case .adbNotFound(let message):
             alert.messageText = title ?? "adb is not installed"
-            alert.informativeText = "\(message)\n\nPhonestra talks to the phone through Android's adb. Install it with Homebrew:\n\n\(adbInstallCommand)\n\nthen connect again."
+            alert.informativeText = "\(message)\n\nPhonestra talks to the phone through Android's adb. The Phonestra window offers to download it from Google, or install it with Homebrew:\n\n\(adbInstallCommand)\n\nthen connect again."
             button("OK")
             button("Copy Command") {
                 NSPasteboard.general.clearContents()

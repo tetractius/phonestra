@@ -67,6 +67,8 @@ public protocol StreamSource: AnyObject, Sendable {
     func start(preset: Preset, input: InputOptions, connection: ConnectOptions, listener: StreamListener) throws
     /// The running (or last) session's transport; nil for sources without a phone.
     var transport: PhoneTransport? { get }
+    /// The running (or last) session's phone (`ro.serialno`); nil for sources without a phone.
+    var deviceId: String? { get }
     /// Stops like `stop()` but leaves the phone's windows alive (they move to the phone's own
     /// display) and returns their tasks, for the next session's `restoreTasks`. Also after the
     /// session ended by itself (Wi-Fi drop, cable pulled).
@@ -138,6 +140,7 @@ extension StreamSource {
     }
     public func setScreenOff(_ on: Bool) {}
     public var transport: PhoneTransport? { nil }
+    public var deviceId: String? { nil }
     public func stopKeepingWindows() -> [Int32] {
         stop()
         return []

@@ -8,10 +8,11 @@ clipboard (text and images) drive it. Works with Samsung DeX.
 
 *Phonestra* = phone + *finestra*, Italian for "window".
 
-> **Status: preview (0.5).** The Mac app shows the phone's DeX desktop live (up to 120 fps over
+> **Status: preview (0.6).** The Mac app shows the phone's DeX desktop live (up to 120 fps over
 > USB), switches presets without losing windows, takes your Mac keyboard and trackpad, shares
 > the clipboard both ways (text and images), connects when you plug the phone in, lives in
-> the menu bar, and works over Wi-Fi too. Linux comes next ([roadmap](ROADMAP.md)).
+> the menu bar, and works over Wi-Fi too. It needs nothing else installed: it can fetch adb
+> from Google itself. Linux comes next ([roadmap](ROADMAP.md)).
 > Measurements are in [FINDINGS.md](FINDINGS.md), design choices in [DECISIONS.md](DECISIONS.md).
 
 ![Phonestra's Mac window, connected over Wi-Fi, showing the phone's DeX desktop with Settings, Clock and Calculator windows and the ⌥Tab switcher open over them](docs/screenshots/mac-window.png)
@@ -60,6 +61,13 @@ no drivers, no kernel extensions, no virtual display on the Mac.
     - a Wi-Fi drop reconnects for up to 2 minutes and brings your windows back;
     - Switch to USB / Switch to Wi-Fi keep your windows, and so does unplugging the cable;
     - 4K becomes 1920x1200 on Wi-Fi; Quality › Wi-Fi Bit Rate offers 4 to 16 Mbit/s.
+  - Self-contained (0.6):
+    - no Homebrew needed: when the Mac has no adb, Phonestra offers to download it from Google
+      (see Requirements);
+    - Device › Phones on Wi-Fi… lists the phones on your network with Wireless debugging on.
+      A paired phone connects with one click (from USB too, keeping your windows); another
+      phone pairs first, with the code or QR code shown on it. Devices with an open,
+      unencrypted adb port are never listed.
   - Presets 1920x1200, 1920x1080, 1280x720 and 3840x2160, switched live without losing open
     windows.
   - Connects in about a second.
@@ -73,7 +81,10 @@ Details, limits and open questions: [FINDINGS.md](FINDINGS.md).
 - A phone with DeX on One UI 8 or later, with USB debugging enabled. Only a Galaxy S24 Ultra on
   One UI 9 has been tested.
 - A Mac with Apple Silicon.
-- adb: 0.x releases don't bundle it (`brew install --cask android-platform-tools`).
+- adb, Android's debugging tool. If the Mac doesn't have it, Phonestra offers to download it
+  from Google on first launch (Platform-Tools 37.0.3, 17 MB, checked against a fixed checksum;
+  only adb is kept). Phonestra doesn't redistribute it: Google's terms apply, and you accept
+  them there. An adb you already have (Homebrew, Android Studio) is used as is.
 
 ## Install
 

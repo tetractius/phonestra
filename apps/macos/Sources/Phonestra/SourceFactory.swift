@@ -63,6 +63,35 @@ enum SourceFactory {
         #endif
     }
 
+    /// The phone scanner through the core (D-024); nil without it.
+    static func makeScanner() -> WifiScanning? {
+        guard !usesDevFiles else { return nil }
+        #if PHONESTRA_CORE
+        return (try? make()) as? WifiScanning
+        #else
+        return nil
+        #endif
+    }
+
+    /// The pinned adb download (D-024); nil without the core or on systems with none pinned.
+    static var adbOffer: AdbOffer? {
+        #if PHONESTRA_CORE
+        CoreAdbDownload.offer()
+        #else
+        nil
+        #endif
+    }
+
+    /// Installs adb from a downloaded platform-tools zip into the app's state folder, where the
+    /// next `make()` finds it. Blocks ~1 s.
+    static func installAdb(zip: URL) throws -> String {
+        #if PHONESTRA_CORE
+        try CoreAdbDownload.install(zip: zip, stateDir: Log.defaultDirectory)
+        #else
+        throw StreamError.failed(message: "This build has no phone core.")
+        #endif
+    }
+
     /// May block (the core locates adb): call off the main thread.
     static func make() throws -> StreamSource {
         if usesDevFiles {

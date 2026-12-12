@@ -53,6 +53,7 @@
 //! phonestra-cli [-v] watch [--seconds <n>] # print the phone list on every change (adb track-devices)
 //! phonestra-cli [-v] repair                # restore settings left by a crashed session
 //! phonestra-cli [-v] mdns                  # adb mdns check + services (open `_adb._tcp` ports flagged, never used)
+//! phonestra-cli [-v] phones                # phones on this Wi-Fi with Wireless debugging on (D-024 scanner)
 //! phonestra-cli [-v] pair --code <123456> [--address <ip:port>]  # pairing-code flow
 //! phonestra-cli [-v] pair-qr [--timeout <s>]   # prints the QR text, waits for the phone to scan it, pairs
 //! phonestra-cli [-v] wifi-status [--device <id>]  # connected / advertised / paired-not-reachable / not-paired
@@ -132,6 +133,7 @@ fn main() -> ExitCode {
         "stream" => StreamArgs::parse(rest).and_then(stream),
         "repair" => no_options(rest).and_then(|()| repair()),
         "mdns" => no_options(rest).and_then(|()| mdns()),
+        "phones" => no_options(rest).and_then(|()| phones()),
         "pair" => pair(rest),
         "pair-qr" => pair_qr(rest),
         "wifi-status" => wifi_status(rest),
@@ -335,6 +337,21 @@ fn mdns() -> Result<bool> {
             MdnsKind::Other(t) => t.clone(),
         };
         println!("{}  {}  {kind}", s.instance, s.host_port);
+    }
+    Ok(true)
+}
+
+/// `phones`: the app's Phones on Wi-Fi list (D-024). Read-only: never connects.
+fn phones() -> Result<bool> {
+    let adb = adb_only()?;
+    let phones = wifi::scan_wifi_phones(&adb)?;
+    if phones.is_empty() {
+        println!("no phones with Wireless debugging on this network");
+    }
+    for p in &phones {
+        let status = if p.connected { "connected" } else if p.paired { "paired" } else { "not paired" };
+        let pairing = p.pairing_host_port.as_deref().map_or(String::new(), |h| format!(", pairing code shown at {h}"));
+        println!("{}  {}  {}  {status}{pairing}", p.device_id, p.model.as_deref().unwrap_or("-"), p.host_port);
     }
     Ok(true)
 }

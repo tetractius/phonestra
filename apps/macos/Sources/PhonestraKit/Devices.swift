@@ -113,12 +113,96 @@ public struct ConnectOptions: Equatable, Sendable {
     public var transport: Transport
     /// Wi-Fi bit rate in Mbit/s (the core's Wi-Fi profile otherwise; USB keeps its own).
     public var wifiBitRateMbps: Int
-    /// Root tasks of the previous session's display to bring back (reconnect, transport switch).
+    /// App window tasks of the previous session to bring back (reconnect, transport switch).
     public var restoreTasks: [Int32]
+    /// The phone (`ro.serialno`) to connect to; nil: the first one ready (D-024 picks one).
+    public var deviceId: String?
 
-    public init(transport: Transport = .auto, wifiBitRateMbps: Int = 8, restoreTasks: [Int32] = []) {
+    public init(transport: Transport = .auto, wifiBitRateMbps: Int = 8, restoreTasks: [Int32] = [], deviceId: String? = nil) {
         self.transport = transport
         self.wifiBitRateMbps = wifiBitRateMbps
         self.restoreTasks = restoreTasks
+        self.deviceId = deviceId
+    }
+}
+
+/// A phone on this network with Wireless debugging on (D-024 scanner, the core's
+/// `scanWifiPhones`). Open `_adb._tcp` ports never appear here.
+public struct WifiPhone: Equatable, Sendable {
+    /// `ro.serialno`.
+    public var deviceId: String
+    /// Its Wireless debugging service, `ip:port`; empty for a connected phone whose announcement
+    /// this scan missed.
+    public var hostPort: String
+    public var paired: Bool
+    /// adb has a ready Wi-Fi endpoint for it.
+    public var connected: Bool
+    /// adb's `model:` field (`SM_S928B`), when adb lists the phone.
+    public var model: String?
+    /// Its "Pair device with pairing code" dialog is open: the pairing service's `ip:port`.
+    public var pairingHostPort: String?
+
+    public init(deviceId: String, hostPort: String, paired: Bool, connected: Bool, model: String? = nil, pairingHostPort: String? = nil) {
+        self.deviceId = deviceId
+        self.hostPort = hostPort
+        self.paired = paired
+        self.connected = connected
+        self.model = model
+        self.pairingHostPort = pairingHostPort
+    }
+
+    /// "SM-S928B" (adb writes `SM_S928B`), or "Android phone" for one never connected.
+    public var displayName: String {
+        model.map { $0.replacingOccurrences(of: "_", with: "-") } ?? "Android phone"
+    }
+
+    /// "R5CX00TEST01 · 192.168.1.50" ("R5CX00TEST01" without an address).
+    public var detail: String {
+        let host = hostPort.lastIndex(of: ":").map { String(hostPort[..<$0]) } ?? hostPort
+        return host.isEmpty ? deviceId : "\(deviceId) · \(host)"
+    }
+
+    public enum Action: Equatable, Sendable {
+        /// This phone is the session's, over Wi-Fi.
+        case inUse
+        /// Paired: one click connects (switching from USB or another phone).
+        case connect
+        /// Not paired with this Mac: pair first (code or QR, on the phone).
+        case pair
+    }
+
+    /// What the row offers, given the running session (its phone and transport).
+    public func action(sessionDeviceId: String?, sessionTransport: PhoneTransport?) -> Action {
+        if sessionDeviceId == deviceId, sessionTransport == .wifi { return .inUse }
+        return paired ? .connect : .pair
+    }
+
+    public var status: String {
+        if pairingHostPort != nil, !paired { return "Showing a pairing code" }
+        if connected { return "Connected over Wi-Fi" }
+        return paired ? "Paired with this Mac" : "Not paired with this Mac"
+    }
+}
+
+/// The Phones on Wi-Fi window's list: each scan's phones, plus phones a scan missed that were
+/// seen in the last `grace` seconds. A phone with its screen off (as during a session) answers
+/// mDNS irregularly, so single scans drop it every few seconds. A missing address keeps the
+/// last one seen.
+public struct WifiPhoneList: Sendable {
+    public static let grace: TimeInterval = 10
+    private var seen: [String: (phone: WifiPhone, at: Date)] = [:]
+
+    public init() {}
+
+    /// Paired first, then by id (as the core sorts a scan).
+    public mutating func update(_ found: [WifiPhone], now: Date = Date()) -> [WifiPhone] {
+        for var phone in found {
+            if phone.hostPort.isEmpty, let last = seen[phone.deviceId]?.phone.hostPort {
+                phone.hostPort = last
+            }
+            seen[phone.deviceId] = (phone, now)
+        }
+        seen = seen.filter { now.timeIntervalSince($0.value.at) <= Self.grace }
+        return seen.values.map(\.phone).sorted { ($0.paired ? 0 : 1, $0.deviceId) < ($1.paired ? 0 : 1, $1.deviceId) }
     }
 }

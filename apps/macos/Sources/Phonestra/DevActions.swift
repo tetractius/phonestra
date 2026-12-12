@@ -77,6 +77,10 @@ enum DevActions {
         case "switchToWifi": app.switchToWifi(nil)
         case "switchToUSB": app.switchToUSB(nil)
         case "connectWifi": app.devConnect(over: .wifi)
+        // D-024: the scanner window and its first row's button; the adb download without the question.
+        case "phones": app.showWifiPhones(nil)
+        case "phonesConnectFirst": PhonesWindowController.pressFirstRow()
+        case "downloadAdb": app.devDownloadAdb()
         case let rate where rate.hasPrefix("wifiBitRate"):
             if let mbps = Int(rate.dropFirst("wifiBitRate".count)) {
                 let item = NSMenuItem()

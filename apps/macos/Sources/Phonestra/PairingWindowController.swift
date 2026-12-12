@@ -19,14 +19,16 @@ protocol WirelessPairing: AnyObject, Sendable {
 final class PairingWindowController: NSWindowController, NSWindowDelegate {
     private static var shared: PairingWindowController?
 
-    static func show() {
+    /// `codeAddress`: a phone already showing "Pair device with pairing code" (the scanner saw its
+    /// pairing service): open the code way with its address filled in. Otherwise the QR way.
+    static func show(codeAddress: String? = nil) {
         guard let pairing = SourceFactory.makePairing() else { return }
         let controller = shared ?? PairingWindowController(pairing: pairing)
         shared = controller
         controller.showWindow(nil)
         controller.window?.center()
         NSApp.activate()
-        controller.start()
+        controller.start(codeAddress: codeAddress)
     }
 
     private let pairing: WirelessPairing
@@ -115,9 +117,14 @@ final class PairingWindowController: NSWindowController, NSWindowDelegate {
 
     // MARK: - Flow
 
-    private func start() {
+    private func start(codeAddress: String?) {
         paired = false
+        if let codeAddress {
+            mode.selectedSegment = 1
+            addressField.stringValue = codeAddress
+        }
         modeChanged()
+        if codeAddress != nil { window?.makeFirstResponder(codeField) }
     }
 
     @objc private func modeChanged() {

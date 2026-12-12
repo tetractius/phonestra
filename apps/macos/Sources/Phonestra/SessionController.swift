@@ -65,7 +65,7 @@ final class SessionController {
     /// `userInitiated: false` (launch): "no phone" stays a quiet placeholder instead of an alert.
     /// `transport`: `.auto` is USB if plugged in, else Wi-Fi. Windows kept from a lost or
     /// switched session are restored (D-023).
-    func connect(userInitiated: Bool, transport: ConnectOptions.Transport = .auto) {
+    func connect(userInitiated: Bool, transport: ConnectOptions.Transport = .auto, deviceId: String? = nil) {
         guard state == .idle else { return }
         if userInitiated { autoConnect.wifiPaused = false }
         generation += 1
@@ -80,7 +80,9 @@ final class SessionController {
         let preset = Settings.preset
         let options = input.sessionOptions()
         inputOptions = options
-        let connection = ConnectOptions(transport: transport, wifiBitRateMbps: Settings.wifiBitRateMbps, restoreTasks: keptWindows)
+        // Windows kept from the last session belong to its phone: reconnect to that one.
+        let phone = deviceId ?? (keptWindows.isEmpty && reconnectDeadline == nil ? nil : lastDeviceId)
+        let connection = ConnectOptions(transport: transport, wifiBitRateMbps: Settings.wifiBitRateMbps, restoreTasks: keptWindows, deviceId: phone)
         if !keptWindows.isEmpty { Log.shared.info("restoring \(keptWindows.count) window(s) from the last session", tag: "session") }
         let bridge = ListenerBridge(renderer: renderer) { [weak self] event in
             // Ordered hops to the main thread (a Task per event would not keep the order).
@@ -175,6 +177,10 @@ final class SessionController {
             // The session may already have ended (onEnded overtook this completion).
             guard state == .connecting else { return }
             currentTransport = source?.transport
+            if let id = source?.deviceId {
+                if id != lastDeviceId { keptWindows = [] } // another phone: those windows aren't its
+                lastDeviceId = id
+            }
             let restoring = !keptWindows.isEmpty
             keptWindows = []
             endReconnect()
@@ -191,6 +197,11 @@ final class SessionController {
             Log.shared.error("start failed: \(error)", tag: "session")
             let wasCancelled = cancelRequested
             sessionEnded()
+            if case .adbNotFound? = error as? StreamError, SourceFactory.adbOffer != nil, !wasCancelled {
+                endReconnect()
+                showAdbMissing()
+                return
+            }
             if reconnectDeadline != nil, !wasCancelled {
                 // Still waiting for the phone: the reconnect timer tries again.
                 window.showConnecting(Self.reconnectingText, action: { [weak self] in self?.cancelReconnect() })
@@ -411,6 +422,72 @@ final class SessionController {
         return "Plug \(name) in with USB, or turn on Wireless debugging: on the phone, Settings › Developer options › Wireless debugging (same Wi-Fi as this Mac)."
     }
 
+    // MARK: - Phones on Wi-Fi (D-024)
+
+    /// The phone of the last session that started (`ro.serialno`): reconnects and transport
+    /// switches go back to it.
+    private var lastDeviceId: String?
+
+    /// The running session's phone.
+    var sessionDeviceId: String? { state == .streaming ? source?.deviceId : nil }
+
+    /// The scanner's Connect buttons work now (not halfway through a connect or stop).
+    var canSwitchPhones: Bool { state == .idle || state == .streaming }
+
+    /// Phones on Wi-Fi ▸ Connect: this phone over Wi-Fi. The same phone on USB switches (windows
+    /// kept); another phone's session ends first. A paired phone adb hasn't connected yet is
+    /// connected by the core (`connectWifiPhone`).
+    func connectOverWifi(deviceId: String) {
+        switch state {
+        case .idle:
+            connect(userInitiated: true, transport: .only(.wifi), deviceId: deviceId)
+        case .streaming where source?.deviceId == deviceId:
+            if currentTransport != .wifi { reconnect(over: .wifi) }
+        case .streaming:
+            Log.shared.info("switching to another phone", tag: "session")
+            disconnect { [weak self] in self?.connect(userInitiated: true, transport: .only(.wifi), deviceId: deviceId) }
+        case .connecting, .stopping:
+            break
+        }
+    }
+
+    // MARK: - adb from Google (D-024)
+
+    /// Runs after a downloaded adb is installed (the app starts its device watcher).
+    var onAdbInstalled: (() -> Void)?
+    private var adbDownloader: AdbDownloader?
+
+    private func showAdbMissing() {
+        window.showMessage("Phonestra talks to the phone through adb, Android's debugging tool, and it isn't on this Mac.",
+                           button: "Download adb…") { [weak self] in self?.downloadAdb() }
+    }
+
+    /// `confirmed`: skip the question (dev action `downloadAdb`).
+    func downloadAdb(confirmed: Bool = false) {
+        guard adbDownloader == nil else { return }
+        let cancel: () -> Void = { [weak self] in self?.adbDownloader?.cancel() }
+        adbDownloader = AdbDownloader.confirmAndStart(
+            confirmed: confirmed,
+            progress: { [weak self] fraction in
+                self?.window.showConnecting(String(format: "Downloading adb from Google… %.0f%%", fraction * 100), action: cancel)
+            },
+            completion: { [weak self] result in
+                guard let self else { return }
+                adbDownloader = nil
+                switch result {
+                case .success:
+                    window.showConnecting("adb is installed. Looking for the phone…")
+                    onAdbInstalled?()
+                case .failure(let error) where error is CancellationError:
+                    showAdbMissing()
+                case .failure(let error):
+                    let message = (error as? StreamError)?.message ?? error.localizedDescription
+                    window.showMessage("Couldn't download adb: \(message)", button: "Try Again") { [weak self] in self?.downloadAdb() }
+                }
+            })
+        if adbDownloader != nil { window.showConnecting("Downloading adb from Google…", action: cancel) }
+    }
+
     // MARK: - Phones (D-022)
 
     private var autoConnect = AutoConnect()
@@ -452,7 +529,12 @@ final class SessionController {
         }
         guard changed else { return }
         switch summary {
-        case .noPhone: window.showMessage(Settings.wifiPhoneName == nil ? MainWindowController.connectHint : "No phone connected.\n" + wifiHint)
+        case .noPhone:
+            let text = Settings.wifiPhoneName == nil ? MainWindowController.connectHint : "No phone connected.\n" + wifiHint
+            window.showMessage(text, button: "Phones on Wi-Fi…") { [weak self] in
+                guard let self else { return }
+                PhonesWindowController.show(session: self)
+            }
         case .unauthorized: window.showMessage("Tap Allow on the phone's “Allow USB debugging?” prompt.")
         case .offline: window.showMessage("The phone is connected but not answering yet.\nUnlock it, or unplug and plug it in again.")
         case .ready(let name): window.showMessage("\(name) is ready.")

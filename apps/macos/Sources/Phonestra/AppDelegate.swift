@@ -56,9 +56,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         windowController.showWindow(nil)
         NSApp.activate()
 
-        // Plug-in → connected: the watcher's first report connects to a phone that is already
-        // there. Without it (no core, recordings), connect right away; with no phone this quietly
-        // stays on the placeholder.
+        session.onAdbInstalled = { [weak self] in self?.startWatchingDevices() }
+        startWatchingDevices()
+        DevActions.scheduleIfRequested(for: self)
+    }
+
+    /// Plug-in → connected: the watcher's first report connects to a phone that is already
+    /// there. Without it (no core, recordings), connect right away; with no phone this quietly
+    /// stays on the placeholder. Without adb, that connect offers to download it (D-024), and
+    /// this runs again once it is installed.
+    private func startWatchingDevices() {
         deviceWatcher = SourceFactory.makeDeviceWatcher(
             onChange: { [weak self] devices in onMainRunLoop { self?.session.devicesChanged(devices) } },
             onFailure: { [weak self] _ in
@@ -69,7 +76,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         if deviceWatcher == nil, SourceFactory.usesDevFiles || SourceFactory.hasCore {
             session.connect(userInitiated: false)
         }
-        DevActions.scheduleIfRequested(for: self)
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -169,6 +175,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         session.setWifiBitRate(sender.tag)
     }
 
+    /// Dev: the adb download without the confirmation (`downloadAdb`).
+    func devDownloadAdb() {
+        session.downloadAdb(confirmed: true)
+    }
+
     /// Dev: connect over one transport only (`connectWifi`).
     func devConnect(over transport: PhoneTransport) {
         session.connect(userInitiated: true, transport: .only(transport))
@@ -176,6 +187,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     @objc func pairOverWifi(_ sender: Any?) {
         PairingWindowController.show()
+    }
+
+    @objc func showWifiPhones(_ sender: Any?) {
+        PhonesWindowController.show(session: session)
     }
 
     // MARK: - Phase 4 (D-022)
@@ -229,6 +244,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     private func sessionStateChanged() {
         statusItem.update(connected: session.state == .streaming, phoneAvailable: session.phoneAvailable)
+        PhonesWindowController.sessionChanged()
         updateShortcutCapture()
     }
 
@@ -309,7 +325,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         case #selector(selectWifiBitRate(_:)):
             item.state = item.tag == Settings.wifiBitRateMbps ? .on : .off
             return session.state != .stopping
-        case #selector(pairOverWifi(_:)):
+        case #selector(pairOverWifi(_:)), #selector(showWifiPhones(_:)):
             return SourceFactory.hasCore && !SourceFactory.usesDevFiles
         case #selector(toggleConnectAutomatically(_:)):
             item.state = Settings.connectAutomatically ? .on : .off

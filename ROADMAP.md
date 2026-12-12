@@ -11,8 +11,9 @@ way go to [DECISIONS.md](DECISIONS.md), measurements to [FINDINGS.md](FINDINGS.m
 | **3 — Image clipboard** ✅ | Helper on the phone (shell user) + companion APK + pasteboard bridge; the app installs/updates the APK itself | A macOS screenshot pastes into an app on the phone, and an image copied there pastes into Preview, with no loops | |
 | **4 — Everyday use** ✅ | Plug-in detection, menu-bar icon, remembered window and preset, system-shortcut capture with an escape hotkey, phone screen off but awake, drag-and-drop files to the phone; **a visual ⌥Tab app switcher with app icons and names** (KDE/GNOME style), fed by the Phase 3 phone helper | | |
 | **4b — Wireless** (in test) | Wireless debugging (pair once, mDNS auto-connect), per-transport quality profiles, jitter buffer, reconnect without losing windows, USB ⇄ Wi-Fi switch | After pairing once, Phonestra gets the desktop in ≤ 5 s with the phone locked on the desk, and survives a short Wi-Fi drop | |
+| **4c — Self-contained** (in test) | adb downloaded from Google on first run when missing (D-024; never redistributed), **Phones on Wi-Fi** scanner: connect to a paired phone, pair a new one | A Mac without Homebrew gets to DeX from the app alone; a second phone on the Wi-Fi can be picked from a list | |
 | **5 — Linux** | GTK4 app, GStreamer/VA-API decode, input, clipboard, udev rule | Phase 1–4 tests pass on Ubuntu 24.04 | |
-| **6 — Packages** | `.dmg` with Developer ID signing and notarization, AppImage, bundled adb (after a licence check), third-party notices, one-command builds and CI for both platforms | The `.dmg` and AppImage install and connect on machines other than the developer's | |
+| **6 — Packages** | `.dmg` with Developer ID signing and notarization, AppImage, adb as downloaded in 4c (D-024), third-party notices, one-command builds and CI for both platforms | The `.dmg` and AppImage install and connect on machines other than the developer's | |
 | **7 — Stretch** | Audio forwarding, seamless USB ⇄ Wi-Fi hand-over, per-app shortcut presets, file clipboard | | |
 
 Ground rules: the scrcpy protocol is documented from the pinned source with file and line

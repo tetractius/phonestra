@@ -24,11 +24,11 @@ use phonestra_core::device::{self, Device, EndpointState, Transport, TransportPr
 use phonestra_core::input::{self, KeyEvent, KeyboardConfig, KeyboardShape, ModifierMap, Modifiers, MouseButton, PhoneLayout, PhoneModifier, Platform};
 use phonestra_core::log::{self, Level, LogSink};
 use phonestra_core::preset::Preset;
-use phonestra_core::resources::{ResourceLocator, Resources};
+use phonestra_core::resources::{self, ResourceLocator, Resources};
 use phonestra_core::session::{self, EndReason, Session, SessionEvent, SessionOptions, StopMode, TransportProfile, WindowInfo};
 use phonestra_core::server::TunnelMode;
 use phonestra_core::tasks::RestoreReport;
-use phonestra_core::wifi::{self, WifiState};
+use phonestra_core::wifi::{self, WifiPhone, WifiState};
 use phonestra_core::video::{NalFormat, VideoCodec, is_parameter_set};
 
 uniffi::setup_scaffolding!();
@@ -188,6 +188,51 @@ pub struct FfiPairResult {
     pub paired_to: String,
     /// `adb-<serial>-<suffix>`: adb connects this phone by itself from now on.
     pub guid: Option<String>,
+}
+
+/// D-024: the pinned Android SDK Platform-Tools download (`platform_tools_offer`), for the app's
+/// "Download adb from Google" button when no adb is installed.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiPlatformToolsOffer {
+    pub version: String,
+    pub url: String,
+    pub size_bytes: u64,
+    /// Google's Android SDK License Agreement (link it next to the button).
+    pub terms_url: String,
+}
+
+/// D-024: a phone on this network with Wireless debugging on (`PhonestraCore.scan_wifi_phones`).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiWifiPhone {
+    /// `ro.serialno`: pass to `connect_wifi_phone`, and as `FfiDevice.id` it matches the watcher.
+    pub device_id: String,
+    pub host_port: String,
+    pub paired: bool,
+    pub connected: bool,
+    /// adb's `model:` (`SM_S928B`) when adb lists the phone.
+    pub model: Option<String>,
+    /// Its "Pair device with pairing code" dialog is open: the address for `pair_with_code`.
+    pub pairing_host_port: Option<String>,
+}
+
+impl From<WifiPhone> for FfiWifiPhone {
+    fn from(p: WifiPhone) -> Self {
+        FfiWifiPhone { device_id: p.device_id, host_port: p.host_port, paired: p.paired, connected: p.connected, model: p.model, pairing_host_port: p.pairing_host_port }
+    }
+}
+
+/// D-024: the adb download for this OS; `nil` where none is pinned (Linux until Phase 5).
+#[uniffi::export]
+pub fn platform_tools_offer() -> Option<FfiPlatformToolsOffer> {
+    resources::platform_tools_offer().map(|o| FfiPlatformToolsOffer { version: o.version.into(), url: o.url.into(), size_bytes: o.size, terms_url: o.terms_url.into() })
+}
+
+/// D-024: check the zip the app downloaded from `platform_tools_offer().url` and install its adb
+/// into `state_dir` (where `PhonestraCore::new` then finds it). Returns adb's path. Blocks ~1 s.
+#[uniffi::export]
+pub fn install_platform_tools(zip_path: String, state_dir: String) -> Result<String, FfiError> {
+    let path = resources::install_platform_tools(&PathBuf::from(zip_path), &PathBuf::from(state_dir))?;
+    Ok(path.display().to_string())
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -613,7 +658,7 @@ impl PhonestraCore {
     /// ([`phonestra_core::session::repair_settings`]) for phones connected right now.
     #[uniffi::constructor]
     pub fn new(bundle_resources_dir: Option<String>, state_dir: String) -> Result<Arc<Self>, FfiError> {
-        let resources = ResourceLocator::new(bundle_resources_dir.map(PathBuf::from)).locate()?;
+        let resources = ResourceLocator::new(bundle_resources_dir.map(PathBuf::from)).with_state_dir(Some(PathBuf::from(&state_dir))).locate()?;
         let adb = Adb::new(resources.adb.clone());
         let state_dir = PathBuf::from(state_dir);
         if let Err(e) = std::fs::create_dir_all(&state_dir) {
@@ -742,6 +787,18 @@ impl PhonestraCore {
         let qr = wifi::QrPairing { qr_text: wifi::qr_text(&service_name, &password), service_name, password };
         let r = wifi::pair_with_qr(&self.adb, &qr, std::time::Duration::from_secs(timeout_seconds.into()), &|| false)?;
         Ok(FfiPairResult { paired_to: r.paired_to, guid: r.guid })
+    }
+
+    /// D-024 scanner: phones on this network with Wireless debugging on (never an open
+    /// `_adb._tcp` port). One mDNS listing; poll it every ~2 s while the list is shown.
+    pub fn scan_wifi_phones(&self) -> Result<Vec<FfiWifiPhone>, FfiError> {
+        Ok(wifi::scan_wifi_phones(&self.adb)?.into_iter().map(Into::into).collect())
+    }
+
+    /// `adb connect` to a paired phone from `scan_wifi_phones` (refuses unpaired ones). adb's
+    /// mDNS usually connects paired phones by itself; this is the button for when it hasn't.
+    pub fn connect_wifi_phone(&self, device_id: String) -> Result<String, FfiError> {
+        Ok(wifi::connect_wifi_phone(&self.adb, &device_id)?)
     }
 
     /// **Unencrypted** "Wi-Fi through USB" (warned fallback): `adb tcpip 5555` through `serial`
