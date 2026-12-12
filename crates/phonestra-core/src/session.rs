@@ -175,6 +175,10 @@ struct Inner {
     process: Mutex<Option<Child>>,
     log_tail: LogTail,
     stopping: AtomicBool,
+    /// DeX's window overview (opened by ⌥Tab → APP_SWITCH) is showing. On this display One UI
+    /// never closes it by itself, not even after a window is picked (FINDINGS §12), so the
+    /// session closes it: on the next click, Esc, or ⌥Tab.
+    overview_open: AtomicBool,
     ended: AtomicBool,
     reader: Mutex<Option<JoinHandle<()>>>,
     drain: Mutex<Option<JoinHandle<()>>>,
@@ -322,6 +326,7 @@ impl Session {
             process: Mutex::new(Some(process)),
             log_tail,
             stopping: AtomicBool::new(false),
+            overview_open: AtomicBool::new(false),
             ended: AtomicBool::new(false),
             reader: Mutex::new(None),
             drain: Mutex::new(None),
@@ -453,8 +458,48 @@ impl Session {
             return Err(Error::InvalidArgument("this session has no keyboard (SessionOptions::keyboard)".into()));
         };
         self.inner.apply_led_report(keyboard);
-        let messages = keyboard.handle(event);
+        let mut messages = keyboard.handle(event);
+        drop(input);
+        let opens_overview = messages.iter().any(|m| matches!(m, ControlMessage::InjectKeycode { keycode: 187, .. }));
+        if opens_overview && self.inner.overview_open.load(Ordering::SeqCst) {
+            // ⌥Tab again: close it instead of reopening.
+            messages.retain(|m| !matches!(m, ControlMessage::InjectKeycode { keycode: 187, .. }));
+            self.close_overview(Duration::ZERO);
+        } else if opens_overview {
+            self.inner.overview_open.store(true, Ordering::SeqCst);
+        } else if event.down && event.code == 0x35 && self.inner.overview_open.load(Ordering::SeqCst) {
+            // Esc (kVK_Escape) closes it too.
+            self.close_overview(Duration::ZERO);
+        }
         self.write_control(&messages)
+    }
+
+    /// Remove the launcher's `RecentsActivity` task from our display (after `delay`, on a
+    /// background thread). `am stack remove` is the only thing that closes it here (measured:
+    /// Back, Esc, Home and APP_SWITCH don't).
+    fn close_overview(&self, delay: Duration) {
+        if !self.inner.overview_open.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        let (adb, serial, display) = (self.inner.adb.clone(), self.inner.serial.clone(), self.inner.display_id);
+        let _ = thread::Builder::new().name("phonestra-overview".into()).spawn(move || {
+            thread::sleep(delay);
+            let Ok(list) = adb.shell(&serial, "am stack list") else { return };
+            let mut root: Option<String> = None;
+            let mut on_display = false;
+            for line in list.stdout.lines() {
+                if let Some(rest) = line.strip_prefix("RootTask id=") {
+                    on_display = line.split_whitespace().any(|w| w == format!("displayId={display}"));
+                    root = rest.split_whitespace().next().map(str::to_string);
+                } else if on_display && line.contains("com.android.quickstep.RecentsActivity")
+                    && let Some(id) = root.take()
+                {
+                    let _ = adb.shell(&serial, &format!("am stack remove {id}"));
+                    crate::debug!("closed the DeX window overview (root task {id})");
+                    return;
+                }
+            }
+        });
     }
 
     /// Release every held key and mouse button (window lost focus).
@@ -484,7 +529,14 @@ impl Session {
             keyboard.note_pointer_input();
         }
         let message = input.mouse.button(button, down, x, y, video);
-        self.write_control(&[message])
+        drop(input);
+        self.write_control(&[message])?;
+        if !down {
+            // A click in the overview picks a window (that works); then close the overview,
+            // which One UI leaves on top. The delay lets the click land first.
+            self.close_overview(Duration::from_millis(300));
+        }
+        Ok(())
     }
 
     /// `dx`, `dy` in notches (1.0 = one wheel step; positive `dy` scrolls up, positive `dx` right).

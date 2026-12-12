@@ -346,7 +346,8 @@ The protocol facts are in PROTOCOL.md §6.3. The choices:
 - **Remapped shortcuts [after your first tests]** (all measured on the phone):
   - ⌘⌥Q → Alt+F4 closes the focused phone app;
   - ⌥Tab → `KEYCODE_APP_SWITCH` opens DeX's window overview (One UI shows no Alt+Tab switcher
-    on this display);
+    on this display). One UI never closes that overview here, so the core closes it (removes
+    the launcher's recents task) after the next click, on Esc, or on a second ⌥Tab;
   - **lone ⌘ tap → Meta tap** opens the app drawer with search, as in Phase 0. ⌘+key and
     ⌘-click stay Ctrl.
 - **No Services menu**: a macOS Service's key equivalent launched Instruments while you typed.
