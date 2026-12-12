@@ -14,10 +14,10 @@ clipboard (text and images) drive it. Works with Samsung DeX.
 > the menu bar, and works over Wi-Fi too. Linux comes next ([roadmap](ROADMAP.md)).
 > Measurements are in [FINDINGS.md](FINDINGS.md), design choices in [DECISIONS.md](DECISIONS.md).
 
-![The phone's DeX desktop at 1920x1200 / 200 dpi with three overlapping windows: Settings, Clock and Calculator](docs/screenshots/desktop.png)
+![Phonestra's Mac window, connected over Wi-Fi, showing the phone's DeX desktop with Settings, Clock and Calculator windows and the ⌥Tab switcher open over them](docs/screenshots/mac-window.png)
 
-*The phone's desktop as Phonestra receives it: DeX at 1920x1200, 200 dpi, with three freeform
-windows. This is a frame of the video stream, captured with
+*Phonestra on a Mac, connected over Wi-Fi: the phone's DeX desktop at 1920x1200 with three
+windows, and ⌥Tab's switcher showing their app icons. Captured with
 [`scripts/readme-screenshot.sh`](scripts/readme-screenshot.sh).*
 
 ## How it works
