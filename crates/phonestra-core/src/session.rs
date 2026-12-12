@@ -175,9 +175,12 @@ struct Inner {
     process: Mutex<Option<Child>>,
     log_tail: LogTail,
     stopping: AtomicBool,
-    /// DeX's window overview (opened by ⌥Tab → APP_SWITCH) is showing. On this display One UI
-    /// never closes it by itself, not even after a window is picked (FINDINGS §12), so the
-    /// session closes it: on the next click, Esc, or ⌥Tab.
+    /// Phonestra's ⌥Tab app switcher: `Some(n)` while ⌥ is held after n Tab presses. One UI has
+    /// no Alt+Tab switcher on this display, and its window overview can't be closed there
+    /// (FINDINGS §12), so the session switches windows itself when ⌥ is released.
+    switcher: Mutex<Option<isize>>,
+    /// DeX's desktop overview (⌃⌥Tab → APP_SWITCH) is showing. One UI never closes it on this
+    /// display, so the session does: after the next click, on Esc, or on a second ⌃⌥Tab.
     overview_open: AtomicBool,
     ended: AtomicBool,
     reader: Mutex<Option<JoinHandle<()>>>,
@@ -326,6 +329,7 @@ impl Session {
             process: Mutex::new(Some(process)),
             log_tail,
             stopping: AtomicBool::new(false),
+            switcher: Mutex::new(None),
             overview_open: AtomicBool::new(false),
             ended: AtomicBool::new(false),
             reader: Mutex::new(None),
@@ -457,26 +461,90 @@ impl Session {
         let Some(keyboard) = input.keyboard.as_mut() else {
             return Err(Error::InvalidArgument("this session has no keyboard (SessionOptions::keyboard)".into()));
         };
-        self.inner.apply_led_report(keyboard);
-        let mut messages = keyboard.handle(event);
-        drop(input);
-        let opens_overview = messages.iter().any(|m| matches!(m, ControlMessage::InjectKeycode { keycode: 187, .. }));
-        if opens_overview && self.inner.overview_open.load(Ordering::SeqCst) {
-            // ⌥Tab again: close it instead of reopening.
-            messages.retain(|m| !matches!(m, ControlMessage::InjectKeycode { keycode: 187, .. }));
-            self.close_overview(Duration::ZERO);
-        } else if opens_overview {
-            self.inner.overview_open.store(true, Ordering::SeqCst);
-        } else if event.down && event.code == 0x35 && self.inner.overview_open.load(Ordering::SeqCst) {
-            // Esc (kVK_Escape) closes it too.
-            self.close_overview(Duration::ZERO);
+        // Window switching (macOS key codes: kVK_Tab 0x30, kVK_Option 0x3A / kVK_RightOption
+        // 0x3D, kVK_Escape 0x35; FINDINGS §12, D-020):
+        // - ⌥Tab / ⇧⌥Tab: Phonestra's app switcher. Tab presses while ⌥ is held are counted (⇧
+        //   counts backwards), not sent; releasing ⌥ brings that window to the front; Esc cancels.
+        // - ⌃⌥Tab: DeX's desktop overview (APP_SWITCH), closed by the session afterwards.
+        if keyboard.config().platform == crate::input::Platform::MacOs {
+            let m = &event.modifiers;
+            let mut switcher = lock(&self.inner.switcher);
+            if event.code == 0x30 && m.option && m.control && !m.command {
+                drop(switcher);
+                if event.down && !event.repeat {
+                    if self.inner.overview_open.load(Ordering::SeqCst) {
+                        self.close_overview(Duration::ZERO);
+                    } else {
+                        self.inner.overview_open.store(true, Ordering::SeqCst);
+                        let keys: Vec<ControlMessage> = [AKEY_EVENT_ACTION_DOWN, AKEY_EVENT_ACTION_UP]
+                            .into_iter()
+                            .map(|action| ControlMessage::InjectKeycode { action, keycode: AKEYCODE_APP_SWITCH, repeat: 0, metastate: 0 })
+                            .collect();
+                        return self.write_control(&keys);
+                    }
+                }
+                return Ok(());
+            }
+            if event.code == 0x30 && m.option && !m.command && !m.control {
+                if event.down && !event.repeat {
+                    *switcher = Some(switcher.unwrap_or(0) + if m.shift { -1 } else { 1 });
+                }
+                return Ok(());
+            }
+            if event.code == 0x35 && event.down {
+                if switcher.take().is_some() {
+                    return Ok(());
+                }
+                drop(switcher);
+                self.close_overview(Duration::ZERO);
+            } else if !event.down
+                && (event.code == 0x3A || event.code == 0x3D)
+                && let Some(presses) = switcher.take()
+            {
+                self.switch_window(presses);
+            }
         }
+        self.inner.apply_led_report(keyboard);
+        let messages = keyboard.handle(event);
         self.write_control(&messages)
     }
 
-    /// Remove the launcher's `RecentsActivity` task from our display (after `delay`, on a
-    /// background thread). `am stack remove` is the only thing that closes it here (measured:
-    /// Back, Esc, Home and APP_SWITCH don't).
+    /// Bring the window `presses` places behind the front one to the front (wrapping; negative
+    /// = from the back), on a background thread. Front-to-back order comes from the window
+    /// manager (`dumpsys activity activities`, our display's section); `am stack list` gives each
+    /// task's component but is not in z-order. Starting the app's launcher activity brings its
+    /// existing task to the front ("its current task has been brought to the front", measured);
+    /// apps without one get their task's own activity. `am stack move-task` doesn't reorder DeX
+    /// windows (measured).
+    fn switch_window(&self, presses: isize) {
+        let (adb, serial, display) = (self.inner.adb.clone(), self.inner.serial.clone(), self.inner.display_id);
+        let _ = thread::Builder::new().name("phonestra-switcher".into()).spawn(move || {
+            let script = "dumpsys activity activities | grep -E '^Display #|\\* Task\\{'; echo '#####'; am stack list";
+            let Ok(out) = adb.shell(&serial, script) else { return };
+            let (tasks, stacks) = out.stdout.split_once("#####").unwrap_or((&out.stdout, ""));
+            let windows = windows_front_first(tasks, stacks, display);
+            if windows.len() < 2 {
+                return;
+            }
+            let (package, component) = &windows[presses.rem_euclid(windows.len() as isize) as usize];
+            let launcher = adb
+                .shell(&serial, &format!("cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER {package}"))
+                .ok()
+                .and_then(|o| o.stdout.lines().rev().map(str::trim).find(|l| l.starts_with(package.as_str()) && l.contains('/')).map(str::to_string));
+            let cmd = match &launcher {
+                Some(l) => format!("am start --display {display} -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 -n {l}"),
+                None => format!("am start --display {display} -f 0x10200000 -n {component}"),
+            };
+            match adb.shell(&serial, &cmd) {
+                Ok(_) => crate::debug!("switcher: {package} to the front ({presses} press(es), {} windows)", windows.len()),
+                Err(e) => crate::warn!("switcher: {e}"),
+            }
+        });
+    }
+
+    /// Remove the launcher's `RecentsActivity` (the desktop overview) from our display, after
+    /// `delay`, on a background thread. `am stack remove` is the only thing that closes it here
+    /// (measured: Back, Esc, Home, APP_SWITCH and picking a window don't).
     fn close_overview(&self, delay: Duration) {
         if !self.inner.overview_open.swap(false, Ordering::SeqCst) {
             return;
@@ -491,11 +559,12 @@ impl Session {
                 if let Some(rest) = line.strip_prefix("RootTask id=") {
                     on_display = line.split_whitespace().any(|w| w == format!("displayId={display}"));
                     root = rest.split_whitespace().next().map(str::to_string);
-                } else if on_display && line.contains("com.android.quickstep.RecentsActivity")
+                } else if on_display
+                    && line.contains("com.android.quickstep.RecentsActivity")
                     && let Some(id) = root.take()
                 {
                     let _ = adb.shell(&serial, &format!("am stack remove {id}"));
-                    crate::debug!("closed the DeX window overview (root task {id})");
+                    crate::debug!("closed the DeX desktop overview (root task {id})");
                     return;
                 }
             }
@@ -532,8 +601,8 @@ impl Session {
         drop(input);
         self.write_control(&[message])?;
         if !down {
-            // A click in the overview picks a window (that works); then close the overview,
-            // which One UI leaves on top. The delay lets the click land first.
+            // A click in the desktop overview picks a window (that works); then close the
+            // overview, which One UI leaves on top. The delay lets the click land first.
             self.close_overview(Duration::from_millis(300));
         }
         Ok(())
@@ -1250,5 +1319,65 @@ RootTask id=931 bounds=[0,0][1920,1200] displayId=310 userId=0\n configuration={
         assert_eq!(root_tasks_on_display(list, 31), vec![920, 921]);
         assert_eq!(root_tasks_on_display(list, 0), vec![802]);
         assert!(root_tasks_on_display(list, 5).is_empty());
+    }
+}
+
+/// `AKEYCODE_APP_SWITCH` (`C/android/keycodes.h:491`): opens DeX's desktop overview (measured).
+const AKEYCODE_APP_SWITCH: u32 = 187;
+/// `AKEY_EVENT_ACTION_DOWN` / `UP` (`C/android/input.h:97`, `:100`).
+const AKEY_EVENT_ACTION_DOWN: u8 = 0;
+const AKEY_EVENT_ACTION_UP: u8 = 1;
+
+/// The windows on `display`, front first, one per app: `(package, component)`.
+/// `tasks`: the `Display #…` and `* Task{…}` lines of `dumpsys activity activities` (z-order,
+/// front first). `stacks`: `am stack list`, which maps task ids to components. Skips tasks with
+/// no component (DeX desks), home tasks and the launcher (its recents screen included).
+fn windows_front_first(tasks: &str, stacks: &str, display: u32) -> Vec<(String, String)> {
+    let mut component_of = std::collections::HashMap::new();
+    for line in stacks.lines() {
+        if let Some(rest) = line.trim_start().strip_prefix("taskId=")
+            && let Some((id, more)) = rest.split_once(':')
+            && let Some(component) = more.split_whitespace().next()
+        {
+            component_of.insert(id.trim().to_string(), component.to_string());
+        }
+    }
+    let header = format!("Display #{display} ");
+    let mut on_display = false;
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in tasks.lines() {
+        if line.starts_with("Display #") {
+            on_display = line.starts_with(&header);
+            continue;
+        }
+        if !on_display || line.contains("type=home") {
+            continue;
+        }
+        let Some(id) = line.split_whitespace().find_map(|w| w.strip_prefix('#')) else { continue };
+        let Some(component) = component_of.get(id) else { continue };
+        let Some((package, _)) = component.split_once('/') else { continue };
+        if package == "com.sec.android.app.launcher" || out.iter().any(|(p, _)| p == package) {
+            continue;
+        }
+        out.push((package.to_string(), component.clone()));
+    }
+    out
+}
+
+#[cfg(test)]
+mod switcher_tests {
+    use super::windows_front_first;
+
+    #[test]
+    fn front_first_from_the_window_manager_with_components_from_stack_list() {
+        let tasks = "Display #0 (activities from top to bottom):\n  * Task{a #802 type=standard A=1:x}\n\
+Display #36 (activities from top to bottom):\n  * Task{b #1079 name=Desk type=undefined U=0}\n    * Task{c #1085 type=standard U=0}\n    * Task{d #1081 type=standard A=10329:com.sec.android.app.sbrowser U=0}\n  * Task{e #1077 type=home U=0}\n    * Task{f #1078 type=home I=com.sec.android.app.launcher/x U=0}\n  * Task{g #1060 type=standard U=0}\n";
+        let stacks = "RootTask id=1079 bounds=[0,0][1920,1200] displayId=36 userId=0\n  taskId=1081: com.sec.android.app.sbrowser/.SBrowserMainActivity bounds=[1,2][3,4] userId=0\n  taskId=1085: com.sec.android.app.myfiles/.ui.MainActivity bounds=[1,2][3,4] userId=0\n  taskId=1060: com.sec.android.app.launcher/com.android.quickstep.RecentsActivity userId=0\n  taskId=802: com.other/.Main userId=0\n";
+        let w = windows_front_first(tasks, stacks, 36);
+        assert_eq!(w, vec![
+            ("com.sec.android.app.myfiles".to_string(), "com.sec.android.app.myfiles/.ui.MainActivity".to_string()),
+            ("com.sec.android.app.sbrowser".to_string(), "com.sec.android.app.sbrowser/.SBrowserMainActivity".to_string()),
+        ]);
+        assert!(windows_front_first(tasks, stacks, 5).is_empty());
     }
 }

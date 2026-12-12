@@ -42,6 +42,8 @@ enum DevActions {
         case "commandTap": SyntheticInput.modifierTap(keyCode: 0x37, flag: .command)
         // `optionTab`: ⌥Tab (core: APP_SWITCH → DeX window overview).
         case "optionTab": SyntheticInput.optionTab()
+        // `ctrlOptionTab`: ⌃⌥Tab (core: DeX desktop overview, closed by a second press).
+        case "ctrlOptionTab": SyntheticInput.optionTab(extra: [.control], extraCode: 0x3B)
         // `closeAppKey`: ⌘⌥Q (core maps it to Alt+F4: close the phone app).
         case "closeAppKey": SyntheticInput.commandKey(keyCode: 0x0C, character: "œ", extra: [.option])
         // `clickAt:X/Y`: left click at normalised video coordinates (0..1 from the top-left).
@@ -95,14 +97,21 @@ enum SyntheticInput {
         }
     }
 
-    static func optionTab() {
+    /// ⌥ down, Tab down/up, ⌥ up: one ⌥Tab, as a keyboard produces it.
+    static func optionTab(extra: NSEvent.ModifierFlags = [], extraCode: UInt16? = nil) {
         guard let window = NSApp.windows.first(where: { $0.isVisible && videoView(in: $0) != nil }) else { return }
-        let opt = NSEvent.ModifierFlags.option
-        for (type, flags) in [(NSEvent.EventType.keyDown, opt), (.keyUp, opt)] {
+        let opt = NSEvent.ModifierFlags.option.union(extra)
+        var steps: [(NSEvent.EventType, NSEvent.ModifierFlags, UInt16, String)] = []
+        if let code = extraCode { steps.append((.flagsChanged, extra, code, "")) }
+        steps += [(.flagsChanged, opt, 0x3A, ""), (.keyDown, opt, 0x30, "\t"), (.keyUp, opt, 0x30, "\t"), (.flagsChanged, extra, 0x3A, "")]
+        if let code = extraCode { steps.append((.flagsChanged, [], code, "")) }
+        for (type, flags, code, chars) in steps {
+            // Key-downs go through NSApp (key-equivalent pass first, like real keys); a window's
+            // own sendEvent would treat ⌃Tab as focus navigation.
             NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
-                             windowNumber: window.windowNumber, context: nil, characters: "\t", charactersIgnoringModifiers: "\t",
-                             isARepeat: false, keyCode: 0x30)
-                .map(window.sendEvent)
+                             windowNumber: window.windowNumber, context: nil, characters: chars, charactersIgnoringModifiers: chars,
+                             isARepeat: false, keyCode: code)
+                .map { type == .keyDown ? NSApp.sendEvent($0) : window.sendEvent($0) }
         }
     }
 

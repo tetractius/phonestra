@@ -22,7 +22,8 @@ Phonestra's own shortcuts use ⌃⌘:
 | Close window / Minimize / Hide | ⌃⌘W / ⌃⌘M / ⌃⌘H |
 | Quit Phonestra | ⌘Q |
 | Close the focused app **on the phone** | ⌘⌥Q (= Alt+F4) |
-| Window overview **on the phone** | ⌥Tab |
+| App switcher (previous / next window) | ⌥Tab / ⇧⌥Tab (hold ⌥, press Tab repeatedly) |
+| DeX desktop overview | ⌃⌥Tab |
 | App drawer + search **on the phone** | tap ⌘ alone |
 
 ## Tests
@@ -38,7 +39,7 @@ Phonestra's own shortcuts use ⌃⌘:
 | 8 | Copy a sentence on the Mac (any app), then ⌘V in the email on the phone | The sentence is pasted |
 | 9 | Select text on the phone, ⌘C, then ⌘V in a Mac app (TextEdit, Notes) | The text arrives on the Mac |
 | 10 | Caps Lock on, type, Caps Lock off | Capitals while on; the phone follows the Mac's Caps Lock |
-| 11 | ⌘⌥Q on a DeX app; ⌥Tab; tap ⌘ alone, then type an app name | ⌘⌥Q closes that app (Alt+F4). ⌥Tab opens DeX's window overview; click a window (the overview then closes), or press Esc / ⌥Tab again to close it. A lone ⌘ opens the app drawer; typing searches |
+| 11 | ⌘⌥Q on a DeX app; ⌥Tab (several times while holding ⌥), ⇧⌥Tab; ⌃⌥Tab twice; tap ⌘ alone, then type an app name | ⌘⌥Q closes that app (Alt+F4). ⌥Tab switches to the previous app (n presses = n-th); ⇧ goes backwards. ⌃⌥Tab opens DeX's desktop overview and closes it again (or click a window / Esc). A lone ⌘ opens the app drawer; typing searches |
 | 12 | Resize the Phonestra window small and large, and Actual Size; repeat a click and a drag | Clicks land exactly where the pointer is at every size |
 | 13 | Switch preset (⌃⌘2, then ⌃⌘1) and click again | Clicks still land correctly |
 | 14 | Click another Mac app, type there, come back | Nothing typed on the Mac reaches the phone; no key stays "stuck" on the phone |

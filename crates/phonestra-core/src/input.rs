@@ -489,16 +489,10 @@ enum KeyAction {
     Taps(Vec<(u8, u8)>),
     /// INJECT_TEXT: the phone layout can't type it.
     Text(String),
-    /// INJECT_KEYCODE down + up of an Android keycode that a HID keyboard can't produce.
-    Keycode(u32),
     Ignore,
 }
 
-/// `AKEYCODE_APP_SWITCH` (`C/android/keycodes.h:491`): opens DeX's window overview (measured).
-const AKEYCODE_APP_SWITCH: u32 = 187;
-/// `AKEY_EVENT_ACTION_DOWN` / `UP` (`C/android/input.h:97`, `:100`).
-const AKEY_EVENT_ACTION_DOWN: u8 = 0;
-const AKEY_EVENT_ACTION_UP: u8 = 1;
+
 
 /// HID keyboard state machine. Feed it host key events; it returns the control messages to send
 /// (UHID_INPUT reports, or INJECT_TEXT for characters the phone layout can't type).
@@ -639,11 +633,6 @@ impl Keyboard {
                 }
             }
             KeyAction::Text(text) => out.push(ControlMessage::InjectText(text)),
-            KeyAction::Keycode(keycode) => {
-                for action in [AKEY_EVENT_ACTION_DOWN, AKEY_EVENT_ACTION_UP] {
-                    out.push(ControlMessage::InjectKeycode { action, keycode, repeat: 0, metastate: 0 });
-                }
-            }
             KeyAction::Ignore => {}
         }
         out
@@ -683,12 +672,6 @@ impl Keyboard {
     fn classify(&self, event: &KeyEvent, usage: Option<u8>) -> KeyAction {
         if let Some((u, mods)) = self.remap(event, usage) {
             return KeyAction::Translated(u, mods);
-        }
-        // ⌥Tab: One UI shows no Alt+Tab switcher on this display, but APP_SWITCH opens DeX's
-        // window overview there (both measured, FINDINGS §12).
-        let m = &event.modifiers;
-        if self.config.platform == Platform::MacOs && usage == Some(keymap::USAGE_TAB) && m.option && !m.command && !m.control {
-            return KeyAction::Keycode(AKEYCODE_APP_SWITCH);
         }
         let layout = self.config.phone_layout;
         let printable = !event.text.is_empty() && event.text.chars().all(is_printable);
@@ -1806,15 +1789,4 @@ mod meta_and_switch_tests {
         assert!(r.iter().all(|r| r[0] & keymap::MOD_LMETA == 0), "{r:?}");
     }
 
-    #[test]
-    fn option_tab_opens_the_overview() {
-        let mut k = kb();
-        let opt = Modifiers { option: true, ..Default::default() };
-        let msgs = k.handle(&KeyEvent { code: 0x30, down: true, repeat: false, text: "\t".into(), modifiers: opt });
-        let codes: Vec<_> = msgs.iter().filter_map(|m| match m { ControlMessage::InjectKeycode { action, keycode, .. } => Some((*action, *keycode)), _ => None }).collect();
-        assert_eq!(codes, vec![(0, 187), (1, 187)]);
-        // Plain Tab still goes positionally.
-        let msgs = k.handle(&KeyEvent { code: 0x30, down: true, repeat: false, text: "\t".into(), modifiers: Modifiers::default() });
-        assert!(reports(&msgs).iter().any(|r| r[2..].contains(&keymap::USAGE_TAB)));
-    }
 }

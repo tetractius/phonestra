@@ -49,6 +49,8 @@ final class VideoView: NSView {
     private var trackingArea: NSTrackingArea?
     private var keyUpMonitor: Any?
 
+    private var keyDownMonitor: Any?
+
     init(displayLayer: AVSampleBufferDisplayLayer) {
         self.displayLayer = displayLayer
         super.init(frame: NSRect(x: 0, y: 0, width: 960, height: 600))
@@ -65,6 +67,19 @@ final class VideoView: NSView {
             }
             return event
         }
+        // AppKit consumes ⌃Tab (and ⌃⇧Tab) for keyboard focus navigation before the view sees
+        // it, so ⌃⌥Tab (DeX's desktop overview, D-020) never reached keyDown. Take those here,
+        // while the view has the keyboard.
+        keyDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            let taken = MainActor.assumeIsolated { () -> Bool in
+                guard let self, self.capturing, event.window === self.window, self.window?.firstResponder === self,
+                      event.keyCode == 0x30, event.modifierFlags.contains(.control),
+                      !event.modifierFlags.contains(.command) else { return false }
+                self.forwardKeyDown(event)
+                return true
+            }
+            return taken ? nil : event
+        }
     }
 
     @available(*, unavailable)
@@ -72,6 +87,7 @@ final class VideoView: NSView {
 
     deinit {
         if let keyUpMonitor { NSEvent.removeMonitor(keyUpMonitor) }
+        if let keyDownMonitor { NSEvent.removeMonitor(keyDownMonitor) }
     }
 
     override func makeBackingLayer() -> CALayer { displayLayer }
