@@ -343,8 +343,12 @@ The protocol facts are in PROTOCOL.md §6.3. The choices:
     window got focus still makes ⌘V a paste.
   - Echo suppression: text just received from the phone is not sent back.
   - Images are Phase 3.
-- **Remapped shortcuts [after your first test]**: ⌘⌥Q → Alt+F4, which closes the focused phone
-  app (measured). More host → phone remaps can join this list.
+- **Remapped shortcuts [after your first tests]** (all measured on the phone):
+  - ⌘⌥Q → Alt+F4 closes the focused phone app;
+  - ⌥Tab → `KEYCODE_APP_SWITCH` opens DeX's window overview (One UI shows no Alt+Tab switcher
+    on this display);
+  - **lone ⌘ tap → Meta tap** opens the app drawer with search, as in Phase 0. ⌘+key and
+    ⌘-click stay Ctrl.
 - **No Services menu**: a macOS Service's key equivalent launched Instruments while you typed.
 - **Keyboard focus and app shortcuts**: while the video has focus, every key goes to the phone
   except the app's menu shortcuts. Those move to ⌃⌘ combinations (Connect ⌃⌘K, presets ⌃⌘1–4,

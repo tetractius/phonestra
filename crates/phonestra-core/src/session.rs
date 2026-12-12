@@ -480,6 +480,9 @@ impl Session {
         self.check_running()?;
         let Some(video) = self.inner.video_size() else { return Ok(()) };
         let mut input = lock(&self.inner.input);
+        if let Some(keyboard) = input.keyboard.as_mut() {
+            keyboard.note_pointer_input();
+        }
         let message = input.mouse.button(button, down, x, y, video);
         self.write_control(&[message])
     }
@@ -489,6 +492,9 @@ impl Session {
         self.check_running()?;
         let Some(video) = self.inner.video_size() else { return Ok(()) };
         let mut input = lock(&self.inner.input);
+        if let Some(keyboard) = input.keyboard.as_mut() {
+            keyboard.note_pointer_input();
+        }
         let message = input.mouse.scroll(x, y, dx, dy, video);
         self.write_control(&[message])
     }

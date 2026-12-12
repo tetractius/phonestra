@@ -38,6 +38,10 @@ enum DevActions {
         case "typeText": SyntheticInput.type(ProcessInfo.processInfo.environment["PHONESTRA_DEV_TYPE"] ?? "")
         // `pasteKey`: ⌘V as a real key event (pasteboard check + Ctrl+V on the phone).
         case "pasteKey": SyntheticInput.commandKey(keyCode: 9, character: "v")
+        // `commandTap`: ⌘ pressed and released alone (core: Meta tap → DeX app drawer).
+        case "commandTap": SyntheticInput.modifierTap(keyCode: 0x37, flag: .command)
+        // `optionTab`: ⌥Tab (core: APP_SWITCH → DeX window overview).
+        case "optionTab": SyntheticInput.optionTab()
         // `closeAppKey`: ⌘⌥Q (core maps it to Alt+F4: close the phone app).
         case "closeAppKey": SyntheticInput.commandKey(keyCode: 0x0C, character: "œ", extra: [.option])
         // `clickAt:X/Y`: left click at normalised video coordinates (0..1 from the top-left).
@@ -78,6 +82,27 @@ enum SyntheticInput {
                              windowNumber: window.windowNumber, context: nil, characters: character,
                              charactersIgnoringModifiers: character, isARepeat: false, keyCode: keyCode)
                 .map { type == .keyDown ? NSApp.sendEvent($0) : window.sendEvent($0) }
+        }
+    }
+
+    static func modifierTap(keyCode: UInt16, flag: NSEvent.ModifierFlags) {
+        guard let window = NSApp.windows.first(where: { $0.isVisible && videoView(in: $0) != nil }) else { return }
+        for flags in [flag, []] {
+            NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
+                             windowNumber: window.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "",
+                             isARepeat: false, keyCode: keyCode)
+                .map(window.sendEvent)
+        }
+    }
+
+    static func optionTab() {
+        guard let window = NSApp.windows.first(where: { $0.isVisible && videoView(in: $0) != nil }) else { return }
+        let opt = NSEvent.ModifierFlags.option
+        for (type, flags) in [(NSEvent.EventType.keyDown, opt), (.keyUp, opt)] {
+            NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
+                             windowNumber: window.windowNumber, context: nil, characters: "\t", charactersIgnoringModifiers: "\t",
+                             isARepeat: false, keyCode: 0x30)
+                .map(window.sendEvent)
         }
     }
 

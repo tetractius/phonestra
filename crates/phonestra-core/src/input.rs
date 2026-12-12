@@ -119,6 +119,7 @@ pub mod keymap {
     pub const USAGE_ERROR_ROLL_OVER: u8 = 0x01; // C/hid/hid_keyboard.c:29
     pub const USAGE_V: u8 = 0x19; // SDL_SCANCODE_V = 25
     pub const USAGE_Q: u8 = 0x14; // USB HID usage tables, Keyboard page 0x07: Q
+    pub const USAGE_TAB: u8 = 0x2B; // USB HID usage tables, Keyboard page 0x07: Tab
     pub const USAGE_F4: u8 = 0x3D; // USB HID usage tables, Keyboard page 0x07: F4
     pub const USAGE_CAPS_LOCK: u8 = 0x39; // SDL_SCANCODE_CAPSLOCK = 57
     pub const USAGE_NUM_LOCK: u8 = 0x53; // SDL_SCANCODE_NUMLOCKCLEAR = 83
@@ -488,8 +489,16 @@ enum KeyAction {
     Taps(Vec<(u8, u8)>),
     /// INJECT_TEXT: the phone layout can't type it.
     Text(String),
+    /// INJECT_KEYCODE down + up of an Android keycode that a HID keyboard can't produce.
+    Keycode(u32),
     Ignore,
 }
+
+/// `AKEYCODE_APP_SWITCH` (`C/android/keycodes.h:491`): opens DeX's window overview (measured).
+const AKEYCODE_APP_SWITCH: u32 = 187;
+/// `AKEY_EVENT_ACTION_DOWN` / `UP` (`C/android/input.h:97`, `:100`).
+const AKEY_EVENT_ACTION_DOWN: u8 = 0;
+const AKEY_EVENT_ACTION_UP: u8 = 1;
 
 /// HID keyboard state machine. Feed it host key events; it returns the control messages to send
 /// (UHID_INPUT reports, or INJECT_TEXT for characters the phone layout can't type).
@@ -509,11 +518,14 @@ pub struct Keyboard {
     phone_num: bool,
     /// The last report sent; identical reports are not repeated.
     last_report: [u8; REPORT_SIZE],
+    /// ⌘ went down with nothing else held and nothing else has happened since: on its key-up,
+    /// send a Meta tap (opens the DeX app drawer, as Phase 0's ⌘ → Meta did).
+    command_alone: bool,
 }
 
 impl Keyboard {
     pub fn new(config: KeyboardConfig) -> Self {
-        Keyboard { config, host_mods: 0, held: Vec::new(), override_mods: None, phone_caps: false, phone_num: false, last_report: [0; REPORT_SIZE] }
+        Keyboard { config, host_mods: 0, held: Vec::new(), override_mods: None, phone_caps: false, phone_num: false, last_report: [0; REPORT_SIZE], command_alone: false }
     }
 
     pub fn config(&self) -> KeyboardConfig {
@@ -569,14 +581,27 @@ impl Keyboard {
         }
         if let Some(u) = usage.filter(|&u| keymap::is_modifier(u)) {
             let bit = 1u8 << (u - keymap::USAGE_FIRST_MODIFIER);
+            // Host ⌘ = left/right GUI (0xE3 / 0xE7).
+            let is_command = u == keymap::USAGE_FIRST_MODIFIER + 3 || u == keymap::USAGE_FIRST_MODIFIER + 7;
             if event.down {
+                self.command_alone = is_command && self.held.is_empty() && self.host_mods & !bit == 0;
                 self.host_mods |= bit;
                 self.override_mods = None;
             } else {
                 self.host_mods &= !bit;
             }
             self.push_report(&mut out);
+            if !event.down && is_command && std::mem::take(&mut self.command_alone) && self.config.modifiers.command != PhoneModifier::Meta {
+                // Lone ⌘ tap → Meta tap: Android's "all apps" gesture (FINDINGS §12).
+                let keys = self.held_usages();
+                let mods = self.phone_mods() | keymap::MOD_LMETA;
+                self.emit(&mut out, Self::build_report(mods, &keys));
+                self.push_report(&mut out);
+            }
             return out;
+        }
+        if event.down {
+            self.command_alone = false;
         }
         // The modifier flags on the event are the truth: a modifier pressed before the window
         // had focus (or a lost flagsChanged) must still apply, and one released elsewhere must
@@ -614,6 +639,11 @@ impl Keyboard {
                 }
             }
             KeyAction::Text(text) => out.push(ControlMessage::InjectText(text)),
+            KeyAction::Keycode(keycode) => {
+                for action in [AKEY_EVENT_ACTION_DOWN, AKEY_EVENT_ACTION_UP] {
+                    out.push(ControlMessage::InjectKeycode { action, keycode, repeat: 0, metastate: 0 });
+                }
+            }
             KeyAction::Ignore => {}
         }
         out
@@ -653,6 +683,12 @@ impl Keyboard {
     fn classify(&self, event: &KeyEvent, usage: Option<u8>) -> KeyAction {
         if let Some((u, mods)) = self.remap(event, usage) {
             return KeyAction::Translated(u, mods);
+        }
+        // ⌥Tab: One UI shows no Alt+Tab switcher on this display, but APP_SWITCH opens DeX's
+        // window overview there (both measured, FINDINGS §12).
+        let m = &event.modifiers;
+        if self.config.platform == Platform::MacOs && usage == Some(keymap::USAGE_TAB) && m.option && !m.command && !m.control {
+            return KeyAction::Keycode(AKEYCODE_APP_SWITCH);
         }
         let layout = self.config.phone_layout;
         let printable = !event.text.is_empty() && event.text.chars().all(is_printable);
@@ -766,8 +802,14 @@ impl Keyboard {
         self.emit(out, report);
     }
 
+    /// A mouse click or scroll happened: a ⌘ held now is a ⌘-click, not a lone tap.
+    pub fn note_pointer_input(&mut self) {
+        self.command_alone = false;
+    }
+
     /// Release everything (window lost focus, session stopping).
     pub fn release_all(&mut self) -> Vec<ControlMessage> {
+        self.command_alone = false;
         self.held.clear();
         self.host_mods = 0;
         self.override_mods = None;
@@ -1397,8 +1439,9 @@ mod tests {
         let out = run(&mut k, &synth::mac_shortcut_events("cmd+shift+2").unwrap());
         assert_eq!(out[2], report(MOD_LCTRL | MOD_LSHIFT, &[0x1F]));
         // Right ⌘ → right Ctrl; ⌃ → Ctrl too.
+        // (A lone ⌘ tap also sends a Meta tap afterwards: the DeX app drawer.)
         let out = run(&mut k, &[ev(0x36, true, "", COMMAND), ev(0x36, false, "", NONE)]);
-        assert_eq!(out, vec![report(MOD_RCTRL, &[]), report(0, &[])]);
+        assert_eq!(out, vec![report(MOD_RCTRL, &[]), report(0, &[]), report(MOD_LMETA, &[]), report(0, &[])]);
         let out = run(&mut k, &synth::mac_shortcut_events("ctrl+a").unwrap());
         assert_eq!(out[1], report(MOD_LCTRL, &[0x04]));
     }
@@ -1720,5 +1763,58 @@ mod remap_tests {
         let msgs = k.handle(&up);
         let last = msgs.iter().rev().find_map(|m| match m { ControlMessage::UhidInput { data, .. } => Some(data.clone()), _ => None }).unwrap();
         assert!(!last[2..].contains(&keymap::USAGE_F4), "F4 released: {last:?}");
+    }
+}
+
+#[cfg(test)]
+mod meta_and_switch_tests {
+    use super::*;
+
+    fn kb() -> Keyboard {
+        Keyboard::new(KeyboardConfig { platform: Platform::MacOs, shape: KeyboardShape::Ansi, phone_layout: PhoneLayout::EnglishUk, modifiers: ModifierMap::default_for(Platform::MacOs) })
+    }
+    fn ev(code: u16, down: bool, m: Modifiers) -> KeyEvent {
+        KeyEvent { code, down, repeat: false, text: String::new(), modifiers: m }
+    }
+    fn reports(msgs: &[ControlMessage]) -> Vec<Vec<u8>> {
+        msgs.iter().filter_map(|m| match m { ControlMessage::UhidInput { data, .. } => Some(data.clone()), _ => None }).collect()
+    }
+    const CMD: u16 = 0x37; // kVK_Command
+
+    #[test]
+    fn lone_command_tap_sends_a_meta_tap() {
+        let mut k = kb();
+        let cmd = Modifiers { command: true, ..Default::default() };
+        k.handle(&ev(CMD, true, cmd));
+        let r = reports(&k.handle(&ev(CMD, false, Modifiers::default())));
+        assert!(r.iter().any(|r| r[0] & keymap::MOD_LMETA != 0), "Meta pressed: {r:?}");
+        assert_eq!(r.last().unwrap()[0], 0, "and released: {r:?}");
+    }
+
+    #[test]
+    fn command_with_a_key_or_a_click_is_not_a_tap() {
+        let mut k = kb();
+        let cmd = Modifiers { command: true, ..Default::default() };
+        k.handle(&ev(CMD, true, cmd));
+        k.handle(&KeyEvent { code: 8, down: true, repeat: false, text: "c".into(), modifiers: cmd }); // ⌘C
+        k.handle(&ev(8, false, cmd));
+        let r = reports(&k.handle(&ev(CMD, false, Modifiers::default())));
+        assert!(r.iter().all(|r| r[0] & keymap::MOD_LMETA == 0), "{r:?}");
+        k.handle(&ev(CMD, true, cmd));
+        k.note_pointer_input(); // ⌘-click
+        let r = reports(&k.handle(&ev(CMD, false, Modifiers::default())));
+        assert!(r.iter().all(|r| r[0] & keymap::MOD_LMETA == 0), "{r:?}");
+    }
+
+    #[test]
+    fn option_tab_opens_the_overview() {
+        let mut k = kb();
+        let opt = Modifiers { option: true, ..Default::default() };
+        let msgs = k.handle(&KeyEvent { code: 0x30, down: true, repeat: false, text: "\t".into(), modifiers: opt });
+        let codes: Vec<_> = msgs.iter().filter_map(|m| match m { ControlMessage::InjectKeycode { action, keycode, .. } => Some((*action, *keycode)), _ => None }).collect();
+        assert_eq!(codes, vec![(0, 187), (1, 187)]);
+        // Plain Tab still goes positionally.
+        let msgs = k.handle(&KeyEvent { code: 0x30, down: true, repeat: false, text: "\t".into(), modifiers: Modifiers::default() });
+        assert!(reports(&msgs).iter().any(|r| r[2..].contains(&keymap::USAGE_TAB)));
     }
 }
