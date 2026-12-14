@@ -20,6 +20,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         Log.shared.open()
         let info = Bundle.main.infoDictionary
         Log.shared.info("Phonestra \(info?["CFBundleShortVersionString"] as? String ?? "dev") (\(info?["CFBundleVersion"] as? String ?? "-")) starting; macOS \(ProcessInfo.processInfo.operatingSystemVersionString); source: \(SourceFactory.description); log \(Log.shared.path ?? "-")")
+        Self.raiseOpenFileLimit()
 
         windowController = MainWindowController(renderer: renderer, initialPixels: Settings.preset.pixelSize)
         session = SessionController(renderer: renderer, window: windowController, makeSource: SourceFactory.make)
@@ -98,8 +99,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         return .terminateLater
     }
 
+    /// D-026: a port scan keeps up to 256 connections open at once, and a Mac app may open only
+    /// 256 files by default (`launchctl limit maxfiles`). The hard limit allows far more.
+    private static func raiseOpenFileLimit() {
+        var limit = rlimit()
+        guard getrlimit(RLIMIT_NOFILE, &limit) == 0 else { return }
+        let wanted = min(rlim_t(4096), limit.rlim_max)
+        guard limit.rlim_cur < wanted else { return }
+        let before = limit.rlim_cur
+        limit.rlim_cur = wanted
+        if setrlimit(RLIMIT_NOFILE, &limit) == 0 {
+            Log.shared.info("open-file limit \(before) → \(wanted)", tag: "app")
+        }
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         quitting = true
+        // Its adb would also end by itself once this process is gone (FINDINGS §18); this is the
+        // orderly way.
+        SourceFactory.stopDeviceWatcher(deviceWatcher)
+        deviceWatcher = nil
         Log.shared.info("quit")
         Log.shared.flush()
     }
@@ -180,6 +199,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         session.downloadAdb(confirmed: true)
     }
 
+    /// Dev: Connect by Address with a typed address (`connectAddress`).
+    func devConnectAddress(_ address: String) {
+        AddressWindowController.devConnect(session: session, address: address)
+    }
+
+    /// Dev: Connect by Address, and its scan warning (`addressWindow`, `askScan`).
+    func devAddressWindow(ask: Bool) {
+        AddressWindowController.devShow(session: session, ask: ask)
+    }
+
+    /// Dev: the port scan of the last address, without the question (`findPhone`).
+    func devFindPhone() {
+        AddressWindowController.devScan(session: session)
+    }
+
+    /// Dev: Wi-Fi through the cable now, not after the usual delay (`prepareWifi`).
+    func devPrepareWifi() {
+        session.prepareWifiOverCable(force: true)
+    }
+
     /// Dev: connect over one transport only (`connectWifi`).
     func devConnect(over transport: PhoneTransport) {
         session.connect(userInitiated: true, transport: .only(transport))
@@ -191,6 +230,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     @objc func showWifiPhones(_ sender: Any?) {
         PhonesWindowController.show(session: session)
+    }
+
+    /// D-026: for networks that drop the phone's announcements.
+    @objc func connectByAddress(_ sender: Any?) {
+        AddressWindowController.show(session: session)
     }
 
     // MARK: - Phase 4 (D-022)
@@ -329,7 +373,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         case #selector(selectWifiBitRate(_:)):
             item.state = item.tag == Settings.wifiBitRateMbps ? .on : .off
             return session.state != .stopping
-        case #selector(pairOverWifi(_:)), #selector(showWifiPhones(_:)):
+        case #selector(pairOverWifi(_:)), #selector(showWifiPhones(_:)), #selector(connectByAddress(_:)):
             return SourceFactory.hasCore && !SourceFactory.usesDevFiles
         case #selector(toggleConnectAutomatically(_:)):
             item.state = Settings.connectAutomatically ? .on : .off

@@ -194,6 +194,13 @@ final class SessionController {
             state = .streaming
             Log.shared.info("started (\(source?.kind ?? "?")\(currentTransport.map { ", \($0.rawValue)" } ?? ""))", tag: "session")
             if currentTransport == .wifi, let name = deviceName { Settings.wifiPhoneName = name }
+            if currentTransport == .usb {
+                // Once adb's mDNS had its chance (it connects paired phones within ~2–8 s).
+                scheduleOnMain(after: Self.cableWifiDelay) { [weak self] _ in
+                    guard let self, gen == self.generation else { return }
+                    self.prepareWifiOverCable()
+                }
+            }
             startStatsTimer()
             if restoring { checkRestore(generation: gen) }
             if let source, let inputOptions {
@@ -362,9 +369,64 @@ final class SessionController {
             if state == .idle { window.showMessage("Couldn't reconnect.\n" + wifiHint) }
             return
         }
-        // Only when adb has the phone back (mDNS re-adds Wi-Fi 1.4–8 s after it returns).
-        guard state == .idle, stopsInFlight == 0, phoneReady(over: .usb) || phoneReady(over: .wifi) else { return }
+        // Only when adb has the phone back (mDNS re-adds Wi-Fi 1.4–8 s after it returns), or the
+        // phone answers at its last address (a network without announcements, D-026).
+        guard state == .idle, stopsInFlight == 0 else { return }
+        guard phoneReady(over: .usb) || phoneReady(over: .wifi) else {
+            tryRememberedAddress()
+            return
+        }
         connect(userInitiated: false)
+    }
+
+    private var rememberedTryRunning = false
+    private var rememberedTriedAt: TimeInterval = 0
+
+    /// One short probe of the phone's last `ip:port` (never a scan), at most every 6 s. If the
+    /// phone is there, adb connects it, the watcher reports it, and the reconnect goes ahead.
+    private func tryRememberedAddress() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard !rememberedTryRunning, now - rememberedTriedAt >= 6, let reacher = SourceFactory.makeReacher() else { return }
+        rememberedTryRunning = true
+        rememberedTriedAt = now
+        let id = lastDeviceId
+        DispatchQueue.global(qos: .utility).async {
+            let reached = reacher.reconnectRemembered(deviceId: id)
+            onMainRunLoop {
+                self.rememberedTryRunning = false
+                if reached != nil { Log.shared.info("the phone answered at its last address", tag: "session") }
+            }
+        }
+    }
+
+    // MARK: - Wi-Fi through the cable (D-026)
+
+    /// Seconds into a USB session before looking: adb's own mDNS goes first.
+    static let cableWifiDelay: TimeInterval = 8
+    private var cablePreparedFor = -1
+    private var cablePreparing = false
+
+    /// On USB, if adb has no Wi-Fi link to the phone (its announcements don't reach this Mac),
+    /// connect Wireless debugging through the cable, with the port the phone reports, so that
+    /// unplugging continues over Wi-Fi. Once per session, quietly; nothing happens if Wireless
+    /// debugging is off. `force` (dev action): now, even if done already.
+    func prepareWifiOverCable(force: Bool = false) {
+        guard state == .streaming, currentTransport == .usb, let id = source?.deviceId else { return }
+        guard force || (cablePreparedFor != generation && !phoneReady(over: .wifi)) else { return }
+        guard !cablePreparing, let reacher = SourceFactory.makeReacher() else { return }
+        cablePreparedFor = generation
+        cablePreparing = true
+        DispatchQueue.global(qos: .utility).async {
+            let result = Result { try reacher.connectOverCable(deviceId: id) }
+            onMainRunLoop {
+                self.cablePreparing = false
+                switch result {
+                case .success(let serial?): Log.shared.info("Wi-Fi ready through the cable (\(serial))", tag: "session")
+                case .success(nil): Log.shared.info("Wi-Fi through the cable: Wireless debugging is off", tag: "session")
+                case .failure(let error): Log.shared.warn("Wi-Fi through the cable: \(error)", tag: "session")
+                }
+            }
+        }
     }
 
     /// The core brings the kept windows back in the background (~1–3 s); say so if some are gone.

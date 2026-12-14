@@ -63,6 +63,23 @@ enum SourceFactory {
         #endif
     }
 
+    /// Reaching a phone without its announcements (D-026), through the core; nil without it.
+    static func makeReacher() -> WifiReaching? {
+        guard !usesDevFiles else { return nil }
+        #if PHONESTRA_CORE
+        return (try? make()) as? WifiReaching
+        #else
+        return nil
+        #endif
+    }
+
+    /// Stop a watcher from `makeDeviceWatcher` (its `adb track-devices` ends with it).
+    static func stopDeviceWatcher(_ watcher: AnyObject?) {
+        #if PHONESTRA_CORE
+        (watcher as? CoreDeviceWatcher)?.stop()
+        #endif
+    }
+
     /// The phone scanner through the core (D-024); nil without it.
     static func makeScanner() -> WifiScanning? {
         guard !usesDevFiles else { return nil }

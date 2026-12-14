@@ -144,14 +144,22 @@ public struct WifiPhone: Equatable, Sendable {
     public var model: String?
     /// Its "Pair device with pairing code" dialog is open: the pairing service's `ip:port`.
     public var pairingHostPort: String?
+    /// adb heard its announcement this time. A paired phone neither announced nor connected may
+    /// be on a network that drops announcements (D-026): it is found by address instead.
+    public var announced: Bool
+    /// Where Phonestra last reached it (`ip:port`, or just `ip`).
+    public var lastAddress: String?
 
-    public init(deviceId: String, hostPort: String, paired: Bool, connected: Bool, model: String? = nil, pairingHostPort: String? = nil) {
+    public init(deviceId: String, hostPort: String, paired: Bool, connected: Bool, model: String? = nil, pairingHostPort: String? = nil,
+                announced: Bool = true, lastAddress: String? = nil) {
         self.deviceId = deviceId
         self.hostPort = hostPort
         self.paired = paired
         self.connected = connected
         self.model = model
         self.pairingHostPort = pairingHostPort
+        self.announced = announced
+        self.lastAddress = lastAddress
     }
 
     /// "SM-S928B" (adb writes `SM_S928B`), or "Android phone" for one never connected.
@@ -159,9 +167,11 @@ public struct WifiPhone: Equatable, Sendable {
         model.map { $0.replacingOccurrences(of: "_", with: "-") } ?? "Android phone"
     }
 
-    /// "R5CX00TEST01 · 192.168.1.50" ("R5CX00TEST01" without an address).
+    /// "R5CX00TEST01 · 192.168.1.50" (its last address when it isn't announced; "R5CX00TEST01"
+    /// without any).
     public var detail: String {
-        let host = hostPort.lastIndex(of: ":").map { String(hostPort[..<$0]) } ?? hostPort
+        let address = hostPort.isEmpty ? (lastAddress ?? "") : hostPort
+        let host = address.lastIndex(of: ":").map { String(address[..<$0]) } ?? address
         return host.isEmpty ? deviceId : "\(deviceId) · \(host)"
     }
 
@@ -172,17 +182,21 @@ public struct WifiPhone: Equatable, Sendable {
         case connect
         /// Not paired with this Mac: pair first (code or QR, on the phone).
         case pair
+        /// Paired, but not announced and not connected (D-026): connect by address.
+        case find
     }
 
     /// What the row offers, given the running session (its phone and transport).
     public func action(sessionDeviceId: String?, sessionTransport: PhoneTransport?) -> Action {
         if sessionDeviceId == deviceId, sessionTransport == .wifi { return .inUse }
-        return paired ? .connect : .pair
+        if !paired { return .pair }
+        return connected || announced ? .connect : .find
     }
 
     public var status: String {
         if pairingHostPort != nil, !paired { return "Showing a pairing code" }
         if connected { return "Connected over Wi-Fi" }
+        if paired, !announced { return "Not announced on this Wi-Fi" }
         return paired ? "Paired with this Mac" : "Not paired with this Mac"
     }
 }

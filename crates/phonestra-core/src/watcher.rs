@@ -16,12 +16,12 @@
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read};
-use std::process::Child;
+
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::adb::Adb;
+use crate::adb::{Adb, TiedChild};
 use crate::device::{Device, group_endpoints_with, parse_devices_l};
 use crate::Result;
 
@@ -120,10 +120,14 @@ impl Grouper {
 struct Shared {
     adb: Adb,
     listener: Arc<dyn DeviceListener>,
-    /// The running `adb track-devices`; `None` once stopping (no new one is started then).
-    child: Mutex<Option<Child>>,
+    /// The running `adb track-devices` (tied to this process, FINDINGS §18); `None` once
+    /// stopping (no new one is started then).
+    child: Mutex<Option<TiedChild>>,
     stopping: Mutex<bool>,
     wake: Condvar,
+    /// Set when [`run`] has returned.
+    finished: Mutex<bool>,
+    done: Condvar,
 }
 
 impl Shared {
@@ -148,10 +152,22 @@ impl DeviceWatcher {
     /// Start watching. Returns at once; the first list follows from the watcher's thread as soon
     /// as adb answers (typically within 50 ms, or ~1 s if the adb server has to start first).
     pub fn start(adb: &Adb, listener: Arc<dyn DeviceListener>) -> Result<DeviceWatcher> {
-        let shared = Arc::new(Shared { adb: adb.clone(), listener, child: Mutex::new(None), stopping: Mutex::new(false), wake: Condvar::new() });
+        let shared = Arc::new(Shared {
+            adb: adb.clone(),
+            listener,
+            child: Mutex::new(None),
+            stopping: Mutex::new(false),
+            wake: Condvar::new(),
+            finished: Mutex::new(false),
+            done: Condvar::new(),
+        });
         let thread = thread::Builder::new().name("phonestra-devices".into()).spawn({
             let shared = shared.clone();
-            move || run(&shared)
+            move || {
+                run(&shared);
+                *lock(&shared.finished) = true;
+                shared.done.notify_all();
+            }
         })?;
         Ok(DeviceWatcher { shared, thread: Mutex::new(Some(thread)) })
     }
@@ -162,14 +178,27 @@ impl DeviceWatcher {
         *lock(&self.shared.stopping) = true;
         self.shared.wake.notify_all();
         if let Some(child) = lock(&self.shared.child).as_mut() {
-            let _ = child.kill();
+            // adb exits, its output ends, and the thread below waits for it.
+            child.release();
         }
         let handle = lock(&self.thread).take();
         if let Some(h) = handle.filter(|h| h.thread().id() != thread::current().id()) {
-            let _ = h.join();
+            // Normally ~10 ms. Never hang the caller (the app's quit) on an adb that won't die:
+            // after STOP_WAIT the thread is left to finish on its own.
+            let finished = lock(&self.shared.finished);
+            let (finished, _) = self.shared.done.wait_timeout_while(finished, STOP_WAIT, |f| !*f).unwrap_or_else(|p| p.into_inner());
+            if *finished {
+                drop(finished);
+                let _ = h.join();
+            } else {
+                crate::warn!("device watcher: adb track-devices didn't end within {} s; not waiting for it", STOP_WAIT.as_secs());
+            }
         }
     }
 }
+
+/// How long [`DeviceWatcher::stop`] waits for the watcher's thread.
+const STOP_WAIT: Duration = Duration::from_secs(3);
 
 impl Drop for DeviceWatcher {
     fn drop(&mut self) {
@@ -191,16 +220,16 @@ fn run(shared: &Shared) {
             if shared.stopping() {
                 break;
             }
-            match shared.adb.spawn(&["track-devices", "-l"]) {
+            match shared.adb.spawn_tied(&["track-devices", "-l"]) {
                 Ok(mut child) => {
-                    if let Some(err) = child.stderr.take() {
+                    if let Some(err) = child.child.stderr.take() {
                         let _ = thread::Builder::new().name("phonestra-devices-stderr".into()).spawn(move || {
                             for line in BufReader::new(err).lines().map_while(io::Result::ok) {
                                 crate::debug!("adb track-devices: {line}");
                             }
                         });
                     }
-                    let stdout = child.stdout.take();
+                    let stdout = child.child.stdout.take();
                     *slot = Some(child);
                     stdout
                 }
@@ -233,10 +262,7 @@ fn run(shared: &Shared) {
             },
             None => "not started".to_string(),
         };
-        let status = lock(&shared.child).take().map(|mut c| {
-            let _ = c.kill();
-            c.wait().map(|s| s.to_string()).unwrap_or_default()
-        });
+        let status = lock(&shared.child).take().map(|mut c| c.end().map(|s| s.to_string()).unwrap_or_default());
         if shared.stopping() {
             break;
         }

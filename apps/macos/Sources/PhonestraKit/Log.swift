@@ -46,6 +46,7 @@ public final class Log: @unchecked Sendable {
                     FileManager.default.createFile(atPath: url.path, contents: nil)
                 }
                 let handle = try FileHandle(forWritingTo: url)
+                Self.closeOnExec(handle)
                 size = try handle.seekToEnd()
                 self.handle = handle
                 fileURL = url
@@ -99,8 +100,16 @@ public final class Log: @unchecked Sendable {
         try? fm.moveItem(at: url, to: old)
         fm.createFile(atPath: url.path, contents: nil)
         handle = try? FileHandle(forWritingTo: url)
+        if let handle { Self.closeOnExec(handle) }
         fileURL = url
         size = 0
+    }
+
+    /// Programs the app starts (adb, through the core) don't get the log file: FileHandle opens
+    /// it inheritable, and 0.7.0's leftover adb processes each held it open (FINDINGS §18).
+    private static func closeOnExec(_ handle: FileHandle) {
+        let fd = handle.fileDescriptor
+        _ = fcntl(fd, F_SETFD, fcntl(fd, F_GETFD) | FD_CLOEXEC)
     }
 
     private func closeLocked() {

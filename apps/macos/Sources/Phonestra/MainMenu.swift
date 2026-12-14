@@ -33,6 +33,7 @@ enum MainMenu {
         device.addItem(withTitle: "Switch to USB", action: #selector(AppDelegate.switchToUSB(_:)), keyEquivalent: "").target = target
         device.addItem(withTitle: "Switch to Wi-Fi", action: #selector(AppDelegate.switchToWifi(_:)), keyEquivalent: "").target = target
         device.addItem(withTitle: "Phones on Wi-Fi…", action: #selector(AppDelegate.showWifiPhones(_:)), keyEquivalent: "").target = target
+        device.addItem(withTitle: "Connect by Address…", action: #selector(AppDelegate.connectByAddress(_:)), keyEquivalent: "").target = target
         device.addItem(withTitle: "Pair Phone over Wi-Fi…", action: #selector(AppDelegate.pairOverWifi(_:)), keyEquivalent: "").target = target
         device.addItem(.separator())
         device.addItem(withTitle: "Connect Automatically", action: #selector(AppDelegate.toggleConnectAutomatically(_:)), keyEquivalent: "").target = target

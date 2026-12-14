@@ -77,7 +77,9 @@ final class PhonesWindowController: NSWindowController, NSWindowDelegate {
         let note = NSTextField(wrappingLabelWithString: "Only encrypted Wireless debugging is listed. Devices with an open, unencrypted adb port are never shown or connected to.")
         note.textColor = .tertiaryLabelColor
         note.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
-        let content = NSStackView(views: [intro, rows, status, note])
+        let byAddress = NSButton(title: "Connect by Address…", target: self, action: #selector(connectByAddress))
+        byAddress.bezelStyle = .push
+        let content = NSStackView(views: [intro, rows, status, byAddress, note])
         content.orientation = .vertical
         content.alignment = .leading
         content.spacing = 14
@@ -132,7 +134,7 @@ final class PhonesWindowController: NSWindowController, NSWindowDelegate {
         rows.arrangedSubviews.forEach { $0.removeFromSuperview() }
         guard let phones else { return }
         if phones.isEmpty {
-            setStatus("No phones found yet. On the phone: Settings › Developer options › Wireless debugging: On, on the same Wi-Fi as this Mac.")
+            setStatus("No phones found yet. On the phone: Settings › Developer options › Wireless debugging: On, on the same Wi-Fi as this Mac. If it's on and still not listed, this Wi-Fi may not pass phones' announcements: use Connect by Address.")
             return
         }
         setStatus(phones.count == 1 ? "1 phone found." : "\(phones.count) phones found.")
@@ -167,6 +169,8 @@ final class PhonesWindowController: NSWindowController, NSWindowDelegate {
             button.isEnabled = session?.canSwitchPhones ?? false
         case .pair:
             button.title = "Pair…"
+        case .find:
+            button.title = "Find…"
         }
 
         let spacer = NSView()
@@ -192,7 +196,15 @@ final class PhonesWindowController: NSWindowController, NSWindowDelegate {
         case .pair:
             Log.shared.info("phones on Wi-Fi: pair (\(phone.pairingHostPort == nil ? "QR" : "code"))", tag: "ui")
             PairingWindowController.show(codeAddress: phone.pairingHostPort)
+        case .find:
+            Log.shared.info("phones on Wi-Fi: find \(phone.displayName) by address", tag: "ui")
+            AddressWindowController.show(session: session, deviceId: phone.deviceId)
         }
+    }
+
+    @objc private func connectByAddress() {
+        guard let session else { return }
+        AddressWindowController.show(session: session)
     }
 
     private func setStatus(_ text: String) {

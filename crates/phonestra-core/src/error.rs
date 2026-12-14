@@ -37,6 +37,9 @@ pub enum Error {
     TransportUnavailable { device: String, transport: crate::device::Transport },
     /// Wireless debugging pairing failed (Phase 4b); the text is adb's, for the UI.
     Pairing(String),
+    /// A phone address that doesn't lead to the phone over Wireless debugging (D-026): nothing
+    /// answers, it isn't Wireless debugging, it is another phone. The text says which, for the UI.
+    Unreachable(String),
     Io(io::Error),
 }
 
@@ -130,6 +133,7 @@ impl fmt::Display for Error {
                  unlock it."
             ),
             Error::Pairing(what) => write!(f, "Pairing with the phone failed: {what}"),
+            Error::Unreachable(what) => f.write_str(what),
             Error::Io(e) => write!(f, "I/O error: {e}"),
         }
     }

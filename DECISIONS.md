@@ -685,6 +685,59 @@ Asked by you after 0.6: "can we do the sound now?" (it was Phase 7, stretch).
 - **Test tool**: `android/tone` + `scripts/sound-tone.sh` play generated beeps on the phone (not
   part of the app). The CLI's `stream --audio` prints packet and timing figures.
 
+## D-026 Wi-Fi when the network drops the phone's announcements — Decided (2026-12-14)
+Found by you on 0.7.0: the phone paired, but Phonestra only offered USB, and `adb connect` by
+hand was needed after every Wireless debugging restart. Cause (FINDINGS §18): the phone announces
+itself on the Wi-Fi (`dumpsys servicediscovery` shows it) but this network doesn't pass those
+announcements to the Mac. adb learns the phone's Wireless debugging port only from them, and the
+port is random and changes on every restart.
+
+- **Through the cable, automatically.** 8 s into a USB session, if adb has no Wi-Fi link to the
+  phone, the core reads the phone's Wi-Fi address and adbd's listening port from the phone itself
+  (`/proc/net/tcp{,6}`, the one listening socket owned by adbd's user) and runs `adb connect`.
+  Unplugging then continues over Wi-Fi as on a normal network. No scan; quiet when Wireless
+  debugging is off.
+- **The address it had, automatically.** Phonestra remembers where it last reached each paired
+  phone (`wifi-addresses.tsv` in the state folder: address, port, the phone's MAC address on that
+  network, model). A connect that finds no phone, and the reconnect after a Wi-Fi drop, try that
+  `ip:port` once (about a second). It is still right whenever Wireless debugging didn't restart.
+- **Typed: Device › Connect by Address…** (also in the menu-bar menu, the Phones on Wi-Fi window,
+  and the pairing window when the phone isn't heard). The "IP address & Port" the phone shows.
+- **A port scan, only after a warning.** The same window offers "Find the Port Automatically…".
+  It first says plainly that this is a port scan, that office, school and other managed networks
+  may flag it as an attack and alert their administrators, and to type the port instead on a
+  network you don't trust (your wording when you asked for it). Cancel is the default button,
+  so a stray Return can't start a scan. Then it scans only:
+  - the remembered address of a paired phone, never a range of addresses;
+  - while the device at that address still has the phone's MAC address (addresses get handed
+    out again);
+  - the ports Android picks from (32768–60999), the last known port first;
+  - 256 at a time, 0.3 s each: the whole range in about 35 s, typically found within 15 s
+    (measured, FINDINGS §18).
+- **Every path ends the same way, and only at Wireless debugging.** Before adb is asked to
+  connect, the port must answer adb's opening message (CNXN) with STLS, which only the encrypted
+  Wireless debugging server does; an unencrypted adb port (AUTH/CNXN) is refused. After
+  connecting, the phone must be the one expected (`ro.serialno`), else adb disconnects. This
+  greeting is the only adb protocol Phonestra speaks itself (one header each way, constants from
+  AOSP, PROTOCOL.md §10); connecting stays adb's job, as the plan requires.
+- **An endpoint connected by address counts as Wireless debugging** (adb names it `ip:port`,
+  like the unencrypted `adb tcpip`): it is listed in Phones on Wi-Fi and preferred like the
+  mDNS-named one.
+- **Not done**: finding the phone at a new address (that would mean scanning the network for
+  it), and anything for phones never connected over Wi-Fi or by cable from this Mac.
+
+Also in 0.7.1, found the same day:
+- **adb processes left behind.** Each quit left the device watcher's `adb track-devices` running
+  (22 by then). It now runs under a small `sh` holding a pipe from Phonestra, which stops adb
+  with KILL as soon as Phonestra is gone, even after a crash (TERM doesn't work: the app runs
+  with TERM ignored and adb inherits that). The app also stops the watcher on quit, waiting at
+  most 3 s, and no longer hands its log file to the programs it starts.
+- **The pairing code in the log.** A failed `adb pair` was logged with its code. Command lines in
+  logs and errors now show `******` for it.
+- **Pairing window.** Pair is disabled after success (a second press only failed), and the
+  message after pairing says whether the Mac can actually hear the phone, offering Connect by
+  Address when it can't, instead of promising automatic connections.
+
 ## D-010 App icon — Decided (placeholder, 2026-12-11)
 Grey and orange, "a phone seen through a window frame". Source `assets/icon/phonestra.svg`
 (variant A: graphite tile, light window, orange phone); `assets/icon/make-icns.sh` renders

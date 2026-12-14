@@ -43,6 +43,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         add(menu, "Switch to USB", #selector(AppDelegate.switchToUSB(_:)), target)
         add(menu, "Switch to Wi-Fi", #selector(AppDelegate.switchToWifi(_:)), target)
         add(menu, "Phones on Wi-Fi…", #selector(AppDelegate.showWifiPhones(_:)), target)
+        add(menu, "Connect by Address…", #selector(AppDelegate.connectByAddress(_:)), target)
         menu.addItem(.separator())
         let presets = NSMenu(title: "Preset")
         for (index, preset) in Preset.builtin.enumerated() {

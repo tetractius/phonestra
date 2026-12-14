@@ -599,3 +599,75 @@ latency was 12 ms)
 **Phase 4d accepted (2026-12-12)**: "works both over wifi and over usb" (you, by ear). From
 checklist 4d, the headphone switch on the Mac and the effect of the phone's own volume weren't
 reported.
+
+## 18. A Wi-Fi network that hides the phone (0.7.1, D-026; 2026-12-14)
+
+**What you saw on 0.7.0.** QR pairing hung on the phone at "Pairing device…". Pairing with a
+code (address typed) worked, but then Phonestra offered only USB, and `adb connect <ip>:<port>`
+by hand was needed every time Wireless debugging restarted.
+
+**Cause: the network drops the phone's announcements.**
+- The phone and the Mac were on the same Wi-Fi and subnet. The phone answered pings (4/4,
+  16–106 ms), and from Saturday's sessions it had the same address then.
+- The phone **was announcing**. Its own log (`dumpsys servicediscovery`, read over the
+  hand-made connection) shows `_adb-tls-connect._tcp` registered and "probing finished" on
+  `wlan0`, and the QR offer `phonestra-…` as `_adb-tls-pairing._tcp` at the moment of the scan.
+  So the QR flow worked on the phone; the Mac never heard the answer.
+- The Mac **heard nothing** from the phone, through adb's mDNS (`adb mdns services`: empty) and
+  through macOS's own Bonjour (`dns-sd -B` for both services: nothing). It did hear other
+  devices (AirPlay, SSH and others), and on Saturday it had also heard the other Android device
+  on this network; that one was gone too.
+- A unicast mDNS question sent straight to the phone (port 5353) got no answer either.
+- So adb never learnt the Wireless debugging port, which it only gets from the announcement.
+  Typing it (`adb connect`) worked at once, and the session ran normally over Wi-Fi.
+
+**The port, as the phone sees it.**
+- `getprop service.adb.tls.port` is empty: adbd gives the port to the system server, not to a
+  property (PROTOCOL.md §10.1).
+- `/proc/net/tcp6` is readable over `adb shell`. Among its listening sockets, exactly one
+  belonged to uid 2000 (`ps -A -o USER,UID,NAME`: `shell 2000 adbd`), and it was the port the
+  phone showed under "IP address & Port". The phone had 7 other listening ports, all apps'
+  (uids 1000 and 10xxx).
+- `getprop service.adb.tcp.port` was `0`: no unencrypted `adb tcpip` port.
+
+**adb processes left behind (0.7.0).** 22 `adb track-devices -l` were running, from Saturday
+afternoon on, one per quit of Phonestra (the user's and Claude's test builds alike), each with
+launchd as parent. The app never stopped its device watcher on quit, and a child process outlives
+its parent on macOS.
+The quit path itself turned out to hang in testing: stopping the watcher closed the wrapper's
+pipe and the wrapper sent adb TERM, but adb kept running. The Mac app runs with TERM ignored,
+its children inherit that, and a non-interactive `sh` can't undo an ignored signal. Reproduced
+outside the app: the same wrapper started from a process ignoring TERM left adb running, and
+started from a normal one it ended adb at once. The wrapper now uses KILL. Also seen: the app's
+log file was open in every adb it started (FileHandle opens it inheritable); now close-on-exec.
+
+**Wireless debugging over a network with mDNS: the same phone, the same evening.** With the
+Mac also on wired Ethernet (a USB 2.5G adapter, now its main link), adb heard the phone's
+announcements again and connected it by itself. So the Wi-Fi access point doesn't pass these
+announcements between Wi-Fi devices, while the wired side gets them.
+
+**0.7.1 on the phone** (S24 Ultra, One UI 9; the Mac on Ethernet, the phone on Wi-Fi):
+
+| What | Result |
+|---|---|
+| `ip_local_port_range` on the phone | `32768 60999` (Linux's default; the scan range) |
+| `settings get global adb_wifi_enabled` | `1` while on; `persist.adb.tls_server.enable` isn't readable from the shell |
+| Port read from the phone (`/proc/net/tcp6`, uid 2000) | Exactly the announced port |
+| Greeting on the Wireless debugging port | STLS, in 59 ms |
+| A closed port | Refused only after 1.0–1.2 s, every time (5 of 5): the phone ignores the first SYN. An open one answers the first, in ~50 ms |
+| Scan, CLI, 256 at a time, 0.3 s per port | Found after 5,189 of 28,232 ports in 6.4 s (~810 ports/s; the whole range ~35 s), then connected: 7.3 s in all |
+| Scan in the app (dev build), same settings | Found after 5,376 ports in 6.4 s, 1 open port seen; connected 0.14 s later; the session ran over Wi-Fi 3 s after that |
+| Connect by Address, wrong port | "Nothing answers at …" after 1.1 s; nothing connected |
+| Remembered address still right | Connected in 0.26 s, no scan |
+| Quit, normal | Exits at once, no adb left |
+| App force-killed (as a crash) | Its wrapper and adb gone within 1.5 s |
+| Warning sheet open, app asked to quit | macOS doesn't quit while it is open (as for any sheet) |
+
+- The app's default scan settings come from this: 256 connections at once, 0.3 s per port. A
+  Mac app may open only 256 files by default, so it raises its limit at launch (to 4096); the
+  core waits for a free socket rather than skip a port.
+- In the first test run the warning's default button was Scan, and a stray Return (you were
+  typing as the test window came forward) started a scan. Return now means Cancel.
+- Not tested here: setting up Wi-Fi through the USB cable on a network that hides the phone
+  (with the Ethernet in, adb had the phone already). Its two halves were tested: reading the
+  port from the phone, and connecting by address.

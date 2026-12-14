@@ -8,7 +8,7 @@ clipboard (text and images) drive it. Works with Samsung DeX.
 
 *Phonestra* = phone + *finestra*, Italian for "window".
 
-> **Status: preview (0.7).** The Mac app shows the phone's DeX desktop live (up to 120 fps over
+> **Status: preview (0.7.1).** The Mac app shows the phone's DeX desktop live (up to 120 fps over
 > USB), plays its sound, switches presets without losing windows, takes your Mac keyboard and
 > trackpad, shares the clipboard both ways (text and images), connects when you plug the phone
 > in, lives in the menu bar, and works over Wi-Fi too. It needs nothing else installed: it can fetch adb
@@ -60,7 +60,12 @@ no drivers, no kernel extensions, no virtual display on the Mac.
       by itself whenever the phone is on the same Wi-Fi;
     - a Wi-Fi drop reconnects for up to 2 minutes and brings your windows back;
     - Switch to USB / Switch to Wi-Fi keep your windows, and so does unplugging the cable;
-    - 4K becomes 1920x1200 on Wi-Fi; Quality › Wi-Fi Bit Rate offers 4 to 16 Mbit/s.
+    - 4K becomes 1920x1200 on Wi-Fi; Quality › Wi-Fi Bit Rate offers 4 to 16 Mbit/s;
+    - on a Wi-Fi network that doesn't pass the phone's announcements (some routers and mesh
+      systems), 0.7.1 still gets there: while plugged in it sets up Wi-Fi through the cable,
+      it tries the phone's last address, and Device › Connect by Address… takes the "IP address
+      & Port" the phone shows. It can also scan the paired phone's address for the port, only
+      after warning you that office networks may flag a port scan.
   - Self-contained (0.6):
     - no Homebrew needed: when the Mac has no adb, Phonestra offers to download it from Google
       (see Requirements);

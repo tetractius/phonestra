@@ -57,10 +57,29 @@ pub struct Device {
 /// service, `adb-<ro.serialno>-<suffix>._adb-tls-connect._tcp` (FINDINGS §8 C1).
 pub const TLS_SERIAL_SUFFIX: &str = "._adb-tls-connect._tcp";
 
+/// `ip:port` serials known to be Wireless debugging (`true`: they answered adb's greeting with
+/// STLS) or plain `adb tcpip` (`false`). adb names a Wireless debugging transport after the
+/// phone's mDNS service only when mDNS found it; one connected by address (D-026: the network
+/// drops mDNS) is plain `ip:port`, like `adb tcpip`. Process-wide: adb's server is too.
+static ADDRESS_KINDS: std::sync::Mutex<Vec<(String, bool)>> = std::sync::Mutex::new(Vec::new());
+
+/// Record what an `ip:port` serial is ([`crate::reach::identify_port`] decides).
+pub fn note_address_kind(serial: &str, wireless_debugging: bool) {
+    let mut kinds = ADDRESS_KINDS.lock().unwrap_or_else(|p| p.into_inner());
+    kinds.retain(|(s, _)| s != serial);
+    kinds.push((serial.to_string(), wireless_debugging));
+}
+
+/// What [`note_address_kind`] recorded for `serial`, if anything.
+pub fn address_kind(serial: &str) -> Option<bool> {
+    ADDRESS_KINDS.lock().unwrap_or_else(|p| p.into_inner()).iter().find(|(s, _)| s == serial).map(|(_, k)| *k)
+}
+
 impl Endpoint {
-    /// A Wireless debugging (TLS, paired) endpoint.
+    /// A Wireless debugging (TLS, paired) endpoint: named after its mDNS service, or an `ip:port`
+    /// that answered as Wireless debugging ([`note_address_kind`]).
     pub fn is_tls(&self) -> bool {
-        self.serial.ends_with(TLS_SERIAL_SUFFIX)
+        self.serial.ends_with(TLS_SERIAL_SUFFIX) || (self.transport == Transport::Wifi && address_kind(&self.serial) == Some(true))
     }
 
     /// An `adb tcpip` / `adb connect host:port` endpoint: Wi-Fi, but not TLS (unencrypted, D-015).
@@ -345,6 +364,13 @@ emulator-5554          offline transport_id:6\n\
         };
         assert!(d.endpoints[1].is_tls() && !d.endpoints[1].is_tcpip());
         assert!(d.endpoints[0].is_tcpip() && !d.endpoints[2].is_tcpip());
+        // An address that answered as Wireless debugging counts as TLS (D-026).
+        let by_address = ep("192.168.1.50:41235", Transport::Wifi, EndpointState::Ready);
+        assert!(by_address.is_tcpip());
+        note_address_kind("192.168.1.50:41235", true);
+        assert!(by_address.is_tls() && !by_address.is_tcpip());
+        note_address_kind("192.168.1.50:41235", false);
+        assert!(by_address.is_tcpip());
         assert_eq!(d.endpoint_for(TransportPreference::Auto).unwrap().serial, "R5CX00TEST01");
         assert_eq!(d.endpoint_for(TransportPreference::Usb).unwrap().serial, "R5CX00TEST01");
         assert_eq!(d.endpoint_for(TransportPreference::Wifi).unwrap().serial, tls, "TLS before tcpip");

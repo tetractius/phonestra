@@ -458,3 +458,37 @@ Phonestra plays the phone's sound on the computer: `audio=true`, `audio_codec=op
   slower to hold the target (`C/audio_regulator.c:35-60`). It waits for the target before playing (`:77-79`) and inserts silence on underflow (`:105`).
 - No lip sync: audio plays as soon as its buffer allows; video is shown on arrival.
 
+
+## 10. Finding Wireless debugging without mDNS (ours, D-026)
+Not scrcpy: adb's own daemon. Source: AOSP `platform/packages/modules/adb`, `main` at commit
+`1cf2f017d312f73b3dc53bda85ef2610e35a80e9`, kept read-only in `.ref/aosp-adb-1cf2f01/` (`A/`
+below). For a network that doesn't pass the phone's mDNS announcements (FINDINGS §18).
+
+### 10.1 The port
+- Turning Wireless debugging on creates `TlsServer(0)` (`A/daemon/adb_wifi.cpp:157`): it binds
+  **port 0**, so the kernel picks a free port (`:88`, read back with `socket_get_local_port`,
+  `:94-99`). The port is therefore random, from `net.ipv4.ip_local_port_range`, and new each time
+  Wireless debugging starts.
+- adbd announces it as `_adb-tls-connect._tcp` (`:167`) and hands it to the system server
+  (`adbd_send_tls_server_port`, `:169`), which shows it under "IP address & Port". **No system
+  property holds it** (`service.adb.tls.port` was empty on the phone). The on/off switch is the
+  property `persist.adb.tls_server.enable` (`:150`).
+- Read on the phone (any `adb shell`, e.g. over USB), Phonestra takes: the listening sockets
+  (`st` `0A`) in `/proc/net/tcp6` and `/proc/net/tcp` owned by adbd's user, uid 2000 (`shell`;
+  FINDINGS §18), minus `getprop service.adb.tcp.port` (the unencrypted `adb tcpip` port, if any);
+  `settings get global adb_wifi_enabled` (1 while on); `ip -f inet addr show wlan0`.
+
+### 10.2 Telling Wireless debugging from anything else
+One header each way, then Phonestra closes; connecting is `adb connect`'s job.
+- Sent: adb's **CNXN** message. Header `struct amessage` (`A/types.h:148-155`): six u32,
+  little-endian: `command` `A_CNXN` = `0x4e584e43` (`A/adb.h:43`), `arg0` `A_VERSION` =
+  `0x01000001` (`A/adb.h:58`), `arg1` max payload `1024*1024` (`A/adb.h:34`), `data_length` 7,
+  `data_check` (the payload's byte sum; ignored from version `0x01000001`, `A/adb.h:57`), `magic`
+  = `command ^ 0xffffffff`. Payload `host::\0`.
+- adbd's answer (`handle_new_connection`, `A/adb.cpp:407-433`):
+  - on a **Wireless debugging (TLS) transport**: **`A_STLS`** = `0x534C5453` (`A/adb.h:49`) with
+    `arg0` `A_STLS_VERSION` (`A/adb.cpp:420-424`, `send_tls_request` `:318-325`). Its transports
+    are created with `use_tls` (`A/daemon/adb_wifi.cpp:142-144`).
+  - on a plain transport (`adb tcpip`): `A_AUTH` = `0x48545541` (`A/adb.h:48`), or `A_CNXN` when
+    authentication is off (`A/adb.cpp:425-430`). **Phonestra never connects to these.**
+- Anything else, a bad `magic`, or no answer within the timeout: not adb.

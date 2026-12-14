@@ -60,6 +60,17 @@ final class CoreStreamSource: StreamSource, @unchecked Sendable {
         var wanted: FfiTransport?
         if case .only(let transport) = connection.transport { wanted = FfiTransport(transport) }
         func usable(_ e: FfiEndpoint) -> Bool { e.state == "ready" && (wanted == nil || e.transport == wanted) }
+        // No phone the network announced: the paired phone's last address, if it still answers
+        // there (D-026; one short probe, never a scan).
+        if wanted != .usb, !devices.contains(where: { (connection.deviceId == nil || $0.id == connection.deviceId) && $0.endpoints.contains(where: usable) }),
+           let reached = try? core.reconnectRemembered(deviceId: connection.deviceId) {
+            Log.shared.info("reached \(reached.model ?? reached.deviceId) at its last address", tag: "core")
+            for _ in 0..<10 {
+                devices = (try? core.devices()) ?? devices
+                if devices.contains(where: { $0.id == reached.deviceId && $0.endpoints.contains(where: usable) }) { break }
+                Thread.sleep(forTimeInterval: 0.3)
+            }
+        }
         if let id = connection.deviceId, !devices.contains(where: { $0.id == id && $0.endpoints.contains(where: usable) }) {
             throw StreamError.deviceNotFound(message: wanted == .wifi
                 ? "That phone isn't reachable over Wi-Fi yet. On the phone: Settings › Developer options › Wireless debugging: On, on the same Wi-Fi as this Mac."
@@ -250,8 +261,19 @@ extension CoreStreamSource: WirelessPairing {
         }
     }
 
-    func pair(hostPort: String, code: String) throws -> String {
-        do { return try core.pair(hostPort: hostPort, password: code).pairedTo } catch { throw StreamError(core: error) }
+    func pair(hostPort: String, code: String) throws -> (pairedTo: String, deviceId: String?) {
+        do {
+            let result = try core.pair(hostPort: hostPort, password: code)
+            // The guid is adb-<ro.serialno>-<suffix>.
+            let deviceId = result.guid.flatMap { guid -> String? in
+                guard guid.hasPrefix("adb-"), let dash = guid.lastIndex(of: "-") else { return nil }
+                let id = guid[guid.index(guid.startIndex, offsetBy: 4)..<dash]
+                return id.isEmpty ? nil : String(id)
+            }
+            return (result.pairedTo, deviceId)
+        } catch {
+            throw StreamError(core: error)
+        }
     }
 }
 
@@ -262,7 +284,7 @@ extension CoreStreamSource: WifiScanning {
         do {
             return try core.scanWifiPhones().map {
                 WifiPhone(deviceId: $0.deviceId, hostPort: $0.hostPort, paired: $0.paired, connected: $0.connected,
-                          model: $0.model, pairingHostPort: $0.pairingHostPort)
+                          model: $0.model, pairingHostPort: $0.pairingHostPort, announced: $0.announced, lastAddress: $0.lastAddress)
             }
         } catch {
             throw StreamError(core: error)
@@ -272,6 +294,67 @@ extension CoreStreamSource: WifiScanning {
     func connectWifiPhone(deviceId: String) throws {
         do { _ = try core.connectWifiPhone(deviceId: deviceId) } catch { throw StreamError(core: error) }
     }
+}
+
+// MARK: Wi-Fi without announcements (D-026)
+
+extension CoreStreamSource: WifiReaching {
+    func rememberedAddress(deviceId: String?) -> RememberedAddress? {
+        core.rememberedAddress(deviceId: deviceId).map {
+            RememberedAddress(deviceId: $0.deviceId, ip: $0.ip, port: Int($0.port), model: $0.model,
+                              seen: Date(timeIntervalSince1970: TimeInterval($0.seen)))
+        }
+    }
+
+    func connectAddress(_ hostPort: String, expect deviceId: String?) throws -> String {
+        do { return try core.connectAddress(hostPort: hostPort, expectDeviceId: deviceId).deviceId } catch { throw StreamError(core: error) }
+    }
+
+    func connectOverCable(deviceId: String) throws -> String? {
+        do { return try core.connectOverCable(deviceId: deviceId)?.serial } catch { throw StreamError(core: error) }
+    }
+
+    func reconnectRemembered(deviceId: String?) -> String? {
+        do { return try core.reconnectRemembered(deviceId: deviceId)?.deviceId } catch {
+            Log.shared.debug("remembered address: \(error)", tag: "core")
+            return nil
+        }
+    }
+
+    func findByScanning(deviceId: String, progress: @escaping @Sendable (Double) -> Void,
+                        cancelled: @escaping @Sendable () -> Bool) throws -> PortScanResult {
+        do {
+            let result = try core.findByScanning(deviceId: deviceId, listener: ScanProgress(progress: progress, cancelled: cancelled))
+            if let found = result.found { return .found(deviceId: found.deviceId) }
+            return result.cancelled ? .cancelled : .notFound
+        } catch {
+            throw StreamError(core: error)
+        }
+    }
+}
+
+/// The core's scan listener, as two closures.
+private final class ScanProgress: ScanListener, @unchecked Sendable {
+    private let progress: @Sendable (Double) -> Void
+    private let cancelled: @Sendable () -> Bool
+    private var lastShown = -1.0
+
+    init(progress: @escaping @Sendable (Double) -> Void, cancelled: @escaping @Sendable () -> Bool) {
+        self.progress = progress
+        self.cancelled = cancelled
+    }
+
+    func onProgress(tried: UInt32, total: UInt32) {
+        guard total > 0 else { return }
+        let fraction = Double(tried) / Double(total)
+        // The core calls ~10 times a second, from one thread.
+        if fraction - lastShown >= 0.005 || tried == total {
+            lastShown = fraction
+            progress(fraction)
+        }
+    }
+
+    func isCancelled() -> Bool { cancelled() }
 }
 
 // MARK: adb from Google (D-024)

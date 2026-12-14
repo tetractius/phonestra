@@ -83,6 +83,13 @@ enum DevActions {
         case "downloadAdb": app.devDownloadAdb()
         // D-025: Device ▸ Play Phone Sound on This Mac.
         case "togglePlaySound": app.togglePlaySound(nil)
+        // D-026: Connect by Address (PHONESTRA_DEV_ADDRESS), its scan without the question (the
+        // test run is the consent), and Wi-Fi through the cable now.
+        case "connectAddress": app.devConnectAddress(ProcessInfo.processInfo.environment["PHONESTRA_DEV_ADDRESS"] ?? "")
+        case "findPhone": app.devFindPhone()
+        case "addressWindow": app.devAddressWindow(ask: false)
+        case "askScan": app.devAddressWindow(ask: true)
+        case "prepareWifi": app.devPrepareWifi()
         case let rate where rate.hasPrefix("wifiBitRate"):
             if let mbps = Int(rate.dropFirst("wifiBitRate".count)) {
                 let item = NSMenuItem()

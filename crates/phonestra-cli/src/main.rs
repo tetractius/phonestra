@@ -60,6 +60,13 @@
 //! phonestra-cli [-v] wifi-status [--device <id>]  # connected / advertised / paired-not-reachable / not-paired
 //! phonestra-cli [-v] tcpip-on [--device <usb serial>]  # UNENCRYPTED adb tcpip 5555 + connect (fallback)
 //! phonestra-cli [-v] tcpip-off [--device <id>]  # adb usb, disconnect, verify service.adb.tcp.port
+//!   D-026, a network that drops the phone's announcements:
+//! phonestra-cli [-v] probe <ip:port>      # what answers there: Wireless debugging, plain adb, other
+//! phonestra-cli [-v] connect-address <ip:port> [--expect <id>]  # checked adb connect
+//! phonestra-cli [-v] wifi-over-cable [--device <id>]  # Wi-Fi by the port the phone reports
+//! phonestra-cli [-v] addresses            # the remembered addresses
+//! phonestra-cli [-v] find-phone [--device <id>] [--workers <n>] [--timeout-ms <n>] --yes
+//!                                         # PORT SCAN of the phone's remembered address
 //! ```
 //! `stream` prints one line per second (`t=3s fps=60 kbps=4210 size=1920x1200`), each config
 //! change, and at the end a summary plus the stop report (display removed, settings restored).
@@ -84,6 +91,7 @@ use phonestra_core::input::{self, KeyboardConfig, MouseButton, PhoneLayout, Plat
 use phonestra_core::device::{self, Device, Endpoint, EndpointState, TransportPreference};
 use phonestra_core::log::{self, Level, LogSink};
 use phonestra_core::preset::Preset;
+use phonestra_core::reach;
 use phonestra_core::resources::{self, ResourceLocator, Resources};
 use phonestra_core::server::TunnelMode;
 use phonestra_core::session::{self, EndReason, Session, SessionEvent, SessionListener, SessionOptions, StopMode, StopReport};
@@ -140,6 +148,11 @@ fn main() -> ExitCode {
         "wifi-status" => wifi_status(rest),
         "tcpip-on" => tcpip_on(rest),
         "tcpip-off" => tcpip_off(rest),
+        "probe" => probe(rest),
+        "connect-address" => connect_address(rest),
+        "wifi-over-cable" => wifi_over_cable(rest),
+        "addresses" => no_options(rest).and_then(|()| addresses()),
+        "find-phone" => find_phone(rest),
         "-h" | "--help" | "help" => {
             println!("{USAGE}");
             Ok(true)
@@ -345,7 +358,7 @@ fn mdns() -> Result<bool> {
 /// `phones`: the app's Phones on Wi-Fi list (D-024). Read-only: never connects.
 fn phones() -> Result<bool> {
     let adb = adb_only()?;
-    let phones = wifi::scan_wifi_phones(&adb)?;
+    let phones = wifi::scan_wifi_phones(&adb, None)?;
     if phones.is_empty() {
         println!("no phones with Wireless debugging on this network");
     }
@@ -423,6 +436,114 @@ fn wifi_status(rest: &[String]) -> Result<bool> {
     let state = wifi::wifi_status(&adb, &id)?;
     println!("{id}: {} ({state:?})", state.as_str());
     Ok(true)
+}
+
+// ---- D-026 ----------------------------------------------------------------------------------------
+
+fn need_state_dir() -> Result<PathBuf> {
+    state_dir().ok_or_else(|| Error::InvalidArgument("no state folder (HOME unset)".into()))
+}
+
+/// `probe <ip:port>`: one adb greeting, one header back (PROTOCOL.md §10.2).
+fn probe(rest: &[String]) -> Result<bool> {
+    let [target] = rest else { return Err(Error::InvalidArgument(format!("probe needs <ip:port>\n{USAGE}"))) };
+    let addr: std::net::SocketAddr = target.parse().map_err(|_| Error::InvalidArgument(format!("\"{target}\" isn't <ip:port>")))?;
+    let t = Instant::now();
+    let kind = reach::identify_port(addr, Duration::from_secs(3));
+    println!("{addr}: {kind:?} ({} ms)", t.elapsed().as_millis());
+    Ok(kind == reach::PortKind::WirelessDebugging)
+}
+
+/// `connect-address <ip:port> [--expect <id>]`.
+fn connect_address(rest: &[String]) -> Result<bool> {
+    let Some((target, rest)) = rest.split_first() else { return Err(Error::InvalidArgument(format!("connect-address needs <ip:port>\n{USAGE}"))) };
+    let mut expect = None;
+    for (_, value) in flags(rest, &["--expect"])? {
+        expect = Some(value.to_string());
+    }
+    let adb = adb_only()?;
+    let t = Instant::now();
+    let r = reach::connect_address(&adb, target, expect.as_deref(), Some(&need_state_dir()?))?;
+    println!("connected to {} ({}) as {} in {} ms", r.device_id, r.model.as_deref().unwrap_or("-"), r.serial, t.elapsed().as_millis());
+    Ok(true)
+}
+
+/// `wifi-over-cable [--device <id>]`: through the phone's ready non-Wi-Fi endpoint.
+fn wifi_over_cable(rest: &[String]) -> Result<bool> {
+    let adb = adb_only()?;
+    let id = device_id_arg(&adb, rest)?;
+    let devices = device::discover(&adb)?;
+    let endpoint = choose_endpoint(&devices, Some(&id), TransportPreference::Usb).or_else(|_| choose_endpoint(&devices, Some(&id), TransportPreference::Auto))?;
+    let info = reach::phone_wifi(&adb, &endpoint.serial)?;
+    println!("through {}: Wireless debugging {}, Wi-Fi {}, adbd ports {:?}", endpoint.serial, if info.wireless_debugging { "on" } else { "off" },
+             info.ip.map_or("none".to_string(), |i| i.to_string()), info.ports);
+    let t = Instant::now();
+    match reach::connect_over_cable(&adb, &endpoint.serial, Some(&need_state_dir()?))? {
+        Some(r) => println!("Wi-Fi: {} ({} ms)", r.serial, t.elapsed().as_millis()),
+        None => println!("Wi-Fi: not set up (Wireless debugging off or no Wi-Fi)"),
+    }
+    Ok(true)
+}
+
+/// `addresses`: what `wifi-addresses.tsv` holds (paired or not).
+fn addresses() -> Result<bool> {
+    let list = reach::load_addresses(&need_state_dir()?);
+    if list.is_empty() {
+        println!("no remembered addresses");
+    }
+    for a in &list {
+        println!("{}  {}  {}:{}  mac {}  seen {}", a.device_id, a.model.as_deref().unwrap_or("-"), a.ip, a.port, a.mac.as_deref().unwrap_or("-"), a.seen);
+    }
+    Ok(true)
+}
+
+/// `find-phone … --yes`: the port scan (only with `--yes`, after the same warning as the app).
+fn find_phone(rest: &[String]) -> Result<bool> {
+    let mut device = None;
+    let mut yes = false;
+    let mut settings = reach::ScanSettings::default();
+    let mut it = rest.iter();
+    while let Some(flag) = it.next() {
+        match flag.as_str() {
+            "--yes" => yes = true,
+            "--device" | "--workers" | "--timeout-ms" => {
+                let value = it.next().ok_or_else(|| Error::InvalidArgument(format!("{flag} needs a value")))?;
+                match flag.as_str() {
+                    "--device" => device = Some(value.clone()),
+                    "--workers" => settings.workers = number(flag, value)?,
+                    _ => settings.connect_timeout = Duration::from_millis(number(flag, value)?),
+                }
+            }
+            other => return Err(Error::InvalidArgument(format!("unexpected argument \"{other}\"\n{USAGE}"))),
+        }
+    }
+    let dir = need_state_dir()?;
+    let Some(target) = reach::remembered(&dir, device.as_deref()) else {
+        return Err(Error::Unreachable("no remembered address for a paired phone".into()));
+    };
+    eprintln!(
+        "This is a PORT SCAN of {} (ports {}-{}). On office, school or other managed networks it may be flagged as an attack.",
+        target.ip,
+        reach::SCAN_PORTS.start(),
+        reach::SCAN_PORTS.end()
+    );
+    if !yes {
+        eprintln!("Run it again with --yes on a network you trust.");
+        return Ok(false);
+    }
+    let adb = adb_only()?;
+    let last = std::cell::Cell::new(0u32);
+    let progress = |tried: u32, total: u32| {
+        let pct = tried * 100 / total.max(1);
+        if pct / 10 != last.get() / 10 {
+            last.set(pct);
+            eprintln!("  {pct}% ({tried} of {total})");
+        }
+    };
+    let t = Instant::now();
+    let outcome = reach::find_by_scanning(&adb, &dir, &target.device_id, settings, &progress, &|| false)?;
+    println!("{outcome:?} after {:.1} s (workers {}, timeout {} ms)", t.elapsed().as_secs_f32(), settings.workers, settings.connect_timeout.as_millis());
+    Ok(matches!(outcome, reach::ScanOutcome::Found(_)))
 }
 
 /// `tcpip-on [--device <serial>]`: unencrypted adb over Wi-Fi through USB (warned fallback).

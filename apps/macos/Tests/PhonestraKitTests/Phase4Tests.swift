@@ -166,6 +166,26 @@ final class WifiPhoneTests: XCTestCase {
         XCTAssertEqual(WifiPhone(deviceId: "X", hostPort: "", paired: true, connected: true).detail, "X")
     }
 
+    /// D-026: a paired phone the network's announcements don't bring: found by address.
+    func testPairedPhoneThatIsntAnnouncedOffersFind() {
+        let remembered = WifiPhone(deviceId: "R5CX00TEST01", hostPort: "", paired: true, connected: false, model: "SM-S928B",
+                                   announced: false, lastAddress: "192.168.1.50:41235")
+        XCTAssertEqual(remembered.action(sessionDeviceId: nil, sessionTransport: nil), .find)
+        XCTAssertEqual(remembered.action(sessionDeviceId: "R5CX00TEST01", sessionTransport: .usb), .find, "on USB: find it on Wi-Fi")
+        XCTAssertEqual(remembered.status, "Not announced on this Wi-Fi")
+        XCTAssertEqual(remembered.detail, "R5CX00TEST01 · 192.168.1.50", "its last address")
+        var byAddress = remembered
+        byAddress.connected = true
+        byAddress.hostPort = "192.168.1.50:41235"
+        XCTAssertEqual(byAddress.action(sessionDeviceId: nil, sessionTransport: nil), .connect, "connected by address")
+        XCTAssertEqual(byAddress.status, "Connected over Wi-Fi")
+        var stranger = remembered
+        stranger.paired = false
+        XCTAssertEqual(stranger.action(sessionDeviceId: nil, sessionTransport: nil), .pair)
+        XCTAssertEqual(WifiPhone(deviceId: "X", hostPort: "", paired: true, connected: false, announced: false, lastAddress: "192.168.1.50").detail,
+                       "X · 192.168.1.50", "an address without a port")
+    }
+
     func testListKeepsAPhoneAScanMissedForTenSeconds() {
         let mine = WifiPhone(deviceId: "R5CX00TEST01", hostPort: "192.168.1.50:37123", paired: true, connected: true)
         let stranger = WifiPhone(deviceId: "R5CX00TEST02", hostPort: "192.168.1.60:39001", paired: false, connected: false)

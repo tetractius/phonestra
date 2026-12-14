@@ -24,6 +24,7 @@ use phonestra_core::device::{self, Device, EndpointState, Transport, TransportPr
 use phonestra_core::input::{self, KeyEvent, KeyboardConfig, KeyboardShape, ModifierMap, Modifiers, MouseButton, PhoneLayout, PhoneModifier, Platform};
 use phonestra_core::log::{self, Level, LogSink};
 use phonestra_core::preset::Preset;
+use phonestra_core::reach;
 use phonestra_core::resources::{self, ResourceLocator, Resources};
 use phonestra_core::session::{self, EndReason, Session, SessionEvent, SessionOptions, StopMode, TransportProfile, WindowInfo};
 use phonestra_core::server::TunnelMode;
@@ -213,12 +214,76 @@ pub struct FfiWifiPhone {
     pub model: Option<String>,
     /// Its "Pair device with pairing code" dialog is open: the address for `pair_with_code`.
     pub pairing_host_port: Option<String>,
+    /// adb's mDNS heard its announcement this time. A paired phone that is neither announced nor
+    /// connected may be on a network that drops mDNS: offer `connect_address` / `find_by_scanning`.
+    pub announced: bool,
+    /// Where Phonestra last reached it (`ip:port`, or `ip`), D-026.
+    pub last_address: Option<String>,
 }
 
 impl From<WifiPhone> for FfiWifiPhone {
     fn from(p: WifiPhone) -> Self {
-        FfiWifiPhone { device_id: p.device_id, host_port: p.host_port, paired: p.paired, connected: p.connected, model: p.model, pairing_host_port: p.pairing_host_port }
+        FfiWifiPhone {
+            device_id: p.device_id,
+            host_port: p.host_port,
+            paired: p.paired,
+            connected: p.connected,
+            model: p.model,
+            pairing_host_port: p.pairing_host_port,
+            announced: p.announced,
+            last_address: p.last_address,
+        }
     }
+}
+
+/// D-026: where Phonestra last reached a paired phone over Wi-Fi (`remembered_address`).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiKnownAddress {
+    pub device_id: String,
+    pub ip: String,
+    /// The Wireless debugging port then; 0 when unknown.
+    pub port: u16,
+    pub model: Option<String>,
+    /// Unix seconds.
+    pub seen: u64,
+}
+
+impl From<reach::KnownAddress> for FfiKnownAddress {
+    fn from(a: reach::KnownAddress) -> Self {
+        FfiKnownAddress { device_id: a.device_id, ip: a.ip.to_string(), port: a.port, model: a.model, seen: a.seen }
+    }
+}
+
+/// D-026: a phone connected by address (`connect_address`, `connect_over_cable`, …).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiReached {
+    /// `ro.serialno` (= `FfiDevice.id`).
+    pub device_id: String,
+    /// adb's serial for it (`ip:port`).
+    pub serial: String,
+    pub model: Option<String>,
+}
+
+impl From<reach::Reached> for FfiReached {
+    fn from(r: reach::Reached) -> Self {
+        FfiReached { device_id: r.device_id, serial: r.serial, model: r.model }
+    }
+}
+
+/// D-026: how `find_by_scanning` ended (`found` set: connected).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiScanResult {
+    pub found: Option<FfiReached>,
+    pub cancelled: bool,
+}
+
+/// Implemented in Swift: a port scan's progress (D-026). Both are called on the scanning thread,
+/// ~10 times a second; return quickly.
+#[uniffi::export(with_foreign)]
+pub trait ScanListener: Send + Sync {
+    fn on_progress(&self, tried: u32, total: u32);
+    /// True to stop the scan.
+    fn is_cancelled(&self) -> bool;
 }
 
 /// D-024: the adb download for this OS; `nil` where none is pinned (Linux until Phase 5).
@@ -745,6 +810,13 @@ impl PhonestraCore {
             ..defaults
         };
         let session = Session::start(&self.adb, &self.resources, endpoint, core_options, Arc::new(ListenerAdapter(listener)))?;
+        if endpoint.transport == Transport::Wifi {
+            // Where the phone is, for when the network drops its announcements (D-026).
+            let (adb, dir, serial, id, model) = (self.adb.clone(), self.state_dir.clone(), endpoint.serial.clone(), device.id.clone(), device.model.clone());
+            let _ = std::thread::Builder::new().name("phonestra-remember".into()).spawn(move || {
+                reach::remember_wifi_session(&adb, &dir, &serial, &id, Some(&model).filter(|m| !m.is_empty()).map(String::as_str));
+            });
+        }
         Ok(Arc::new(FfiSession { session }))
     }
 
@@ -789,12 +861,14 @@ impl PhonestraCore {
     /// service from `find_pairing_service`. Blocks up to ~1 min.
     pub fn pair(&self, host_port: String, password: String) -> Result<FfiPairResult, FfiError> {
         let r = wifi::pair(&self.adb, &host_port, &password)?;
+        reach::remember_pairing(&self.state_dir, &r.paired_to, r.guid.as_deref());
         Ok(FfiPairResult { paired_to: r.paired_to, guid: r.guid })
     }
 
     /// The pairing-code flow: `code` = the 6 digits the phone shows.
     pub fn pair_with_code(&self, host_port: String, code: String) -> Result<FfiPairResult, FfiError> {
         let r = wifi::pair_with_code(&self.adb, &host_port, &code)?;
+        reach::remember_pairing(&self.state_dir, &r.paired_to, r.guid.as_deref());
         Ok(FfiPairResult { paired_to: r.paired_to, guid: r.guid })
     }
 
@@ -803,19 +877,73 @@ impl PhonestraCore {
     pub fn pair_with_qr(&self, service_name: String, password: String, timeout_seconds: u32) -> Result<FfiPairResult, FfiError> {
         let qr = wifi::QrPairing { qr_text: wifi::qr_text(&service_name, &password), service_name, password };
         let r = wifi::pair_with_qr(&self.adb, &qr, std::time::Duration::from_secs(timeout_seconds.into()), &|| false)?;
+        reach::remember_pairing(&self.state_dir, &r.paired_to, r.guid.as_deref());
         Ok(FfiPairResult { paired_to: r.paired_to, guid: r.guid })
     }
 
     /// D-024 scanner: phones on this network with Wireless debugging on (never an open
     /// `_adb._tcp` port). One mDNS listing; poll it every ~2 s while the list is shown.
     pub fn scan_wifi_phones(&self) -> Result<Vec<FfiWifiPhone>, FfiError> {
-        Ok(wifi::scan_wifi_phones(&self.adb)?.into_iter().map(Into::into).collect())
+        Ok(wifi::scan_wifi_phones(&self.adb, Some(&self.state_dir))?.into_iter().map(Into::into).collect())
     }
 
     /// `adb connect` to a paired phone from `scan_wifi_phones` (refuses unpaired ones). adb's
     /// mDNS usually connects paired phones by itself; this is the button for when it hasn't.
+    /// A phone that isn't announced is tried at its remembered address (D-026, no scan).
     pub fn connect_wifi_phone(&self, device_id: String) -> Result<String, FfiError> {
-        Ok(wifi::connect_wifi_phone(&self.adb, &device_id)?)
+        match wifi::connect_wifi_phone(&self.adb, &device_id) {
+            Ok(host_port) => Ok(host_port),
+            Err(e) => match reach::reconnect_remembered(&self.adb, &self.state_dir, Some(&device_id)) {
+                Ok(Some(r)) => Ok(r.serial),
+                _ => Err(e.into()),
+            },
+        }
+    }
+
+    // ---- D-026: Wi-Fi when the network drops mDNS. All block: off the main thread. ----
+
+    /// Where Phonestra last reached the paired phone `device_id` (any phone when `nil`).
+    pub fn remembered_address(&self, device_id: Option<String>) -> Option<FfiKnownAddress> {
+        reach::remembered(&self.state_dir, device_id.as_deref()).map(Into::into)
+    }
+
+    /// `adb connect` to the "IP address & Port" the phone shows, after checking that it is
+    /// Wireless debugging (never an unencrypted adb port), and (with `expect_device_id`) that
+    /// phone. Blocks up to ~11 s.
+    pub fn connect_address(&self, host_port: String, expect_device_id: Option<String>) -> Result<FfiReached, FfiError> {
+        Ok(reach::connect_address(&self.adb, &host_port, expect_device_id.as_deref(), Some(&self.state_dir))?.into())
+    }
+
+    /// Through the phone's cable (any ready non-Wi-Fi endpoint, else any ready one): connect its
+    /// Wireless debugging by address, with the port the phone reports (no scan), unless adb has
+    /// it over Wi-Fi already. `nil`: Wireless debugging is off. Blocks ~0.1 s (up to ~11 s while
+    /// connecting).
+    pub fn connect_over_cable(&self, device_id: String) -> Result<Option<FfiReached>, FfiError> {
+        let devices = device::discover(&self.adb)?;
+        let device = device::find(&devices, &device_id).ok_or_else(|| phonestra_core::Error::DeviceNotFound { wanted: device_id.clone() })?;
+        let endpoint = device.endpoint_for(TransportPreference::Usb).or_else(|| device.preferred_endpoint()).ok_or_else(|| device.not_ready_error())?;
+        Ok(reach::connect_over_cable(&self.adb, &endpoint.serial, Some(&self.state_dir))?.map(Into::into))
+    }
+
+    /// The paired phone's remembered `ip:port` (every remembered phone when `nil`), if it still
+    /// answers there: connected. One short probe each, never a scan. `nil`: none answered.
+    pub fn reconnect_remembered(&self, device_id: Option<String>) -> Result<Option<FfiReached>, FfiError> {
+        Ok(reach::reconnect_remembered(&self.adb, &self.state_dir, device_id.as_deref())?.map(Into::into))
+    }
+
+    /// **A port scan** of the paired phone's remembered address, for its Wireless debugging port,
+    /// then connect. Only after the user agreed: managed networks may flag port scans (D-026).
+    /// Refuses when the device at that address isn't the phone any more. Blocks up to ~35 s, with
+    /// up to 256 sockets open (raise the open-file limit; the core waits rather than skip ports).
+    pub fn find_by_scanning(&self, device_id: String, listener: Arc<dyn ScanListener>) -> Result<FfiScanResult, FfiError> {
+        let progress = |tried: u32, total: u32| listener.on_progress(tried, total);
+        let cancelled = || listener.is_cancelled();
+        let outcome = reach::find_by_scanning(&self.adb, &self.state_dir, &device_id, reach::ScanSettings::default(), &progress, &cancelled)?;
+        Ok(match outcome {
+            reach::ScanOutcome::Found(r) => FfiScanResult { found: Some(r.into()), cancelled: false },
+            reach::ScanOutcome::NotFound => FfiScanResult { found: None, cancelled: false },
+            reach::ScanOutcome::Cancelled => FfiScanResult { found: None, cancelled: true },
+        })
     }
 
     /// **Unencrypted** "Wi-Fi through USB" (warned fallback): `adb tcpip 5555` through `serial`
