@@ -87,7 +87,10 @@ Details, limits and open questions: [FINDINGS.md](FINDINGS.md).
 
 - A phone with DeX on One UI 8 or later, with USB debugging enabled. Only a Galaxy S24 Ultra on
   One UI 9 has been tested.
-- A Mac with Apple Silicon.
+- Samsung's **Auto Blocker** turned off on the phone (Settings > Security and privacy > Auto
+  Blocker): it blocks commands over the USB cable, which Phonestra relies on. It is a security
+  feature, so turn it back on if you stop using Phonestra.
+- A Mac with Apple Silicon and macOS 14 or later.
 - adb, Android's debugging tool. If the Mac doesn't have it, Phonestra offers to download it
   from Google on first launch (Platform-Tools 37.0.3, 17 MB, checked against a fixed checksum;
   only adb is kept). Phonestra doesn't redistribute it: Google's terms apply, and you accept
