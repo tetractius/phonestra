@@ -695,3 +695,22 @@ still to come (checklist 0.8).
   display 0 (the unit test's sample has one, task 802).
 - ⌥Tab: forwarded to the phone as Alt+Tab (the app's switcher is off in this mode). Not looked
   at on the emulator.
+
+## 20. The core on Windows (D-028, step 5a; GitHub's `windows-latest`, 2026-12-29)
+
+- The whole workspace builds and lints with no warnings for `x86_64-pc-windows-msvc` (on the Mac
+  with `cargo clippy --target`, and in CI), and its tests pass on Windows: core 169 (+1 ignored,
+  it needs a phone; the Unix-only tests are left out there), CLI 10, FFI 5.
+- **The adb job object works**: `tied_child_ends_adb_when_released_on_windows` starts a
+  long-running program in a kill-on-close job, closes the job, and the program is gone.
+- **A socket shutdown doesn't wake a blocked reader on Windows.** Two helper tests that shut
+  the core's end down while their fake helper kept its end open finished after exactly 120 s on
+  Windows (under a second on macOS and Linux): Windows' FIN_WAIT_2 timeout, not the shutdown,
+  ended the read. In real use the peer closes (the phone helper, or adb's tunnel once the server
+  exits), which does wake the reader, so the tests now close their end as the real helper does.
+  **For the Windows app**: after a silent drop (Wi-Fi gone, nobody closes), a stop that joins
+  its reader threads could wait up to 120 s. The session's readers need another way out there
+  (a read timeout with the stop flag, or not joining after a drop).
+- Platform-Tools 37.0.3 for Windows and Linux: each zip's SHA-1 and size match Google's
+  `repository2-3.xml`, and `source.properties` says `Pkg.Revision=37.0.3`. The Windows zip has
+  `adb.exe` (8.7 MB) and the two DLLs it loads, `AdbWinApi.dll` and `AdbWinUsbApi.dll`.

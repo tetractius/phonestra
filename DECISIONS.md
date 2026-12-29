@@ -805,7 +805,9 @@ the two ways offered, "ok create a new PR for Option A".
      Mac first (new dependencies: gtk4-rs, gstreamer-rs; I'll list them when they come);
   2. clipboard, sound, files, Wi-Fi windows, as on the Mac;
   3. Windows specifics: Windows-key and Alt+Tab capture (a low-level keyboard hook), a tray
-     icon (GTK4 has none), packaging GTK and GStreamer with the app, the Samsung USB driver note;
+     icon (GTK4 has none), packaging GTK and GStreamer with the app, the Samsung USB driver note,
+     and reader threads that don't rely on a socket shutdown to wake up (on Windows it doesn't:
+     FINDINGS §20);
   4. Linux specifics: the udev rule, AppImage (plan).
 
 ## D-010 App icon — Decided (placeholder, 2026-12-11)
