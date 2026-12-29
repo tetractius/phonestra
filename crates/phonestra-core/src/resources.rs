@@ -61,8 +61,10 @@ pub struct PlatformToolsOffer {
     pub url: &'static str,
     pub size: u64,
     pub sha256: &'static str,
-    /// SHA-256 of `platform-tools/adb` inside it.
+    /// SHA-256 of `platform-tools/adb` (`adb.exe`) inside it.
     pub adb_sha256: &'static str,
+    /// Other files adb needs from the zip, with their SHA-256 (Windows: its two DLLs).
+    pub libs: &'static [(&'static str, &'static str)],
     /// Google's Android SDK License Agreement, to link from the download button.
     pub terms_url: &'static str,
 }
@@ -75,12 +77,43 @@ const PLATFORM_TOOLS_DARWIN: PlatformToolsOffer = PlatformToolsOffer {
     size: 16_597_626,
     sha256: "df21339b9371fef9b19264404338dc686f59a88a1dce634b963da344909001d6",
     adb_sha256: "a1c4253c2f7336dd3e600689aef1c451ca0c74a614ea8495a79058fcd7299de3",
+    libs: &[],
+    terms_url: PLATFORM_TOOLS_TERMS_URL,
+};
+// D-028: pinned like the Mac's (SHA-1 and size checked against Google's repository2-3.xml).
+const PLATFORM_TOOLS_WINDOWS: PlatformToolsOffer = PlatformToolsOffer {
+    version: PLATFORM_TOOLS_VERSION,
+    url: "https://dl.google.com/android/repository/platform-tools_r37.0.3-win.zip",
+    size: 8_188_601,
+    sha256: "89d108360a3bf2924d3bea837239edaccc22fd6ff5befd3787c4348a9fe4f09d",
+    adb_sha256: "bae5ce98846b19caa74a34900850caa8b21d01976932b2ad83baeb5de5651aee",
+    libs: &[
+        ("AdbWinApi.dll", "ed20abfb8b423029a2278d3947c1a1235774afd1b0e0e08405591e6f1d237a49"),
+        ("AdbWinUsbApi.dll", "ac658211ac7991ce581f4f2efff86358abdca8eb1bc0f38d7686cbf4215f7c1f"),
+    ],
+    terms_url: PLATFORM_TOOLS_TERMS_URL,
+};
+const PLATFORM_TOOLS_LINUX: PlatformToolsOffer = PlatformToolsOffer {
+    version: PLATFORM_TOOLS_VERSION,
+    url: "https://dl.google.com/android/repository/platform-tools_r37.0.3-linux.zip",
+    size: 9_571_024,
+    sha256: "214548146cadb2ca3508143d8a1d4be4c59de5bb837253e3ede89ed74cf450d1",
+    adb_sha256: "7c8042370cb04ad0f6ead179174d8cc52f119ffbcafdefe6db9a4db49b731f95",
+    libs: &[],
     terms_url: PLATFORM_TOOLS_TERMS_URL,
 };
 
-/// The download for this OS; `None` where none is pinned yet (Linux: Phase 5).
+/// The download for this OS (macOS, Windows, Linux on x86-64: Google's builds); `None` elsewhere.
 pub fn platform_tools_offer() -> Option<PlatformToolsOffer> {
-    cfg!(target_os = "macos").then_some(PLATFORM_TOOLS_DARWIN)
+    if cfg!(target_os = "macos") {
+        Some(PLATFORM_TOOLS_DARWIN)
+    } else if cfg!(windows) {
+        Some(PLATFORM_TOOLS_WINDOWS)
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        Some(PLATFORM_TOOLS_LINUX)
+    } else {
+        None
+    }
 }
 
 /// Where [`install_platform_tools`] puts adb: `<state_dir>/platform-tools/adb`.
@@ -89,8 +122,10 @@ pub fn downloaded_adb_path(state_dir: &Path) -> PathBuf {
 }
 
 /// Check a downloaded Platform-Tools zip against the pinned SHA-256s and install its adb (plus
-/// `NOTICE.txt` and `source.properties`) as [`downloaded_adb_path`], replacing an older copy.
-/// Uses `unzip` (`/usr/bin/unzip` on macOS). Blocks for a second or two.
+/// the libraries it needs, `NOTICE.txt` and `source.properties`) as [`downloaded_adb_path`],
+/// replacing an older copy. Unpacks with `unzip` (`/usr/bin/unzip` on macOS), or on Windows the
+/// `tar.exe` that comes with Windows 10 and later (bsdtar, which reads zip files). Blocks for a
+/// second or two.
 pub fn install_platform_tools(zip: &Path, state_dir: &Path) -> Result<PathBuf> {
     let offer = platform_tools_offer().ok_or_else(|| Error::InvalidArgument("no adb download is pinned for this system".into()))?;
     let actual = sha256_file(zip)?;
@@ -104,10 +139,9 @@ pub fn install_platform_tools(zip: &Path, state_dir: &Path) -> Result<PathBuf> {
     let partial = state_dir.join("platform-tools.partial");
     let _ = std::fs::remove_dir_all(&partial);
     std::fs::create_dir_all(&partial)?;
-    let unzip = if Path::new("/usr/bin/unzip").exists() { PathBuf::from("/usr/bin/unzip") } else { PathBuf::from("unzip") };
-    let files = ["platform-tools/adb", "platform-tools/NOTICE.txt", "platform-tools/source.properties"];
-    let mut cmd = Command::new(&unzip);
-    cmd.args(["-o", "-j", "-q"]).arg(zip).args(files).arg("-d").arg(&partial);
+    let mut files = vec![format!("platform-tools/{ADB_NAME}"), "platform-tools/NOTICE.txt".to_string(), "platform-tools/source.properties".to_string()];
+    files.extend(offer.libs.iter().map(|(name, _)| format!("platform-tools/{name}")));
+    let mut cmd = unzip_command(zip, &files, &partial);
     let out = crate::process::run(&mut cmd, Duration::from_secs(60))?;
     if !out.status.is_some_and(|s| s.success()) {
         let _ = std::fs::remove_dir_all(&partial);
@@ -119,6 +153,13 @@ pub fn install_platform_tools(zip: &Path, state_dir: &Path) -> Result<PathBuf> {
         let _ = std::fs::remove_dir_all(&partial);
         return Err(Error::InvalidArgument(format!("adb inside the zip is not the expected one (SHA-256 {adb_sha})")));
     }
+    for (name, expected) in offer.libs {
+        let sha = sha256_file(&partial.join(name))?;
+        if sha != *expected {
+            let _ = std::fs::remove_dir_all(&partial);
+            return Err(Error::InvalidArgument(format!("{name} inside the zip is not the expected one (SHA-256 {sha})")));
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -129,6 +170,22 @@ pub fn install_platform_tools(zip: &Path, state_dir: &Path) -> Result<PathBuf> {
     let installed = downloaded_adb_path(state_dir);
     crate::info!("installed adb {} from Google's platform-tools at {}", offer.version, installed.display());
     Ok(installed)
+}
+
+/// The command that extracts `files` (paths inside the zip) from `zip` into `dest`, flat.
+fn unzip_command(zip: &Path, files: &[String], dest: &Path) -> Command {
+    if cfg!(windows) {
+        // bsdtar: --strip-components 1 drops "platform-tools/", as unzip's -j does.
+        let system = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+        let mut cmd = Command::new(system.join("System32").join("tar.exe"));
+        cmd.arg("-x").arg("-f").arg(zip).arg("-C").arg(dest).args(["--strip-components", "1"]).args(files);
+        cmd
+    } else {
+        let unzip = if Path::new("/usr/bin/unzip").exists() { PathBuf::from("/usr/bin/unzip") } else { PathBuf::from("unzip") };
+        let mut cmd = Command::new(unzip);
+        cmd.args(["-o", "-j", "-q"]).arg(zip).args(files).arg("-d").arg(dest);
+        cmd
+    }
 }
 
 /// Files the core needs, resolved to absolute paths.
@@ -296,16 +353,16 @@ impl ResourceLocator {
                 return Ok(p);
             }
         }
-        // 6. the SDK's default location
-        if let Some(home) = env_path("HOME") {
-            let sdk = if cfg!(target_os = "macos") {
-                home.join("Library/Android/sdk")
-            } else {
-                home.join("Android/Sdk")
-            };
-            if let Some(p) = try_path(sdk.join("platform-tools").join(ADB_NAME), &mut searched) {
-                return Ok(p);
-            }
+        // 6. the SDK's default location (Android Studio's: %LOCALAPPDATA%\Android\Sdk on Windows)
+        let sdk = if cfg!(windows) {
+            env_path("LOCALAPPDATA").map(|d| d.join("Android").join("Sdk"))
+        } else if cfg!(target_os = "macos") {
+            env_path("HOME").map(|h| h.join("Library/Android/sdk"))
+        } else {
+            env_path("HOME").map(|h| h.join("Android/Sdk"))
+        };
+        if let Some(p) = sdk.and_then(|sdk| try_path(sdk.join("platform-tools").join(ADB_NAME), &mut searched)) {
+            return Ok(p);
         }
         // 7. downloaded by the app
         if let Some(p) = self.downloaded_adb(&mut searched) {
@@ -364,17 +421,14 @@ fn env_path(var: &str) -> Option<PathBuf> {
 
 fn is_executable(p: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(p) else { return false };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
     }
 }
 
@@ -419,14 +473,33 @@ mod tests {
 
     #[test]
     fn platform_tools_constants_match_manifest() {
-        let o = PLATFORM_TOOLS_DARWIN;
-        assert_eq!(o.version, manifest_value("platform_tools", "version"));
-        assert_eq!(o.terms_url, manifest_value("platform_tools", "terms_url"));
-        assert_eq!(o.url, manifest_value("platform_tools", "darwin_url"));
-        assert_eq!(o.size.to_string(), manifest_value("platform_tools", "darwin_size"));
-        assert_eq!(o.sha256, manifest_value("platform_tools", "darwin_sha256"));
-        assert_eq!(o.adb_sha256, manifest_value("platform_tools", "darwin_adb_sha256"));
-        assert!(o.url.starts_with("https://dl.google.com/") && o.url.contains(o.version));
+        for (o, os) in [(PLATFORM_TOOLS_DARWIN, "darwin"), (PLATFORM_TOOLS_WINDOWS, "win"), (PLATFORM_TOOLS_LINUX, "linux")] {
+            assert_eq!(o.version, manifest_value("platform_tools", "version"));
+            assert_eq!(o.terms_url, manifest_value("platform_tools", "terms_url"));
+            assert_eq!(o.url, manifest_value("platform_tools", &format!("{os}_url")));
+            assert_eq!(o.size.to_string(), manifest_value("platform_tools", &format!("{os}_size")));
+            assert_eq!(o.sha256, manifest_value("platform_tools", &format!("{os}_sha256")));
+            assert_eq!(o.adb_sha256, manifest_value("platform_tools", &format!("{os}_adb_sha256")));
+            assert!(o.url.starts_with("https://dl.google.com/") && o.url.contains(o.version) && o.url.ends_with(&format!("-{os}.zip")));
+        }
+        let libs: Vec<(String, String)> = PLATFORM_TOOLS_WINDOWS.libs.iter().map(|(n, h)| (n.to_string(), h.to_string())).collect();
+        assert_eq!(libs, [
+            ("AdbWinApi.dll".to_string(), manifest_value("platform_tools", "win_adbwinapi_sha256")),
+            ("AdbWinUsbApi.dll".to_string(), manifest_value("platform_tools", "win_adbwinusbapi_sha256")),
+        ]);
+    }
+
+    #[test]
+    fn unzip_command_extracts_flat() {
+        let files = vec!["platform-tools/adb".to_string()];
+        let cmd = unzip_command(Path::new("pt.zip"), &files, Path::new("out"));
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        if cfg!(windows) {
+            assert!(cmd.get_program().to_string_lossy().ends_with("tar.exe"));
+            assert_eq!(args, ["-x", "-f", "pt.zip", "-C", "out", "--strip-components", "1", "platform-tools/adb"]);
+        } else {
+            assert_eq!(args, ["-o", "-j", "-q", "pt.zip", "platform-tools/adb", "-d", "out"]);
+        }
     }
 
     #[test]

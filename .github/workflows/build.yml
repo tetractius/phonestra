@@ -1,8 +1,8 @@
 name: Build
 
-# Every push and pull request: the portable core on Linux and macOS (plan: "from Phase 1 on, a
-# script builds and tests phonestra-core + phonestra-cli on both macOS and Linux"), and the Mac
-# app bundle.
+# Every push and pull request: the portable core on Linux, macOS and Windows (plan: "from Phase 1
+# on, a script builds and tests phonestra-core + phonestra-cli on both macOS and Linux"; Windows
+# since D-028), and the Mac app bundle.
 on:
   push:
     branches: [main]
@@ -13,6 +13,18 @@ jobs:
   core-linux:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable && rustup component add clippy
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+  # D-028: option A's groundwork. The whole workspace (core, CLI, FFI) builds, lints and passes
+  # its tests on Windows; the Windows-only tests (the adb job object) run only here.
+  core-windows:
+    runs-on: windows-latest
+    steps:
+      # Keep the repository's LF line endings (Git for Windows converts by default).
+      - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       - run: rustup update stable && rustup default stable && rustup component add clippy
       - run: cargo clippy --workspace --all-targets -- -D warnings

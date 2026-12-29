@@ -15,10 +15,11 @@ way go to [DECISIONS.md](DECISIONS.md), measurements to [FINDINGS.md](FINDINGS.m
 | **4d — Sound** ✅ | The phone's sound on the computer (Opus, decoded by the OS), buffered per transport with automatic adjustment; on by default, with a menu switch (D-025) | Music and videos on the phone play on the Mac without dropouts, close enough to the picture | v0.7.0 |
 | **4e — Wi-Fi without announcements** | For networks that don't pass the phone's mDNS: Wi-Fi through the cable (the port read from the phone), the last address, Connect by Address, and a warned port scan of the paired phone (D-026); no adb processes left after quitting | On such a network the phone works over Wi-Fi without `adb connect` by hand | v0.7.1 |
 | **4f — Phone screen** | Device › Show Phone Screen: the phone's own screen (display 0) instead of a DeX desktop, for any Android phone; rotation, keyboard, mouse, clipboard, sound; H.264 there (D-027) | A non-Samsung phone (and the emulator) can be used from the Mac | v0.8.0 |
-| **5 — Linux** | GTK4 app, GStreamer/VA-API decode, input, clipboard, udev rule | Phase 1–4 tests pass on Ubuntu 24.04 | |
+| **5 — Windows and Linux** | One Rust app for both (D-028, option A): GTK4, GStreamer decode (D3D11 on Windows, VA-API on Linux), input, clipboard, tray; Windows first. **5a ✓**: the core builds and passes its tests on Windows (CI), adb tied to Phonestra with a job object, adb downloads pinned for Windows and Linux. Then: the app shell, Windows specifics (Windows-key capture, tray, packaging, Samsung USB driver), Linux specifics (udev rule) | Phase 1–4 tests pass on Windows 11 and Ubuntu 24.04 | |
 | **6 — Packages** | `.dmg` with Developer ID signing and notarization, AppImage, adb as downloaded in 4c (D-024), third-party notices, one-command builds and CI for both platforms | The `.dmg` and AppImage install and connect on machines other than the developer's | |
 | **7 — Stretch** | Seamless USB ⇄ Wi-Fi hand-over, per-app shortcut presets, file clipboard | | |
 
 Ground rules: the scrcpy protocol is documented from the pinned source with file and line
-references before any protocol code exists. The core stays portable (no platform code). Every
+references before any protocol code exists. The core stays portable: std only, except Microsoft's
+`windows-sys` bindings in one Windows-only module (D-028). Every
 bundled artefact is pinned in [`manifest.toml`](manifest.toml).

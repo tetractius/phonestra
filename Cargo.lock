@@ -345,6 +345,9 @@ dependencies = [
 [[package]]
 name = "phonestra-core"
 version = "0.8.0"
+dependencies = [
+ "windows-sys",
+]
 
 [[package]]
 name = "phonestra-ffi"

@@ -49,7 +49,8 @@ apk_signing_cert_sha256 = "4380ced0d13717eadfb8b05bedc6dce7206dc1d06899ead83816d
 # is found, the app offers to download this zip straight from Google, the core checks both
 # SHA-256s and keeps only adb (plus NOTICE.txt and source.properties) in the app's state folder.
 # The core embeds these values (crates/phonestra-core/src/resources.rs; a unit test checks they
-# agree). Linux: Phase 5. Release notes: https://developer.android.com/tools/releases/platform-tools
+# agree). Windows and Linux pinned in D-028 (SHA-1 and size match Google's repository2-3.xml); on
+# Windows adb.exe also needs its two DLLs. Release notes: https://developer.android.com/tools/releases/platform-tools
 [platform_tools]
 version = "37.0.3"
 terms_url = "https://developer.android.com/studio/terms"
@@ -58,3 +59,14 @@ darwin_size = "16597626"
 darwin_sha256 = "df21339b9371fef9b19264404338dc686f59a88a1dce634b963da344909001d6"
 # adb inside it: universal (arm64, x86_64), signed by Google (team EQHXZ8M8AV), system libraries only.
 darwin_adb_sha256 = "a1c4253c2f7336dd3e600689aef1c451ca0c74a614ea8495a79058fcd7299de3"
+win_url = "https://dl.google.com/android/repository/platform-tools_r37.0.3-win.zip"
+win_size = "8188601"
+win_sha256 = "89d108360a3bf2924d3bea837239edaccc22fd6ff5befd3787c4348a9fe4f09d"
+win_adb_sha256 = "bae5ce98846b19caa74a34900850caa8b21d01976932b2ad83baeb5de5651aee"
+win_adbwinapi_sha256 = "ed20abfb8b423029a2278d3947c1a1235774afd1b0e0e08405591e6f1d237a49"
+win_adbwinusbapi_sha256 = "ac658211ac7991ce581f4f2efff86358abdca8eb1bc0f38d7686cbf4215f7c1f"
+linux_url = "https://dl.google.com/android/repository/platform-tools_r37.0.3-linux.zip"
+linux_size = "9571024"
+linux_sha256 = "214548146cadb2ca3508143d8a1d4be4c59de5bb837253e3ede89ed74cf450d1"
+# adb inside it: x86-64 only (Google builds no ARM Linux platform-tools).
+linux_adb_sha256 = "7c8042370cb04ad0f6ead179174d8cc52f119ffbcafdefe6db9a4db49b731f95"

@@ -3,7 +3,9 @@
 //! is how the Linux container talks to the Mac's adb server (D-014).
 
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+#[cfg(not(windows))]
+use std::process::ChildStdin;
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::Duration;
 
 use crate::{Error, Result};
@@ -64,7 +66,7 @@ impl Adb {
     /// Start a long-running `adb <args>` with piped stdout/stderr (the server, PROTOCOL.md §2.2).
     pub fn spawn(&self, args: &[&str]) -> Result<Child> {
         crate::debug!("adb {} (background)", args.join(" "));
-        let child = Command::new(&self.path)
+        let child = crate::sys::no_console(&mut Command::new(&self.path))
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -74,12 +76,37 @@ impl Adb {
     }
 
     /// A long-running `adb <args>` that ends when this process does, even if it crashes or is
-    /// force-quit: adb runs under a small `sh` holding a pipe from us on its stdin, which kills
-    /// adb when that pipe closes (std has no "kill my child when I die" on macOS). 0.7.0 spawned
-    /// `adb track-devices` directly and every quit left one running (FINDINGS §18).
-    /// End it with [`TiedChild::end`]. stdout and stderr are adb's own, piped.
+    /// force-quit. 0.7.0 spawned `adb track-devices` directly and every quit left one running
+    /// (FINDINGS §18). End it with [`TiedChild::end`]. stdout and stderr are adb's own, piped.
+    /// - Unix: adb runs under a small `sh` holding a pipe from us on its stdin, which kills adb
+    ///   when that pipe closes (std has no "kill my child when I die" on macOS).
+    /// - Windows: adb runs in a job object that kills it when the job's handle closes (D-028).
     pub fn spawn_tied(&self, args: &[&str]) -> Result<TiedChild> {
         crate::debug!("adb {} (background, tied)", redacted(args).join(" "));
+        #[cfg(windows)]
+        {
+            let job = crate::sys::KillOnCloseJob::new()?;
+            let child = crate::sys::no_console(&mut Command::new(&self.path))
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            // Right after the spawn: adb may already have started the adb server, which is fine
+            // (the server must outlive us); only a client that exited at once can't be added.
+            if let Err(e) = job.assign(&child) {
+                crate::debug!("adb {}: not tied to Phonestra ({e})", redacted(args).join(" "));
+            }
+            Ok(TiedChild { child, job: Some(job) })
+        }
+        #[cfg(not(windows))]
+        {
+            self.spawn_tied_sh(args)
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn spawn_tied_sh(&self, args: &[&str]) -> Result<TiedChild> {
         // `&` in a non-interactive sh gives adb /dev/null as stdin (POSIX "Asynchronous Lists"),
         // so only sh reads our pipe. sh drops its copies of stdout/stderr, so adb's exit is
         // seen as end of output. KILL, not TERM: the Mac app runs with TERM ignored, children
@@ -192,19 +219,31 @@ impl Adb {
     }
 }
 
-/// [`Adb::spawn_tied`]'s process: `child` is the `sh` (take its stdout/stderr, which are adb's).
+/// [`Adb::spawn_tied`]'s process: `child` is the `sh` on Unix, adb itself on Windows (take its
+/// stdout/stderr, which are adb's either way).
 pub struct TiedChild {
     pub child: Child,
+    #[cfg(not(windows))]
     stdin: Option<ChildStdin>,
+    #[cfg(windows)]
+    job: Option<crate::sys::KillOnCloseJob>,
 }
 
 impl TiedChild {
-    /// Ask adb to end (closes the pipe; sh then kills adb), without waiting. Idempotent.
+    /// Ask adb to end without waiting: closes the pipe (sh then kills adb) or the job (Windows
+    /// kills adb). Idempotent.
     pub fn release(&mut self) {
-        self.stdin = None;
+        #[cfg(not(windows))]
+        {
+            self.stdin = None;
+        }
+        #[cfg(windows)]
+        {
+            self.job = None;
+        }
     }
 
-    /// [`TiedChild::release`], then wait up to 2 s for sh and adb to exit; kill sh after that.
+    /// [`TiedChild::release`], then wait up to 2 s for adb (and sh) to exit; kill after that.
     pub fn end(&mut self) -> Option<ExitStatus> {
         self.release();
         match crate::process::wait_timeout(&mut self.child, Duration::from_secs(2)) {
@@ -336,6 +375,23 @@ mod tests {
         assert!(!alive(&pid), "adb outlived the pipe");
         let _ = tied.child.wait();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows: the job ends adb when released (here PING.EXE stands in for adb: it runs ~60 s).
+    #[cfg(windows)]
+    #[test]
+    fn tied_child_ends_adb_when_released_on_windows() {
+        let ping = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32").join("PING.EXE");
+        let mut tied = Adb::new(ping).spawn_tied(&["-n", "60", "127.0.0.1"]).unwrap();
+        let pid = tied.child.id();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(tied.child.try_wait().unwrap().is_none(), "running");
+        tied.release(); // the job closes; Windows ends PING (no wait, no kill from us)
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while tied.child.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(tied.child.try_wait().unwrap().is_some(), "process {pid} outlived its job");
     }
 
     #[cfg(unix)]

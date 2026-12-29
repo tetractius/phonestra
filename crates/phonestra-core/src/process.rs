@@ -17,7 +17,7 @@ pub(crate) struct Finished {
 /// that. Both pipes are drained on their own threads so a chatty child can't block on a full
 /// pipe while we wait.
 pub(crate) fn run(cmd: &mut Command, timeout: Duration) -> io::Result<Finished> {
-    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let mut child = crate::sys::no_console(cmd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let out = drain(child.stdout.take());
     let err = drain(child.stderr.take());
     let status = wait_timeout(&mut child, timeout)?;

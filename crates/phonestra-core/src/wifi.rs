@@ -14,7 +14,7 @@
 //! - [`enable_tcpip`] is the explicit, warned fallback: video and input then cross the LAN **in
 //!   the clear** and port 5555 stays open until [`disable_tcpip`] or a reboot.
 
-use std::io::Read;
+
 use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -138,14 +138,14 @@ pub fn qr_pairing_payload() -> Result<QrPairing> {
     Ok(QrPairing { service_name, password, qr_text })
 }
 
-/// `len` characters of `alphabet`, uniformly (rejection sampling on `/dev/urandom` bytes).
+/// `len` characters of `alphabet`, uniformly (rejection sampling on the OS's secure random
+/// bytes, [`crate::sys::fill_random`]).
 fn random_string(len: usize, alphabet: &[u8]) -> Result<String> {
     let limit = 256 - 256 % alphabet.len();
-    let mut file = std::fs::File::open("/dev/urandom")?;
     let mut out = String::with_capacity(len);
     let mut buf = [0u8; 64];
     while out.len() < len {
-        file.read_exact(&mut buf)?;
+        crate::sys::fill_random(&mut buf)?;
         for &b in &buf {
             if (b as usize) < limit && out.len() < len {
                 out.push(alphabet[b as usize % alphabet.len()] as char);
@@ -281,12 +281,17 @@ pub fn pair_with_qr(adb: &Adb, qr: &QrPairing, timeout: Duration, cancelled: &dy
 // ---- paired or not, reachable or not ------------------------------------------------------------
 
 /// adb's list of paired Wireless debugging phones: `adb_known_hosts.pb` in `$ANDROID_USER_HOME`
-/// if set, else `~/.android` (where adb 37 keeps it on this Mac, next to `adbkey`).
+/// if set, else `.android` in the home folder (`~/.android` on this Mac, next to `adbkey`;
+/// `%USERPROFILE%\.android` on Windows).
 pub fn adb_known_hosts_path() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("ANDROID_USER_HOME").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(dir).join("adb_known_hosts.pb"));
     }
-    std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join(".android").join("adb_known_hosts.pb"))
+    // adb's home: the user's profile folder on Windows (SHGetFolderPathW CSIDL_PROFILE, i.e.
+    // %USERPROFILE%), $HOME elsewhere (AOSP adb `adb_utils.cpp:275-292`; `.android` under it,
+    // `:310-312`).
+    let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    std::env::var_os(home).filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join(".android").join("adb_known_hosts.pb"))
 }
 
 /// Parse `adb_known_hosts.pb`: a protobuf `AdbKnownHosts { repeated HostInfo host_infos = 1; }`

@@ -767,6 +767,47 @@ Asked by you: "if I connect a Samsung phone can I also use it without DeX?", the
   app); on this Samsung a separate display without the DeX setting just copies the phone
   (FINDINGS §2), so it needs its own test first.
 
+## D-028 Windows and Linux: one Rust app (option A), Windows first — Decided (2026-12-29)
+Asked by you: "how hard would be to add a windows version?", for a personal Windows laptop; of
+the two ways offered, "ok create a new PR for Option A".
+
+- **One app for Windows and Linux**, in Rust, GTK4 + GStreamer, as the plan already had for
+  Linux (`phonestra-gtk`). GStreamer decodes H.265 on Windows through the graphics card (D3D11),
+  without Microsoft's paid HEVC extension, and decodes Opus itself. GTK4 and GStreamer also run
+  on macOS, so most of the app can be developed and tested on the Mac against the real phone;
+  a Windows VM on the Mac and your laptop do the Windows-only parts and the final round. The
+  Mac keeps its native Swift app. **Windows first**, since that's the one you'll use.
+- **Step 5a, the shared groundwork (this change):**
+  - **The core builds, lints and passes its tests on Windows**: a `core-windows` CI job on
+    `windows-latest` (with Git's line-ending conversion off), next to Linux and macOS. On the
+    Mac, `cargo check --target x86_64-pc-windows-msvc` type-checks it.
+  - **One exception to "std only"**: Microsoft's official `windows-sys` bindings, Windows-only
+    (`[target.'cfg(windows)']`) and used in one module (`sys.rs`), for what std can't do there:
+    - a **job object** that kills adb when Phonestra exits or crashes, the Windows counterpart
+      of the Mac's `sh` wrapper (D-026). It allows silent breakaway, so the adb *server* that
+      `adb track-devices` may start stays outside the job and outlives Phonestra, as on the
+      Mac;
+    - the system's **secure random generator** (`BCryptGenRandom`) for the QR pairing password,
+      instead of `/dev/urandom`.
+    The version is the one already in the lockfile (0.61, through other crates).
+  - **No console windows**: every adb command starts with `CREATE_NO_WINDOW` on Windows (std's
+    `creation_flags`), or a GUI app would flash one per command.
+  - **Paths**: adb's known hosts in `%USERPROFILE%\.android` (adb's own rule), Android
+    Studio's SDK in `%LOCALAPPDATA%\Android\Sdk`, the state folder `%LOCALAPPDATA%\Phonestra`.
+  - **adb from Google on Windows and Linux too**: Platform-Tools 37.0.3 pinned for both
+    (`manifest.toml`; SHA-1 and size checked against Google's `repository2-3.xml`). On Windows
+    the two DLLs adb.exe needs are pinned and kept too, and the zip is unpacked with the
+    `tar.exe` that ships with Windows 10 and later. Google builds Linux adb for x86-64 only;
+    other Linux machines use the system's adb.
+  - **MAC addresses** (D-026) are also read from Windows' `arp -a`.
+- **Next steps**, each its own change:
+  1. the `phonestra-gtk` shell: window, GStreamer video, keyboard and mouse, developed on the
+     Mac first (new dependencies: gtk4-rs, gstreamer-rs; I'll list them when they come);
+  2. clipboard, sound, files, Wi-Fi windows, as on the Mac;
+  3. Windows specifics: Windows-key and Alt+Tab capture (a low-level keyboard hook), a tray
+     icon (GTK4 has none), packaging GTK and GStreamer with the app, the Samsung USB driver note;
+  4. Linux specifics: the udev rule, AppImage (plan).
+
 ## D-010 App icon — Decided (placeholder, 2026-12-11)
 Grey and orange, "a phone seen through a window frame". Source `assets/icon/phonestra.svg`
 (variant A: graphite tile, light window, orange phone); `assets/icon/make-icns.sh` renders

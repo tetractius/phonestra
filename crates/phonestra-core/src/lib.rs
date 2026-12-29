@@ -50,6 +50,7 @@ pub mod wifi;
 
 mod helper;
 mod process;
+mod sys;
 mod sha256;
 
 pub use error::{Error, Result};
