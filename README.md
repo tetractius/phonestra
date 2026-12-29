@@ -13,7 +13,7 @@ screen too.
 > USB), or the phone's own screen, plays its sound, switches presets without losing windows, takes your Mac keyboard and
 > trackpad, shares the clipboard both ways (text and images), connects when you plug the phone
 > in, lives in the menu bar, and works over Wi-Fi too. It needs nothing else installed: it can fetch adb
-> from Google itself. Linux comes next ([roadmap](ROADMAP.md)).
+> from Google itself. Windows and Linux come next, as one app ([roadmap](ROADMAP.md)).
 > Measurements are in [FINDINGS.md](FINDINGS.md), design choices in [DECISIONS.md](DECISIONS.md).
 
 ![Phonestra's Mac window, connected over Wi-Fi, showing the phone's DeX desktop with Settings, Clock and Calculator windows and the ⌥Tab switcher open over them](docs/screenshots/mac-window.png)

@@ -75,7 +75,7 @@
 //!
 //! `-v` logs at debug level (server output included). The settings journal lives in the same
 //! folder as the Mac app's (`~/Library/Application Support/Phonestra`; on Linux
-//! `$XDG_STATE_HOME/phonestra`), or `$PHONESTRA_STATE_DIR`. Hidden test options for `stream`:
+//! `$XDG_STATE_HOME/phonestra`; on Windows `%LOCALAPPDATA%\Phonestra`), or `$PHONESTRA_STATE_DIR`. Hidden test options for `stream`:
 //! `--launch <package/activity>` starts that activity on the virtual display once connected;
 //! `--frame-log <n>` prints the arrival time, size and PTS of the first n delivered frames and when
 //! DeX's launcher and desk appear on the display (no picture content; first-frame investigation).
@@ -193,6 +193,10 @@ fn no_options(rest: &[String]) -> Result<()> {
 fn state_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("PHONESTRA_STATE_DIR").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(dir));
+    }
+    if cfg!(windows) {
+        // D-028: %LOCALAPPDATA%\Phonestra (per user, not roamed).
+        return std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(|d| PathBuf::from(d).join("Phonestra"));
     }
     let home = std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
     if cfg!(target_os = "macos") {

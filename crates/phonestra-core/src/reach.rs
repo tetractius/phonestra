@@ -364,35 +364,27 @@ pub(crate) fn normalize_mac(s: &str) -> Option<String> {
     Some(octets.iter().map(|o| format!("{o:02x}")).collect::<Vec<_>>().join(":"))
 }
 
-/// The MAC address for `ip` in `arp -n <ip>` output (macOS: `? (192.168.1.50) at 2:1a:… on en0`,
-/// `(incomplete)` or `no entry` when unknown) or in `/proc/net/arp` (Linux: `ip hwtype flags mac
-/// mask device`).
+/// The MAC address for `ip` in an ARP table listing: macOS `arp -n <ip>` (`? (192.168.1.50) at
+/// 2:1a:… on en0`; `(incomplete)` or `no entry` when unknown), Linux `/proc/net/arp` (`ip hwtype
+/// flags mac mask device`), Windows `arp -a <ip>` (`  192.168.1.50   02-1a-…   dynamic`): the
+/// first MAC-shaped word of the first line that names `ip`.
 pub(crate) fn parse_arp(text: &str, ip: Ipv4Addr) -> Option<String> {
     let ip = ip.to_string();
     let bracketed = format!("({ip})");
-    for line in text.lines() {
-        let f: Vec<&str> = line.split_whitespace().collect();
-        if let Some(i) = f.iter().position(|w| *w == bracketed)
-            && f.get(i + 1) == Some(&"at")
-        {
-            return f.get(i + 2).and_then(|m| normalize_mac(m));
-        }
-        if f.first() == Some(&ip.as_str()) && f.len() >= 4 {
-            return normalize_mac(f[3]);
-        }
-    }
-    None
+    text.lines()
+        .map(|line| line.split_whitespace().collect::<Vec<&str>>())
+        .find(|f| f.first() == Some(&ip.as_str()) || f.contains(&bracketed.as_str()))
+        .and_then(|f| f.iter().find_map(|w| normalize_mac(w)))
 }
 
 /// The MAC address this computer's ARP table has for `ip` (only after talking to it).
 pub fn neighbor_mac(ip: Ipv4Addr) -> Option<String> {
     #[cfg(target_os = "linux")]
     let text = std::fs::read_to_string("/proc/net/arp").ok()?;
-    #[cfg(not(target_os = "linux"))]
-    let text = {
-        let out = crate::process::run(std::process::Command::new("/usr/sbin/arp").args(["-n", &ip.to_string()]), Duration::from_secs(2)).ok()?;
-        out.stdout
-    };
+    #[cfg(windows)]
+    let text = crate::process::run(std::process::Command::new("arp").args(["-a", &ip.to_string()]), Duration::from_secs(2)).ok()?.stdout;
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let text = crate::process::run(std::process::Command::new("/usr/sbin/arp").args(["-n", &ip.to_string()]), Duration::from_secs(2)).ok()?.stdout;
     parse_arp(&text, ip)
 }
 
@@ -853,12 +845,14 @@ mod tests {
 
     #[test]
     fn scan_stops_when_cancelled() {
-        let ports: Vec<u16> = (0..50).map(|_| TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()).collect();
+        // 192.0.2.0/24 (TEST-NET-1) never answers: every connect waits out its timeout, or fails
+        // at once where there is no route. Either way 20 000 tries take far longer than the
+        // ~0.1 s before the first check of `cancelled`.
+        let ports = vec![9u16; 20_000];
         let settings = ScanSettings { workers: 1, connect_timeout: Duration::from_millis(50), reply_timeout: Duration::from_millis(50) };
-        // 192.0.2.0/24 (TEST-NET-1) never answers: every connect waits out its timeout.
         let report = scan_ports(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), &ports, settings, &|_, _| {}, &|| true);
         assert!(report.cancelled && report.found.is_none());
-        assert!(report.tried < 50, "{report:?}");
+        assert!(report.tried < 20_000, "{report:?}");
     }
 
     #[test]
@@ -921,6 +915,10 @@ mod tests {
         assert_eq!(parse_arp("? (192.168.1.5) at 02:1a:2b:3:4c:5d on en0\n", ip), None, "another address");
         let linux = "IP address       HW type     Flags       HW address            Mask     Device\n192.168.1.50     0x1         0x2         02:1a:2b:03:4c:5d     *        wlan0\n";
         assert_eq!(parse_arp(linux, ip).as_deref(), Some("02:1a:2b:03:4c:5d"));
+        let windows = "\r\nInterface: 192.168.1.10 --- 0x5\r\n  Internet Address      Physical Address      Type\r\n  192.168.1.50          02-1a-2b-03-4c-5d     dynamic   \r\n";
+        assert_eq!(parse_arp(windows, ip).as_deref(), Some("02:1a:2b:03:4c:5d"));
+        assert_eq!(parse_arp("No ARP Entries Found.\r\n", ip), None);
+        assert_eq!(parse_arp("Interface: 192.168.1.50 --- 0x5\r\n", ip), None, "the computer's own address isn't a neighbour");
     }
 
     fn known(id: &str, ip: [u8; 4], port: u16, mac: Option<&str>, seen: u64) -> KnownAddress {
