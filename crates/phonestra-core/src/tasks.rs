@@ -26,6 +26,16 @@
 //!   `cmd activity …`, which is what `am` runs (30 % faster).
 //! - `cmd activity stack list` lists a root task's children **bottom first** (checked against
 //!   `dumpsys activity activities`, which lists top first).
+//!
+//! Measured on One UI 8 / Android 16 (Galaxy S21 FE, 2026-12-29; D-029, FINDINGS §21):
+//! - Our display never gets a `Desk`: the patched server only asks for desktop mode on Android 17
+//!   (`third_party/scrcpy/scrcpy-5.0.1-pr7055.patch`, `contentModeSwitch`). DeX's launcher and
+//!   taskbar come up, but every app opens full screen. [`freeform_script`] switches the display
+//!   to freeform windowing (`cmd window set-display-windowing-mode -d <id> 5`); apps then open as
+//!   DeX windows with title bars (move, resize, minimise, maximise, close), each its own root task.
+//! - A lost display leaves its windows as fullscreen root tasks on display 0, as on Android 17.
+//!   `cmd activity display move-stack <task> <display>` moves one onto the freeform display
+//!   (freeform, ~80 ms), and `task resize` puts back its old bounds.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -156,17 +166,70 @@ pub(crate) fn task_map(dump: &str, display: u32) -> TaskMap {
     map
 }
 
-/// The shell commands that move `tasks` (bottom first, so the last one ends on top) into the Desk
-/// root task `desk` and give each its remembered bounds, clamped to a `width`×`height` display.
-pub(crate) fn restore_script(tasks: &[(i32, Option<[i32; 4]>)], desk: i32, width: u32, height: u32) -> String {
+/// Where a restore puts the earlier windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RestoreInto {
+    /// Android 17: into DeX's `Desk` root task on our display (`stack move-task`).
+    Desk(i32),
+    /// Android 16 (D-029): onto our freeform display itself, each window its own root task
+    /// (`display move-stack`).
+    Display(u32),
+}
+
+/// The shell commands that move `tasks` (bottom first, so the last one ends on top) `into` our
+/// display and give each its remembered bounds, clamped to a `width`×`height` display. On a
+/// freeform display a window without remembered bounds gets [`default_bounds`]: Android would keep
+/// its phone-shaped bounds, partly off the display (measured).
+pub(crate) fn restore_script(tasks: &[(i32, Option<[i32; 4]>)], into: RestoreInto, width: u32, height: u32) -> String {
     let mut parts = Vec::new();
-    for (id, bounds) in tasks {
-        parts.push(format!("cmd activity stack move-task {id} {desk} true"));
+    for &(id, bounds) in tasks {
+        let bounds = match into {
+            RestoreInto::Desk(desk) => {
+                parts.push(format!("cmd activity stack move-task {id} {desk} true"));
+                bounds
+            }
+            RestoreInto::Display(display) => {
+                parts.push(format!("cmd activity display move-stack {id} {display}"));
+                bounds.or_else(|| default_bounds(width, height))
+            }
+        };
         if let Some([l, t, r, b]) = bounds.and_then(|b| clamp_bounds(b, width, height)) {
             parts.push(format!("cmd activity task resize {id} {l} {t} {r} {b}"));
         }
     }
     parts.join("; ")
+}
+
+/// A window in the middle of a `width`×`height` display: half its width, three quarters of its
+/// height (about what DeX gives a new window at 1920x1200).
+pub(crate) fn default_bounds(width: u32, height: u32) -> Option<[i32; 4]> {
+    let (w, h) = (i32::try_from(width).ok()?, i32::try_from(height).ok()?);
+    let (ww, wh) = (w / 2, h * 3 / 4);
+    let (l, t) = ((w - ww) / 2, (h - wh) / 2);
+    Some([l, t, l + ww, t + wh])
+}
+
+/// The first Android version whose DeX gives our display a `Desk` (SDK 37, Android 17): the
+/// patched server's `contentModeSwitch` condition (`third_party/scrcpy/scrcpy-5.0.1-pr7055.patch`).
+pub(crate) const DESK_MIN_SDK: u32 = 37;
+
+/// D-029: one `adb shell` that reads the phone's SDK level and, below [`DESK_MIN_SDK`], switches
+/// `display` to freeform windowing (mode 5, `cmd window help`) and reads the mode back. Always
+/// exits 0 ([`crate::adb::Adb::shell`] treats any other status as an error).
+pub(crate) fn freeform_script(display: u32) -> String {
+    format!(
+        "sdk=$(getprop ro.build.version.sdk); echo \"sdk=$sdk\"; \
+         if [ \"$sdk\" -lt {DESK_MIN_SDK} ] 2>/dev/null; then \
+         cmd window set-display-windowing-mode -d {display} 5; cmd window get-display-windowing-mode -d {display}; fi; true"
+    )
+}
+
+/// What [`freeform_script`] printed: the phone's SDK level (if it printed one) and whether the
+/// display is now freeform (`display windowing mode=freeform for displayId=<id>`).
+pub(crate) fn parse_freeform(out: &str) -> (Option<u32>, bool) {
+    let sdk = out.lines().find_map(|l| l.trim().strip_prefix("sdk=")).and_then(|v| v.trim().parse().ok());
+    let freeform = out.lines().any(|l| l.contains("windowing mode=freeform"));
+    (sdk, freeform)
 }
 
 /// Fit `bounds` into a `width`×`height` display (shrink, then shift); `None` if degenerate.
@@ -285,12 +348,37 @@ Display #0 (activities from top to bottom):\n  \
 
     #[test]
     fn restore_script_moves_bottom_first_and_resizes() {
-        let s = restore_script(&[(1425, Some([1360, 360, 1850, 1060])), (1426, None)], 1438, 1920, 1200);
+        let s = restore_script(&[(1425, Some([1360, 360, 1850, 1060])), (1426, None)], RestoreInto::Desk(1438), 1920, 1200);
         assert_eq!(
             s,
             "cmd activity stack move-task 1425 1438 true; cmd activity task resize 1425 1360 360 1850 1060; cmd activity stack move-task 1426 1438 true"
         );
-        assert_eq!(restore_script(&[], 1, 1920, 1200), "");
+        assert_eq!(restore_script(&[], RestoreInto::Desk(1), 1920, 1200), "");
+    }
+
+    #[test]
+    fn restore_script_on_a_freeform_display_moves_root_tasks_and_always_sizes_them() {
+        let s = restore_script(&[(77588, Some([743, 65, 1703, 1085])), (77590, None)], RestoreInto::Display(9), 1920, 1200);
+        assert_eq!(
+            s,
+            "cmd activity display move-stack 77588 9; cmd activity task resize 77588 743 65 1703 1085; \
+             cmd activity display move-stack 77590 9; cmd activity task resize 77590 480 150 1440 1050"
+        );
+        assert_eq!(default_bounds(1920, 1200), Some([480, 150, 1440, 1050]));
+        assert_eq!(default_bounds(1280, 720), Some([320, 90, 960, 630]));
+    }
+
+    #[test]
+    fn freeform_only_below_android_17() {
+        let s = freeform_script(9);
+        assert!(s.contains("-lt 37 ]"), "{s}");
+        assert!(s.contains("set-display-windowing-mode -d 9 5"), "{s}");
+        assert!(s.ends_with("; true"), "always exits 0: {s}");
+        // What One UI 8 printed (S21 FE), Android 17 (nothing after the sdk line), and junk.
+        assert_eq!(parse_freeform("sdk=36\ndisplay windowing mode=freeform for displayId=9\n"), (Some(36), true));
+        assert_eq!(parse_freeform("sdk=37\n"), (Some(37), false));
+        assert_eq!(parse_freeform("sdk=36\nError: unknown command\n"), (Some(36), false));
+        assert_eq!(parse_freeform(""), (None, false));
     }
 
     #[test]

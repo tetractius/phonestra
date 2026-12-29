@@ -810,6 +810,35 @@ the two ways offered, "ok create a new PR for Option A".
      FINDINGS §20);
   4. Linux specifics: the udev rule, AppImage (plan).
 
+## D-029 DeX windows on Android 16 (One UI 8) — Decided (2026-12-29)
+Found by you on a Galaxy S21 FE (One UI 8, Android 16): "in dex all apps always all full screen".
+
+- **Cause**: the patched server asks for desktop mode only on Android 17: its `contentModeSwitch`
+  needs SDK 37 (`third_party/scrcpy/scrcpy-5.0.1-pr7055.patch`). Below that, our display gets
+  DeX's launcher and taskbar but no `Desk`, so every app opens full screen. Extending the patch
+  to Android 16 is not an option: on this phone's Android 16, bit 17 of the virtual-display flags
+  (`VIRTUAL_DISPLAY_FLAG_ALLOWS_CONTENT_MODE_SWITCH` on 17) has a different meaning, one of
+  Samsung's own (FINDINGS §21).
+- **Fix**: right after the display exists, below SDK 37, the core runs
+  `cmd window set-display-windowing-mode -d <id> 5` (freeform) in one `adb shell` that also
+  reads `ro.build.version.sdk` (`tasks::freeform_script`, ~0.2 s over USB). DeX then opens apps
+  as windows with title bars (move, resize, minimise, maximise, close). Android 17 is left alone.
+  If the command fails, apps open full screen as before (a warning in the log).
+- **Nothing to undo**: Android keeps no settings for a virtual display; the next one starts full
+  screen again (measured), and ours is removed at stop.
+- **Bringing windows back** (D-023) on such a display: there is no `Desk` to wait for, and each
+  window is its own root task. Per window, bottom first: `cmd activity display move-stack <task>
+  <display>`, then `task resize` to its remembered bounds, or to the middle of the display (half
+  its width, three quarters of its height) when it has none: Android would keep its
+  phone-shaped bounds, partly off the display.
+- **Also fixed (both Android versions)**:
+  - DeX → phone screen → DeX lost the DeX windows: the phone-screen session was given them, kept
+    nothing, and the next DeX session had nothing to restore. Now only a DeX session is given
+    them, and a phone-screen session doesn't drop them.
+  - Windows that couldn't be moved were reported as "closed on the phone" although they were
+    still open on the phone's screen. The notice now tells them apart: "stayed on the phone's
+    screen: open the app again to bring it here".
+
 ## D-010 App icon — Decided (placeholder, 2026-12-11)
 Grey and orange, "a phone seen through a window frame". Source `assets/icon/phonestra.svg`
 (variant A: graphite tile, light window, orange phone); `assets/icon/make-icns.sh` renders

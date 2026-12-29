@@ -133,7 +133,7 @@ final class CoreStreamSource: StreamSource, @unchecked Sendable {
     func windowRestore() -> WindowRestore? {
         guard let report = lock.withLock({ session })?.lastRestore() else { return nil }
         return WindowRestore(requested: report.requested.count, back: report.restoredByDex.count + report.moved.count,
-                             lost: report.gone.count + report.failed.count)
+                             closed: report.gone.count, stayed: report.failed.count)
     }
 
     func setPreset(_ preset: Preset) throws {

@@ -714,3 +714,51 @@ still to come (checklist 0.8).
 - Platform-Tools 37.0.3 for Windows and Linux: each zip's SHA-1 and size match Google's
   `repository2-3.xml`, and `source.properties` says `Pkg.Revision=37.0.3`. The Windows zip has
   `adb.exe` (8.7 MB) and the two DLLs it loads, `AdbWinApi.dll` and `AdbWinUsbApi.dll`.
+
+## 21. DeX on Android 16: Galaxy S21 FE, One UI 8 (D-029, 2026-12-29)
+
+Phone: Galaxy S21 FE (SM-G990B2), Android 16 (SDK 36), One UI 8.0, build
+`G990B2XXSLIZK1`, over USB. The first phone besides the S24 Ultra. Tested by you, with me
+reading the phone's state over adb.
+
+**What 0.8 did there**
+| What | Result |
+|---|---|
+| First connection | "Allow USB debugging" accepted; the companion APK installed; DeX desktop 1920x1200, H.265, sound |
+| Show Phone Screen | 1080x2340, H.264, 2.3 s from the menu to the picture; clicks and scrolling worked |
+| Back to DeX | 1.8 s; settings restored |
+| DeX windows | **None: every app full screen**, no title bars (your screenshot) |
+
+**Why** (`dumpsys activity activities`, `dumpsys display`, `dumpsys window`)
+- Our display gets DeX's `SecondaryLauncher` and taskbar, but no `Desk`. Every task on it is
+  `mode=fullscreen`, and so is the display. Display 0 does have two freeform desk root tasks
+  (`dw=activatable`, `dw=minimized`), so Android 16's desktop windowing exists on this phone,
+  just not for our display.
+- The display's flags are `PRESENTATION, SHOULD_SHOW_SYSTEM_DECORATIONS, TRUSTED,
+  OWN_DISPLAY_GROUP, ALWAYS_UNLOCKED, TOUCH_FEEDBACK_DISABLED, OWN_FOCUS`, i.e. the stock
+  server's: the PR #7055 path only runs on SDK 37.
+- This phone's `framework.jar` has `Display.FLAG_ALLOWS_CONTENT_MODE_SWITCH` but no
+  `DisplayManager.VIRTUAL_DISPLAY_FLAG_ALLOWS_CONTENT_MODE_SWITCH`. Its `services.jar`
+  (`VirtualDisplayAdapter$VirtualDisplayDevice.getDisplayDeviceInfoLocked`, read with
+  `dexdump`) does test bit 17 (`0x20000`) of the virtual-display flags, but for something
+  Samsung-specific (it sets other display flags and checks for a "HiddenSpaceApp" display name).
+  So setting that bit on Android 16 would not mean "desktop mode".
+
+**What works**
+| Command | Result |
+|---|---|
+| `cmd window set-display-windowing-mode -d <id> 5` | The display's tasks turn `freeform`. DeX draws its windows: a caption (`Caption of Task=…`), resize borders (`DragResizeInputListener`) and an outline. You confirmed overlapping windows with title bars (… — ⤢ ×) |
+| Same on the next display | Not inherited: the next display started full screen (Android keeps no settings for a virtual display, `hasStableUniqueId()` is false) |
+| `cmd activity display move-stack <task> <display>` | A hidden fullscreen root task on display 0 moved onto the freeform display in 77 ms and became freeform, at phone-shaped bounds partly off the display (bottom at y=1710 of 1200) |
+| The fix in the app | "Android SDK 36: display 10 switched to freeform windows", 0.19 s after the session started |
+| DeX → phone screen → DeX (after the fix) | 2 windows kept; "2 moved, 0 gone, 0 failed", 1.8 s; you saw them back where they were |
+
+**Before the fix**, the restore after a reconnect waited 8 s for a `Desk` that never came, then
+reported the 3 windows as "closed on the phone" while they were still open there (fixed by
+D-029).
+
+**USB reset when the phone is unlocked (not fixed, not confirmed)**: at 14:42:58 the phone's log
+shows Samsung's USB restriction event (`usb_notify … TYPE=usbrestrict WORDS=securerelease`), then
+`USB_STATE=DISCONNECTED`. The session ended ("Disconnected") and Phonestra reconnected over USB
+14 s later. Neither `system_server` nor `adbd` restarted. "securerelease" looks like the phone
+being unlocked; that it was is not confirmed.
