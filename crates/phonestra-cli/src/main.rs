@@ -100,9 +100,10 @@ use phonestra_core::video::{NalFormat, VideoCodec, nal_type};
 use phonestra_core::wifi::{self, MdnsKind};
 use phonestra_core::{Error, Result};
 
-const USAGE: &str = "usage: phonestra-cli [-v] <info|devices|watch|stream|repair|mdns|phones|pair|pair-qr|wifi-status|tcpip-on|tcpip-off|probe|connect-address|wifi-over-cable|addresses|find-phone> [options]
+const USAGE: &str = "usage: phonestra-cli [-v] <info|devices|watch|stream|repair|mdns|phones|pair|pair-qr|wifi-status|tcpip-on|tcpip-off|probe|connect-address|wifi-over-cable|addresses|find-phone|get-adb> [options]
   watch options:  --seconds <n> (default: until interrupted)
   pair:           --code <6 digits> [--address <ip:port>]    pair-qr: [--timeout <s>]
+  get-adb:        [--yes]  download Google's adb into Phonestra's state folder (pinned, checked)
   wifi-status, tcpip-off: [--device <ro.serialno>]          tcpip-on: [--device <usb serial>]
   stream options: --device <id|serial> --preset <w>x<h>/<dpi> --codec h265|h264
                   --bit-rate <bps> --max-fps <n> --tunnel auto|reverse|forward
@@ -154,6 +155,7 @@ fn main() -> ExitCode {
         "wifi-over-cable" => wifi_over_cable(rest),
         "addresses" => no_options(rest).and_then(|()| addresses()),
         "find-phone" => find_phone(rest),
+        "get-adb" => get_adb(rest),
         "-h" | "--help" | "help" => {
             println!("{USAGE}");
             Ok(true)
@@ -208,17 +210,81 @@ fn state_dir() -> Option<PathBuf> {
     }
 }
 
+/// Where the CLI finds its files. `scrcpy-server`, the helper jar and the APK are next to
+/// `phonestra-cli(.exe)` when they are there (the Windows test zip, D-028); otherwise the
+/// repository's copies (development). An adb from `get-adb` is in the state folder.
+fn locator() -> ResourceLocator {
+    let next_to_exe = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(PathBuf::from))
+        .filter(|dir| dir.join("scrcpy-server").is_file());
+    ResourceLocator::new(next_to_exe).with_state_dir(state_dir())
+}
+
 fn locate() -> Result<(Resources, Adb)> {
-    let res = ResourceLocator::default().locate()?;
+    let res = locator().locate()?;
     let adb = Adb::new(res.adb.clone());
     Ok((res, adb))
+}
+
+// ---- get-adb (D-028: a Windows test needs nothing installed) -----------------------------------
+
+/// Download the pinned Platform-Tools zip with curl (Windows 10 and later ship `curl.exe`) and
+/// install its adb with [`resources::install_platform_tools`], which checks every SHA-256. What
+/// the Mac app's download button does (D-024), for the terminal.
+fn get_adb(rest: &[String]) -> Result<bool> {
+    let mut yes = false;
+    for a in rest {
+        match a.as_str() {
+            "--yes" => yes = true,
+            other => return Err(Error::InvalidArgument(format!("unexpected argument \"{other}\""))),
+        }
+    }
+    let offer = resources::platform_tools_offer().ok_or_else(|| Error::InvalidArgument("no adb download is pinned for this system".into()))?;
+    let dir = state_dir().ok_or_else(|| Error::InvalidArgument("no folder for Phonestra's state (set PHONESTRA_STATE_DIR)".into()))?;
+    println!("Google's Android SDK Platform-Tools {} ({:.1} MB) from {}", offer.version, offer.size as f64 / 1e6, offer.url);
+    println!("Its terms: {}", offer.terms_url);
+    println!("adb will be at {}", resources::downloaded_adb_path(&dir).display());
+    if !yes {
+        eprintln!("Run it again with --yes to download it.");
+        return Ok(false);
+    }
+    std::fs::create_dir_all(&dir)?;
+    let zip = dir.join("platform-tools-download.zip");
+    let curl = curl_path();
+    let status = std::process::Command::new(&curl)
+        .args(["-fL", "--progress-bar", "-o"])
+        .arg(&zip)
+        .arg(offer.url)
+        .status()
+        .map_err(|e| Error::InvalidArgument(format!("could not run {}: {e}", curl.display())))?;
+    let downloaded = std::fs::metadata(&zip).map(|m| m.len()).unwrap_or(0);
+    let result = if !status.success() {
+        Err(Error::InvalidArgument(format!("the download failed ({status})")))
+    } else if downloaded != offer.size {
+        Err(Error::InvalidArgument(format!("the download has {downloaded} bytes, expected {}; try again", offer.size)))
+    } else {
+        resources::install_platform_tools(&zip, &dir)
+    };
+    let _ = std::fs::remove_file(&zip);
+    println!("installed {}", result?.display());
+    Ok(true)
+}
+
+fn curl_path() -> PathBuf {
+    if cfg!(windows)
+        && let Some(root) = std::env::var_os("SystemRoot")
+    {
+        return PathBuf::from(root).join("System32").join("curl.exe");
+    }
+    PathBuf::from("curl")
 }
 
 // ---- info / devices / repair ------------------------------------------------------------------
 
 fn info() -> Result<bool> {
     println!("phonestra-core {}  (scrcpy-server {} + PR #7055)", phonestra_core::VERSION, resources::SERVER_VERSION);
-    let locator = ResourceLocator::default();
+    let locator = locator();
     let adb_path = locator.locate_adb()?;
     let version = Adb::new(adb_path.clone())
         .run(&["version"], Duration::from_secs(10))
@@ -255,7 +321,7 @@ fn endpoints_text(d: &Device) -> String {
 }
 
 fn devices() -> Result<bool> {
-    let adb = Adb::new(ResourceLocator::default().locate_adb()?);
+    let adb = Adb::new(locator().locate_adb()?);
     let devices = device::discover(&adb)?;
     if devices.is_empty() {
         println!("no phones attached");
@@ -287,7 +353,7 @@ fn watch(rest: &[String]) -> Result<bool> {
             }
         }
     }
-    let adb = Adb::new(ResourceLocator::default().locate_adb()?);
+    let adb = Adb::new(locator().locate_adb()?);
     let watcher = phonestra_core::watcher::DeviceWatcher::start(&adb, Arc::new(Print(Instant::now())))?;
     match seconds {
         Some(s) => std::thread::sleep(Duration::from_secs_f64(s)),
@@ -300,7 +366,7 @@ fn watch(rest: &[String]) -> Result<bool> {
 }
 
 fn repair() -> Result<bool> {
-    let adb = Adb::new(ResourceLocator::default().locate_adb()?);
+    let adb = Adb::new(locator().locate_adb()?);
     let dir = state_dir().ok_or_else(|| Error::InvalidArgument("no state folder (HOME unset)".into()))?;
     let pending = session::pending_repairs(&dir)?;
     if pending.is_empty() {
@@ -336,7 +402,7 @@ fn flags<'a>(rest: &'a [String], allowed: &[&str]) -> Result<Vec<(&'a str, &'a s
 }
 
 fn adb_only() -> Result<Adb> {
-    Ok(Adb::new(ResourceLocator::default().locate_adb()?))
+    Ok(Adb::new(locator().locate_adb()?))
 }
 
 /// `mdns`: adb's mDNS backend and what it sees. Services of type `_adb._tcp` are open,

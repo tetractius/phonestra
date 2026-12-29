@@ -29,6 +29,27 @@ jobs:
       - run: rustup update stable && rustup default stable && rustup component add clippy
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      # The Windows test zip (docs/checklists/windows-cli.md): the CLI with the phone-side files
+      # next to it, where it looks first. Static C runtime: no Visual C++ runtime needed.
+      - name: Windows test zip
+        shell: pwsh
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          cargo build --release -p phonestra-cli
+          $d = "build/phonestra-cli-windows"
+          New-Item -ItemType Directory -Force "$d/THIRD_PARTY/scrcpy" | Out-Null
+          Copy-Item target/release/phonestra-cli.exe "$d/"
+          Copy-Item third_party/scrcpy/scrcpy-server-v5.0.1-pr7055 "$d/scrcpy-server"
+          Copy-Item android/out/phonestra-helper.jar, android/out/phonestra-clipboard.apk "$d/"
+          Copy-Item docs/checklists/windows-cli.md "$d/HOW-TO-TEST.txt"
+          Copy-Item LICENSE "$d/LICENSE.txt"
+          Copy-Item third_party/scrcpy/LICENSE, third_party/scrcpy/NOTICE.md "$d/THIRD_PARTY/scrcpy/"
+          & "$d/phonestra-cli.exe" --help | Select-Object -First 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phonestra-cli-windows
+          path: build/phonestra-cli-windows
 
   macos:
     runs-on: macos-latest
