@@ -913,8 +913,11 @@ mod tests {
         assert!(matches!(&r, Err(Error::Helper(m)) if m.contains("no package manager")), "{r:?}");
         let r = link.app_info(&["com.c".into()], 96, Duration::from_millis(300));
         assert!(matches!(r, Err(Error::Timeout(_))), "{r:?}");
-        let _fake = helper.join().unwrap();
+        let fake = helper.join().unwrap();
         link.shutdown();
+        // The real helper exits when the core closes the socket. On Windows a shutdown doesn't
+        // wake the core's blocked reader; the peer's close does (FINDINGS §20).
+        drop(fake);
         link.join();
         assert!(matches!(link.app_info(&["com.a".into()], 96, Duration::from_secs(1)), Err(Error::Helper(_))), "closed");
     }
@@ -1044,6 +1047,7 @@ mod tests {
         assert_eq!(header[0], SET_KEYBOARD_LAYOUT);
         assert_eq!(payload, b"\x12Phonestra Keyboardx/y/keyboard_layout_english_uk");
         link.shutdown();
+        drop(fake); // as the real helper does (see above)
         link.join();
     }
 }
