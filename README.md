@@ -33,7 +33,8 @@ no drivers, no kernel extensions, no virtual display on the Mac.
   and started over adb. The server is version 5.0.1 plus one small upstream fix that lets DeX
   open real windows on Android 17. That fix is
   [PR #7055](https://github.com/Genymobile/scrcpy/pull/7055), merged but not yet released; see
-  [D-013](DECISIONS.md).
+  [D-013](DECISIONS.md). On Android 16 Phonestra switches its display to windowed mode itself
+  ([D-029](DECISIONS.md)).
 - **Computer side**: a Rust core that speaks scrcpy's protocol directly (not a wrapper around
   the `scrcpy` command), and a Swift app. The Swift app decodes video with VideoToolbox and
   sends keyboard and mouse input. A GTK4 app for Linux comes later.
@@ -91,10 +92,10 @@ Details, limits and open questions: [FINDINGS.md](FINDINGS.md).
 
 ## Requirements
 
-- A phone with DeX on One UI 8 or later, with USB debugging enabled. Only a Galaxy S24 Ultra on
-  One UI 9 has been tested. For the phone's own screen (0.8), any Android phone with USB
-  debugging; sound and Wireless debugging need Android 11 or later. Tested so far on the
-  Android 16 emulator.
+- A phone with DeX on One UI 8 or later, with USB debugging enabled. Tested on a Galaxy S24 Ultra
+  (One UI 9, Android 17) and a Galaxy S21 FE (One UI 8, Android 16). For the phone's own screen
+  (0.8), any Android phone with USB debugging; sound and Wireless debugging need Android 11 or
+  later. Tested so far on the S21 FE and the Android 16 emulator.
 - Samsung's **Auto Blocker** turned off on the phone (Settings > Security and privacy > Auto
   Blocker): it blocks commands over the USB cable, which Phonestra relies on. It is a security
   feature, so turn it back on if you stop using Phonestra.

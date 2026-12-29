@@ -427,6 +427,9 @@ struct Inner {
     device_id: String,
     device_name: String,
     display_id: u32,
+    /// D-029: our display was switched to freeform windowing (Android 16 and older): no DeX Desk
+    /// on it, each window is its own root task.
+    freeform_display: bool,
     tunnel: TunnelMode,
     state_dir: Option<PathBuf>,
     changed: Vec<Changed>,
@@ -659,6 +662,9 @@ impl Session {
         };
         let image_clipboard = helper_plan.as_ref().is_some_and(|(_, apk)| apk.is_some());
         crate::info!("session on {device_id} ({serial}): {device_name}, {} (display {display_id}), {:?}", options.screen.as_str(), demuxer.codec());
+        // 4b. D-029: below Android 17 DeX gives our display no Desk and opens every app full
+        //     screen; a freeform display gets DeX's windows. Android 17 is left alone.
+        let freeform_display = desktop && make_freeform(adb, &serial, display_id);
 
         let inner = Arc::new(Inner {
             adb: adb.clone(),
@@ -666,6 +672,7 @@ impl Session {
             device_id: device_id.clone(),
             device_name,
             display_id,
+            freeform_display,
             tunnel,
             state_dir: options.state_dir.clone(),
             changed: changed.clone(),
@@ -1564,6 +1571,31 @@ fn no_encoder(log_tail: &str, codec: &str) -> bool {
     log_tail.contains(&format!("Could not create default video encoder for {codec}"))
 }
 
+/// D-029: below Android 17, switch our display to freeform windowing so DeX opens apps as windows
+/// ([`crate::tasks::freeform_script`]; one `adb shell`, ~0.2 s measured over USB). True when the display is now
+/// freeform. A failure only costs the windows (apps open full screen), so it is a warning.
+/// Nothing to undo: the display and its override die together (Android keeps no settings for a
+/// virtual display; the next one started full screen, measured).
+fn make_freeform(adb: &Adb, serial: &str, display_id: u32) -> bool {
+    match adb.shell(serial, &crate::tasks::freeform_script(display_id)) {
+        Ok(out) => match crate::tasks::parse_freeform(&out.stdout) {
+            (Some(sdk), true) => {
+                crate::info!("Android SDK {sdk}: display {display_id} switched to freeform windows (no DeX desk below SDK {})", crate::tasks::DESK_MIN_SDK);
+                true
+            }
+            (Some(sdk), false) if sdk >= crate::tasks::DESK_MIN_SDK => false,
+            (sdk, _) => {
+                crate::warn!("could not switch display {display_id} to freeform windows (SDK {sdk:?}): apps may open full screen; {}", out.stdout.trim());
+                false
+            }
+        },
+        Err(e) => {
+            crate::warn!("could not switch display {display_id} to freeform windows: {e}");
+            false
+        }
+    }
+}
+
 impl Inner {
     fn emit_ended(&self, reason: EndReason) {
         if self.ended.load(Ordering::SeqCst) {
@@ -1679,11 +1711,13 @@ impl Inner {
         let cancelled = || self.stopping.load(Ordering::SeqCst) || self.ended.load(Ordering::SeqCst);
         let query = "dumpsys activity activities | grep -E '^Display #|\\* Task\\{'";
         let probe = || self.adb.shell(&self.serial, query).map(|o| crate::tasks::task_map(&o.stdout, self.display_id));
-        // 1. DeX's Desk on our display.
+        // 1. DeX's Desk on our display (Android 17). A freeform display (D-029) has none to wait
+        //    for: the windows go onto the display itself.
+        let ready = |m: &crate::tasks::TaskMap| self.freeform_display || m.desk.is_some();
         let mut map = None;
         while t0.elapsed() < DESK_WAIT && !cancelled() {
             match probe() {
-                Ok(m) if m.desk.is_some() => {
+                Ok(m) if ready(&m) => {
                     map = Some(m);
                     break;
                 }
@@ -1708,12 +1742,15 @@ impl Inner {
             }
             thread::sleep(Duration::from_millis(200));
             if let Ok(m) = probe()
-                && m.desk.is_some()
+                && ready(&m)
             {
                 map = m;
             }
         }
-        let desk = map.desk.expect("checked above");
+        let into = match map.desk {
+            Some(desk) if !self.freeform_display => crate::tasks::RestoreInto::Desk(desk),
+            _ => crate::tasks::RestoreInto::Display(self.display_id),
+        };
         let mut to_move = Vec::new();
         for &id in ids {
             if !map.all.contains(&id) {
@@ -1729,7 +1766,7 @@ impl Inner {
         if !to_move.is_empty() && !cancelled() {
             let preset = *lock(&self.preset);
             let with_bounds: Vec<(i32, Option<[i32; 4]>)> = to_move.iter().map(|&id| (id, crate::tasks::remembered_bounds(&self.device_id, id))).collect();
-            let script = crate::tasks::restore_script(&with_bounds, desk, preset.width, preset.height);
+            let script = crate::tasks::restore_script(&with_bounds, into, preset.width, preset.height);
             if let Err(e) = self.adb.shell(&self.serial, &script) {
                 crate::warn!("restore: moving windows {to_move:?} onto display {}: {e}", self.display_id);
             }

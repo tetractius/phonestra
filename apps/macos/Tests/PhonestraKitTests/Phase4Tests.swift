@@ -135,9 +135,17 @@ final class AutoConnectTests: XCTestCase {
 
 final class WindowRestoreTests: XCTestCase {
     func testNoticeOnlyWhenWindowsWereLost() {
-        XCTAssertNil(WindowRestore(requested: 3, back: 3, lost: 0).notice)
-        XCTAssertEqual(WindowRestore(requested: 3, back: 2, lost: 1).notice, "1 window closed on the phone while it was disconnected.")
-        XCTAssertEqual(WindowRestore(requested: 3, back: 1, lost: 2).notice, "2 windows closed on the phone while it was disconnected.")
+        XCTAssertNil(WindowRestore(requested: 3, back: 3, closed: 0, stayed: 0).notice)
+        XCTAssertEqual(WindowRestore(requested: 3, back: 2, closed: 1, stayed: 0).notice, "1 window closed on the phone while it was disconnected.")
+        XCTAssertEqual(WindowRestore(requested: 3, back: 1, closed: 2, stayed: 0).notice, "2 windows closed on the phone while it was disconnected.")
+    }
+
+    /// Windows that couldn't be moved are still open on the phone: never call them closed.
+    func testNoticeTellsWindowsLeftOnThePhoneFromClosedOnes() {
+        XCTAssertEqual(WindowRestore(requested: 3, back: 0, closed: 0, stayed: 3).notice,
+                       "3 windows stayed on the phone's screen: open the apps again to bring them here.")
+        XCTAssertEqual(WindowRestore(requested: 2, back: 0, closed: 1, stayed: 1).notice,
+                       "1 window closed on the phone while it was disconnected. 1 window stayed on the phone's screen: open the app again to bring it here.")
     }
 
     func testWifiTitleShowsBitRate() {

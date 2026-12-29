@@ -164,18 +164,29 @@ public struct WindowRestore: Equatable, Sendable {
     public var requested: Int
     /// On the new display again (by DeX itself or moved by the core).
     public var back: Int
-    /// Closed on the phone meanwhile, or couldn't be moved.
-    public var lost: Int
+    /// Closed on the phone meanwhile (the core's `gone`).
+    public var closed: Int
+    /// Still open, but on the phone's own screen: they couldn't be moved (the core's `failed`).
+    public var stayed: Int
 
-    public init(requested: Int, back: Int, lost: Int) {
+    public init(requested: Int, back: Int, closed: Int, stayed: Int) {
         self.requested = requested
         self.back = back
-        self.lost = lost
+        self.closed = closed
+        self.stayed = stayed
     }
 
     /// For a notice when windows didn't come back; nil when all did.
     public var notice: String? {
-        guard lost > 0 else { return nil }
-        return lost == 1 ? "1 window closed on the phone while it was disconnected." : "\(lost) windows closed on the phone while it was disconnected."
+        var parts: [String] = []
+        if closed > 0 {
+            parts.append(closed == 1 ? "1 window closed on the phone while it was disconnected."
+                                     : "\(closed) windows closed on the phone while it was disconnected.")
+        }
+        if stayed > 0 {
+            parts.append(stayed == 1 ? "1 window stayed on the phone's screen: open the app again to bring it here."
+                                     : "\(stayed) windows stayed on the phone's screen: open the apps again to bring them here.")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " ")
     }
 }

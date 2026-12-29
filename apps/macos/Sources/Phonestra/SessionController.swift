@@ -84,12 +84,20 @@ final class SessionController {
         inputOptions = options
         // Windows kept from the last session belong to its phone: reconnect to that one.
         let phone = deviceId ?? (keptWindows.isEmpty && reconnectDeadline == nil ? nil : lastDeviceId)
-        let connection = ConnectOptions(transport: transport, wifiBitRateMbps: Settings.wifiBitRateMbps, restoreTasks: keptWindows, deviceId: phone,
+        // DeX windows come back only on a DeX desktop. The phone's own screen leaves them where
+        // they are (D-027) and they wait for the next DeX session, so DeX → phone → DeX keeps them.
+        let restore = Settings.screenMode == .desktop ? keptWindows : []
+        restoreRequested = restore
+        let connection = ConnectOptions(transport: transport, wifiBitRateMbps: Settings.wifiBitRateMbps, restoreTasks: restore, deviceId: phone,
                                         sound: Settings.playSound, screen: Settings.screenMode)
         // ⌥Tab: Phonestra's switcher for DeX windows; on the phone's screen it goes to the phone
         // (Android's own Alt+Tab).
         input.switcherEnabled = connection.screen == .desktop
-        if !keptWindows.isEmpty { Log.shared.info("restoring \(keptWindows.count) window(s) from the last session", tag: "session") }
+        if !restore.isEmpty {
+            Log.shared.info("restoring \(restore.count) window(s) from the last session", tag: "session")
+        } else if !keptWindows.isEmpty {
+            Log.shared.info("\(keptWindows.count) DeX window(s) wait for the next DeX session (showing the phone's screen)", tag: "session")
+        }
         audioPlayer?.stop()
         let player = connection.sound ? AudioPlayer() : nil
         audioPlayer = player
@@ -191,8 +199,9 @@ final class SessionController {
                 if id != lastDeviceId { keptWindows = [] } // another phone: those windows aren't its
                 lastDeviceId = id
             }
-            let restoring = !keptWindows.isEmpty
-            keptWindows = []
+            let restoring = !restoreRequested.isEmpty
+            if restoring { keptWindows = [] }
+            restoreRequested = []
             endReconnect()
             state = .streaming
             Log.shared.info("started (\(source?.kind ?? "?")\(currentTransport.map { ", \($0.rawValue)" } ?? ""))", tag: "session")
@@ -342,8 +351,10 @@ final class SessionController {
 
     /// The running session's transport.
     private(set) var currentTransport: PhoneTransport?
-    /// Root tasks of a lost or switched session, restored by the next connect.
+    /// Root tasks of a lost or switched session, restored by the next DeX connect.
     private var keptWindows: [Int32] = []
+    /// What the connect in progress asked the core to restore (empty on the phone's screen).
+    private var restoreRequested: [Int32] = []
     /// While set, a Wi-Fi drop is being recovered (every 3 s until then).
     private var reconnectDeadline: TimeInterval?
     private var reconnectTimer: Timer?
@@ -440,7 +451,7 @@ final class SessionController {
                 if attempt < 8 { self.checkRestore(generation: gen, attempt: attempt + 1) }
                 return
             }
-            Log.shared.info("windows back: \(result.back) of \(result.requested)\(result.lost > 0 ? ", \(result.lost) closed meanwhile" : "")", tag: "session")
+            Log.shared.info("windows back: \(result.back) of \(result.requested), \(result.closed) closed meanwhile, \(result.stayed) left on the phone's screen", tag: "session")
             if let notice = result.notice { self.window.showNotice(notice, seconds: 8) }
         }
     }
@@ -477,7 +488,8 @@ final class SessionController {
             let kept = source.stopKeepingWindows()
             onMainRunLoop {
                 self.stopsInFlight -= 1
-                self.keptWindows = kept
+                // A phone-screen session keeps nothing: don't let it drop DeX windows still waiting.
+                if !kept.isEmpty { self.keptWindows = kept }
                 if gen == self.generation, self.state != .idle { self.sessionEnded() }
                 if self.stopsInFlight == 0 { self.flushStopWaiters() }
                 self.connect(userInitiated: true, transport: .only(transport))
