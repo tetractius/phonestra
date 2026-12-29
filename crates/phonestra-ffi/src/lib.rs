@@ -26,7 +26,7 @@ use phonestra_core::log::{self, Level, LogSink};
 use phonestra_core::preset::Preset;
 use phonestra_core::reach;
 use phonestra_core::resources::{self, ResourceLocator, Resources};
-use phonestra_core::session::{self, EndReason, Session, SessionEvent, SessionOptions, StopMode, TransportProfile, WindowInfo};
+use phonestra_core::session::{self, EndReason, ScreenMode, Session, SessionEvent, SessionOptions, StopMode, TransportProfile, WindowInfo};
 use phonestra_core::server::TunnelMode;
 use phonestra_core::tasks::RestoreReport;
 use phonestra_core::wifi::{self, WifiPhone, WifiState};
@@ -426,6 +426,37 @@ pub struct FfiSessionOptions {
     /// `on_audio_packet`; the phone's own speaker is silent meanwhile. Default false.
     #[uniffi(default = false)]
     pub audio: bool,
+    /// D-027: the DeX desktop (`nil` or `.desktop`, at `preset`) or the phone's own screen (any
+    /// Android phone; `preset`, `app_info` and `restore_tasks` don't apply).
+    #[uniffi(default = None)]
+    pub screen: Option<FfiScreenMode>,
+}
+
+/// D-027: what a session shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiScreenMode {
+    /// A DeX desktop on its own display (Samsung).
+    Desktop,
+    /// The phone's own screen, at its resolution; rotates with the phone.
+    Phone,
+}
+
+impl From<FfiScreenMode> for ScreenMode {
+    fn from(m: FfiScreenMode) -> Self {
+        match m {
+            FfiScreenMode::Desktop => ScreenMode::Desktop,
+            FfiScreenMode::Phone => ScreenMode::Phone,
+        }
+    }
+}
+
+impl From<ScreenMode> for FfiScreenMode {
+    fn from(m: ScreenMode) -> Self {
+        match m {
+            ScreenMode::Desktop => FfiScreenMode::Desktop,
+            ScreenMode::Phone => FfiScreenMode::Phone,
+        }
+    }
 }
 
 /// One app window on the session's display (Phase 4 visual app switcher), front first in
@@ -789,6 +820,7 @@ impl PhonestraCore {
         let endpoint = device.select_endpoint(preference)?;
         let defaults = SessionOptions::default();
         let core_options = SessionOptions {
+            screen: options.screen.map_or(ScreenMode::Desktop, Into::into),
             preset: options.preset.into(),
             codec: options.codec.into(),
             bit_rate: if options.bit_rate == 0 { defaults.bit_rate } else { options.bit_rate },
@@ -999,9 +1031,14 @@ impl FfiSession {
             _ => "reverse".into(),
         }
     }
-    /// The preset in use (on Wi-Fi a 4K preset becomes 1920×1200).
+    /// The preset in use (on Wi-Fi a 4K preset becomes 1920×1200). Meaningless for a
+    /// phone-screen session (`screen_mode()`).
     pub fn preset(&self) -> FfiPreset {
         self.session.preset().into()
+    }
+    /// D-027: the DeX desktop or the phone's own screen.
+    pub fn screen_mode(&self) -> FfiScreenMode {
+        self.session.screen_mode().into()
     }
     /// Bits per second in use.
     pub fn bit_rate(&self) -> u32 {

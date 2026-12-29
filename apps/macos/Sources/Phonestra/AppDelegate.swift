@@ -252,6 +252,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         session.setPlaySound(!Settings.playSound)
     }
 
+    /// Device ▸ Show DeX Desktop / Show Phone Screen (D-027); the tag is the mode's index in
+    /// `ScreenMode.allCases`.
+    @objc func selectScreenMode(_ sender: NSMenuItem) {
+        guard ScreenMode.allCases.indices.contains(sender.tag) else { return }
+        session.setScreenMode(ScreenMode.allCases[sender.tag])
+    }
+
     @objc func toggleCaptureSystemShortcuts(_ sender: Any?) {
         // On but not permitted (the title says "Allow Phonestra in Accessibility"): the click
         // means "take me there", not "turn it off".
@@ -365,7 +372,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             return session.state == .connecting || session.state == .streaming
         case #selector(selectPreset(_:)):
             item.state = Preset.builtin.indices.contains(item.tag) && Preset.builtin[item.tag] == Settings.preset ? .on : .off
-            return session.state != .stopping
+            // Presets size the DeX desktop; the phone's screen has its own size (D-027).
+            return session.state != .stopping && Settings.screenMode == .desktop
+        case #selector(selectScreenMode(_:)):
+            item.state = ScreenMode.allCases.indices.contains(item.tag) && ScreenMode.allCases[item.tag] == Settings.screenMode ? .on : .off
+            return session.state != .stopping && session.state != .connecting
         case #selector(switchToUSB(_:)):
             return session.state == .streaming && session.currentTransport == .wifi && session.phoneReady(over: .usb)
         case #selector(switchToWifi(_:)):

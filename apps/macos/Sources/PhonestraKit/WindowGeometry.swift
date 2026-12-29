@@ -38,6 +38,21 @@ public enum WindowGeometry {
         return CGSize(width: size.width, height: (size.width * aspect.height / aspect.width).rounded())
     }
 
+    /// The content size for a new video aspect (D-027). Same width, as for a DeX preset switch;
+    /// but when the picture turns between portrait and landscape (the phone's screen rotating),
+    /// the **longer side** stays, so a tall phone window turns into a wide one of the same
+    /// length rather than a sliver.
+    public static func adapting(_ size: CGSize, from old: CGSize, to aspect: CGSize) -> CGSize {
+        guard aspect.width > 0, aspect.height > 0 else { return size }
+        let wasPortrait = old.height > old.width
+        let isPortrait = aspect.height > aspect.width
+        guard wasPortrait != isPortrait else { return keepingWidth(size, aspect: aspect) }
+        let long = max(size.width, size.height)
+        return isPortrait
+            ? CGSize(width: (long * aspect.width / aspect.height).rounded(), height: long)
+            : CGSize(width: long, height: (long * aspect.height / aspect.width).rounded())
+    }
+
     /// Whether two pixel sizes have the same aspect ratio (exact, integer sizes).
     public static func sameAspect(_ a: CGSize, _ b: CGSize) -> Bool {
         a.width * b.height == b.width * a.height

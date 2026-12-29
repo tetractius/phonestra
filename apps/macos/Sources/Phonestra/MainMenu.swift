@@ -30,6 +30,13 @@ enum MainMenu {
         item(in: device, "Connect", #selector(AppDelegate.connect(_:)), "k", target: target)
         item(in: device, "Disconnect", #selector(AppDelegate.disconnect(_:)), "k", extra: .shift, target: target)
         device.addItem(.separator())
+        // D-027: what the window shows.
+        for (index, mode) in ScreenMode.allCases.enumerated() {
+            let entry = device.addItem(withTitle: mode.menuTitle, action: #selector(AppDelegate.selectScreenMode(_:)), keyEquivalent: "")
+            entry.target = target
+            entry.tag = index
+        }
+        device.addItem(.separator())
         device.addItem(withTitle: "Switch to USB", action: #selector(AppDelegate.switchToUSB(_:)), keyEquivalent: "").target = target
         device.addItem(withTitle: "Switch to Wi-Fi", action: #selector(AppDelegate.switchToWifi(_:)), keyEquivalent: "").target = target
         device.addItem(withTitle: "Phones on Wi-Fi…", action: #selector(AppDelegate.showWifiPhones(_:)), keyEquivalent: "").target = target

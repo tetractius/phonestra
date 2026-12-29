@@ -68,4 +68,17 @@ final class WindowGeometryTests: XCTestCase {
         XCTAssertEqual(WindowTitle.fps(59.7), "60 fps")
         XCTAssertEqual(WindowTitle.fps(0.4), "0.4 fps")
     }
+
+    /// D-027: the phone's own screen rotates; DeX preset switches keep the width as before.
+    func testAdaptingKeepsTheLongSideWhenThePhoneRotates() {
+        let portrait = CGSize(width: 1080, height: 2400), landscape = CGSize(width: 2400, height: 1080)
+        // A tall window of 405×900 pt turns into a wide one 900 pt long.
+        XCTAssertEqual(WindowGeometry.adapting(CGSize(width: 405, height: 900), from: portrait, to: landscape), CGSize(width: 900, height: 405))
+        XCTAssertEqual(WindowGeometry.adapting(CGSize(width: 900, height: 405), from: landscape, to: portrait), CGSize(width: 405, height: 900))
+        // From the landscape DeX desktop to the portrait phone screen: the long side stays.
+        XCTAssertEqual(WindowGeometry.adapting(CGSize(width: 960, height: 600), from: CGSize(width: 1920, height: 1200), to: portrait), CGSize(width: 432, height: 960))
+        // Same orientation (a DeX preset switch): the width stays, as keepingWidth.
+        XCTAssertEqual(WindowGeometry.adapting(CGSize(width: 1200, height: 750), from: CGSize(width: 1920, height: 1200), to: CGSize(width: 1920, height: 1080)),
+                       WindowGeometry.keepingWidth(CGSize(width: 1200, height: 750), aspect: CGSize(width: 1920, height: 1080)))
+    }
 }

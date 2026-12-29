@@ -85,7 +85,10 @@ final class SessionController {
         // Windows kept from the last session belong to its phone: reconnect to that one.
         let phone = deviceId ?? (keptWindows.isEmpty && reconnectDeadline == nil ? nil : lastDeviceId)
         let connection = ConnectOptions(transport: transport, wifiBitRateMbps: Settings.wifiBitRateMbps, restoreTasks: keptWindows, deviceId: phone,
-                                        sound: Settings.playSound)
+                                        sound: Settings.playSound, screen: Settings.screenMode)
+        // ⌥Tab: Phonestra's switcher for DeX windows; on the phone's screen it goes to the phone
+        // (Android's own Alt+Tab).
+        input.switcherEnabled = connection.screen == .desktop
         if !keptWindows.isEmpty { Log.shared.info("restoring \(keptWindows.count) window(s) from the last session", tag: "session") }
         audioPlayer?.stop()
         let player = connection.sound ? AudioPlayer() : nil
@@ -145,7 +148,7 @@ final class SessionController {
     }
 
     func selectPreset(_ preset: Preset) {
-        guard preset != Settings.preset else { return }
+        guard preset != Settings.preset, Settings.screenMode == .desktop else { return }
         Settings.preset = preset
         Log.shared.info("preset: \(preset)", tag: "session")
         switch state {
@@ -638,6 +641,15 @@ final class SessionController {
     var phoneAvailable: Bool {
         if case .ready = deviceSummary { return true }
         return false
+    }
+
+    /// Device ▸ Show DeX Desktop / Show Phone Screen (D-027): saved; a running session reconnects
+    /// on the same link. Going to the phone's screen, the DeX windows stay open on the phone.
+    func setScreenMode(_ mode: ScreenMode) {
+        guard mode != Settings.screenMode else { return }
+        Settings.screenMode = mode
+        Log.shared.info("show: \(mode == .phone ? "phone screen" : "DeX desktop")", tag: "session")
+        if state == .streaming, let transport = currentTransport { reconnect(over: transport) }
     }
 
     /// Device ▸ Play Phone Sound on This Mac (D-025): saved; a running session reconnects with

@@ -88,17 +88,24 @@ final class CoreStreamSource: StreamSource, @unchecked Sendable {
             }
             throw StreamError.deviceNotFound(message: devices.isEmpty ? "No phone is connected." : "No phone is ready (\(devices.map(\.model).joined(separator: ", "))).")
         }
-        let options = FfiSessionOptions(preset: FfiPreset(preset), codec: .h265, bitRate: 8_000_000, maxFps: 0, jitterBufferMs: 0,
+        // H.265 for the DeX desktop (FINDINGS §3); H.264 for the phone's screen: every Android
+        // encoder does it at full size, where some H.265 encoders get the picture shrunk to their
+        // limits (the emulator's: 230×512 instead of 1080×2400, FINDINGS §19). D-027.
+        let codec: FfiCodec = connection.screen == .phone ? .h264 : .h265
+        let options = FfiSessionOptions(preset: FfiPreset(preset), codec: codec, bitRate: 8_000_000, maxFps: 0, jitterBufferMs: 0,
                                         keyboard: FfiKeyboardConfig(input.keyboard), clipboardSync: input.clipboardSync,
-                                        imageClipboard: input.imageClipboard, screenOff: input.screenOff, appInfo: true,
+                                        imageClipboard: input.imageClipboard, screenOff: input.screenOff,
+                                        // The window list feeds the ⌥Tab switcher: DeX windows only (D-027).
+                                        appInfo: connection.screen == .desktop,
                                         transport: wanted.map { $0 == .usb ? .usb : .wifi } ?? .auto,
                                         wifiBitRate: UInt32(max(1, connection.wifiBitRateMbps)) * 1_000_000,
                                         wifiJitterBufferMs: nil, keepWindowsOnLoss: true, restoreTasks: connection.restoreTasks,
-                                        audio: connection.sound)
+                                        audio: connection.sound,
+                                        screen: connection.screen == .phone ? .phone : .desktop)
         do {
             let session = try core.startSession(deviceId: device.id, options: options, listener: ListenerAdapter(listener))
             let transport = PhoneTransport(session.transport())
-            Log.shared.info("session over \(transport.rawValue) (\(session.serial()), \(session.tunnel()) tunnel, \(session.bitRate() / 1000) kbit/s, buffer \(session.jitterBufferMs()) ms\(connection.sound ? ", sound" : "")\(connection.restoreTasks.isEmpty ? "" : ", restoring \(connection.restoreTasks.count) window(s)"))", tag: "core")
+            Log.shared.info("session over \(transport.rawValue) (\(session.serial()), \(session.screenMode() == .phone ? "phone screen" : "DeX desktop"), \(session.tunnel()) tunnel, \(session.bitRate() / 1000) kbit/s, buffer \(session.jitterBufferMs()) ms\(connection.sound ? ", sound" : "")\(connection.restoreTasks.isEmpty ? "" : ", restoring \(connection.restoreTasks.count) window(s)"))", tag: "core")
             lock.withLock {
                 self.session = session
                 self.lastTransport = transport

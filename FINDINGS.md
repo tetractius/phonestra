@@ -671,3 +671,27 @@ announcements between Wi-Fi devices, while the wired side gets them.
 - Not tested here: setting up Wi-Fi through the USB cable on a network that hides the phone
   (with the Ethernet in, adb had the phone already). Its two halves were tested: reading the
   port from the phone, and connecting by address.
+
+## 19. The phone's own screen (0.8, D-027; Android 16 emulator, 2026-12-29)
+
+Tested on the Android Emulator (API 36, Google Play image, arm64, 1080x2400 at 420 dpi), a
+device made for Phonestra's tests, with the Mac's other emulators untouched. Your phone test is
+still to come (checklist 0.8).
+
+| What | Result |
+|---|---|
+| CLI, `--phone-screen`, H.265 | Server: "Capture/encoding error", "Applying video encoder constraints": **230x512**, the emulator's H.265 encoder limit |
+| CLI, `--phone-screen --codec h264` | **1080x2400**, first frame 352 ms after start |
+| App, phone mode (H.264) | Session up in ~0.4 s on display 0; first config 1080x2400 0.25 s after start; sound (Opus) on |
+| Rotation (`user_rotation` 1, then 0) | New configs 2400x1080 and back to 1080x2400; the window went 751x1698 → 1670x780 px (long side kept) → back |
+| Keyboard (Mac → phone) | `--type-at keys` into a search field: Android's UI dump shows `text="keys"` |
+| Mouse | A click on the field's × at (0.912, 0.073) cleared it (`text="Search…"`) |
+| Switch to DeX and back, connected | 1.3 s to DeX, 0.8 s back (action to session started). DeX on the emulator: a display (8), H.265 constrained to 512x512 (no real DeX there) |
+| Stop (phone mode) | `display_removed: None` (no display of ours), `kept_window_tasks: []`, settings restored; nothing closed on display 0 |
+| After the tests | No adb left running; the emulator's rotation and (absent) DeX setting as before; no scrcpy display left |
+
+- Before the guard, a normal stop would have closed the phone's apps: Phonestra's
+  `am stack remove` of "every non-home task on our display" lists the phone's own apps for
+  display 0 (the unit test's sample has one, task 802).
+- ⌥Tab: forwarded to the phone as Alt+Tab (the app's switcher is off in this mode). Not looked
+  at on the emulator.

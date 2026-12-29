@@ -4,12 +4,13 @@
 
 A native desktop window onto your phone's desktop. Plug the phone in, click, and its desktop
 appears in a normal window on your Mac (Linux later). Your keyboard, mouse or trackpad and
-clipboard (text and images) drive it. Works with Samsung DeX.
+clipboard (text and images) drive it. Works with Samsung DeX, and shows any Android phone's own
+screen too.
 
 *Phonestra* = phone + *finestra*, Italian for "window".
 
-> **Status: preview (0.7.1).** The Mac app shows the phone's DeX desktop live (up to 120 fps over
-> USB), plays its sound, switches presets without losing windows, takes your Mac keyboard and
+> **Status: preview (0.8).** The Mac app shows the phone's DeX desktop live (up to 120 fps over
+> USB), or the phone's own screen, plays its sound, switches presets without losing windows, takes your Mac keyboard and
 > trackpad, shares the clipboard both ways (text and images), connects when you plug the phone
 > in, lives in the menu bar, and works over Wi-Fi too. It needs nothing else installed: it can fetch adb
 > from Google itself. Linux comes next ([roadmap](ROADMAP.md)).
@@ -76,6 +77,11 @@ no drivers, no kernel extensions, no virtual display on the Mac.
   - Sound (0.7): the phone's sound plays on the Mac (its own speaker is silent meanwhile), about
     50 ms after the picture over USB and in step over Wi-Fi. Device › Play Phone Sound on This
     Mac turns it off.
+  - The phone's own screen (0.8): Device › Show Phone Screen shows the phone as it is, in a tall
+    window that turns sideways when the phone does, instead of a DeX desktop. It works with any
+    Android phone, not only Samsungs with DeX. Keyboard, mouse, clipboard, sound, files and
+    Wi-Fi work as on DeX; ⌥Tab goes to the phone's own recent apps. Presets and the DeX window
+    switcher don't apply. Device › Show DeX Desktop goes back (it reconnects in a second or two).
   - Presets 1920x1200, 1920x1080, 1280x720 and 3840x2160, switched live without losing open
     windows.
   - Connects in about a second.
@@ -86,7 +92,9 @@ Details, limits and open questions: [FINDINGS.md](FINDINGS.md).
 ## Requirements
 
 - A phone with DeX on One UI 8 or later, with USB debugging enabled. Only a Galaxy S24 Ultra on
-  One UI 9 has been tested.
+  One UI 9 has been tested. For the phone's own screen (0.8), any Android phone with USB
+  debugging; sound and Wireless debugging need Android 11 or later. Tested so far on the
+  Android 16 emulator.
 - Samsung's **Auto Blocker** turned off on the phone (Settings > Security and privacy > Auto
   Blocker): it blocks commands over the USB cable, which Phonestra relies on. It is a security
   feature, so turn it back on if you stop using Phonestra.

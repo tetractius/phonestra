@@ -738,6 +738,35 @@ Also in 0.7.1, found the same day:
   message after pairing says whether the Mac can actually hear the phone, offering Connect by
   Address when it can't, instead of promising automatic connections.
 
+## D-027 The phone's own screen, without DeX — Decided (2026-12-29)
+Asked by you: "if I connect a Samsung phone can I also use it without DeX?", then "add this option".
+
+- **Device › Show Phone Screen / Show DeX Desktop** (also in the menu-bar menu), saved; DeX stays
+  the default. Changing it while connected reconnects on the same link (1–2 s). Going from
+  DeX to the phone's screen, DeX's windows stay open on the phone.
+- **What it is**: scrcpy's default mirroring. The server gets `display_id=0` and no
+  `new_display`, so it streams the phone's own screen at the phone's resolution
+  (PROTOCOL.md §2.3). It works with any Android phone, not only Samsungs with DeX.
+- **What changes** in that mode:
+  - The window is the phone's shape and follows its rotation; when the picture turns between
+    portrait and landscape, the window keeps its longer side (`WindowGeometry.adapting`).
+  - No DeX setting is touched (`mirror_built_in_display`), no startup gate, no display to
+    remove at the end.
+  - **Stop never closes, moves or tracks windows**: on display 0 they are the phone's own apps
+    (`stop_windows`, unit-tested; without it a normal stop would `am stack remove` them).
+  - Presets are greyed out; `set_preset`, the window list and window restore are refused.
+  - The ⌥Tab switcher (for DeX windows) is off: ⌥Tab reaches the phone as Alt+Tab, Android's
+    own recent apps. No app-info helper for it (the image clipboard helper still runs).
+  - **H.264**, not H.265: every Android encoder does H.264 at a phone screen's size, while a weak
+    H.265 encoder makes the server shrink the picture to its limits (the emulator's: 230x512
+    instead of 1080x2400, FINDINGS §19). At 8 Mbit/s H.264 is plenty for a phone screen.
+- **Same as DeX**: keyboard (UHID, on the main display), mouse, clipboard text and images,
+  sound, drag-and-drop files, USB and Wi-Fi (including D-026), screen off while connected (the
+  server keeps it off after a power key from the Mac), reconnect after a Wi-Fi drop.
+- **Not done**: one app alone on its own phone-shaped display (scrcpy's `--new-display` with an
+  app); on this Samsung a separate display without the DeX setting just copies the phone
+  (FINDINGS §2), so it needs its own test first.
+
 ## D-010 App icon — Decided (placeholder, 2026-12-11)
 Grey and orange, "a phone seen through a window frame". Source `assets/icon/phonestra.svg`
 (variant A: graphite tile, light window, orange phone); `assets/icon/make-icns.sh` renders

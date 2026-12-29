@@ -25,6 +25,7 @@ enum Settings {
     }
 
     private static let connectAutomaticallyKey = "connectAutomatically"
+    private static let screenModeKey = "screenMode"
     private static let turnScreenOffKey = "turnPhoneScreenOff"
     private static let captureSystemShortcutsKey = "captureSystemShortcuts"
     private static let askedForAccessibilityKey = "askedForAccessibility"
@@ -72,6 +73,13 @@ enum Settings {
     static var stripImageLocation: Bool {
         get { UserDefaults.standard.object(forKey: stripImageLocationKey) as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: stripImageLocationKey) }
+    }
+
+    /// Device ▸ Show DeX Desktop / Show Phone Screen (D-027), stored as "desktop" / "phone".
+    /// Default: the DeX desktop.
+    static var screenMode: ScreenMode {
+        get { UserDefaults.standard.string(forKey: screenModeKey).flatMap(ScreenMode.init(rawValue:)) ?? .desktop }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: screenModeKey) }
     }
 
     /// The selected preset, stored as "1920x1200/200"; unknown values fall back to the default.

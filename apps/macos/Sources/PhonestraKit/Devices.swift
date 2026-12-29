@@ -102,6 +102,22 @@ public struct AutoConnect {
     }
 }
 
+/// What a session shows (D-027).
+public enum ScreenMode: String, Sendable, CaseIterable {
+    /// A DeX desktop at the chosen preset (Samsung phones). The default.
+    case desktop
+    /// The phone's own screen, as on the phone (any Android phone).
+    case phone
+
+    /// Menu titles: Device ▸ Show DeX Desktop / Show Phone Screen.
+    public var menuTitle: String {
+        switch self {
+        case .desktop: return "Show DeX Desktop"
+        case .phone: return "Show Phone Screen"
+        }
+    }
+}
+
 /// How the next session connects (Phase 4b, D-023).
 public struct ConnectOptions: Equatable, Sendable {
     public enum Transport: Equatable, Sendable {
@@ -119,13 +135,17 @@ public struct ConnectOptions: Equatable, Sendable {
     public var deviceId: String?
     /// Phase 4d: play the phone's sound on this Mac (the phone's speaker is silent meanwhile).
     public var sound: Bool
+    /// D-027: the DeX desktop or the phone's own screen.
+    public var screen: ScreenMode
 
-    public init(transport: Transport = .auto, wifiBitRateMbps: Int = 8, restoreTasks: [Int32] = [], deviceId: String? = nil, sound: Bool = false) {
+    public init(transport: Transport = .auto, wifiBitRateMbps: Int = 8, restoreTasks: [Int32] = [], deviceId: String? = nil, sound: Bool = false,
+                screen: ScreenMode = .desktop) {
         self.transport = transport
         self.wifiBitRateMbps = wifiBitRateMbps
         self.restoreTasks = restoreTasks
         self.deviceId = deviceId
         self.sound = sound
+        self.screen = screen
     }
 }
 
