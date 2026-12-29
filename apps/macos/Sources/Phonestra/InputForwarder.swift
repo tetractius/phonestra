@@ -21,6 +21,8 @@ final class InputForwarder: VideoInputHandler {
 
     /// The visual ⌥Tab switcher (D-022) and where it is drawn.
     private let switcher = AppSwitcher()
+    /// Off on the phone's own screen (D-027): ⌥Tab then reaches the phone as Alt+Tab.
+    var switcherEnabled = true
     weak var switcherUI: SwitcherPresenting?
 
     /// Events handed to the source since the last activity log.
@@ -106,7 +108,7 @@ final class InputForwarder: VideoInputHandler {
     func inputKey(_ event: KeyEvent, keyboardType: Int) {
         guard let source else { return }
         updateKeyboardType(keyboardType, apply: true)
-        let (verdict, effects) = switcher.handle(event)
+        let (verdict, effects) = switcherEnabled ? switcher.handle(event) : (.forward, [])
         perform(effects)
         guard verdict == .forward else { return }
         if clipboardSyncOn, KeyEventMapping.isPaste(event) {

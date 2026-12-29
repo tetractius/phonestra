@@ -62,7 +62,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         if !window.setFrameUsingName(Self.frameAutosaveName) {
             setContentSize(defaultContentSize(), centered: true)
         } else {
-            adaptToAspect() // the saved frame may be from a preset with another aspect
+            // The saved frame may be from another aspect (a preset, or the phone's screen).
+            adaptToAspect(from: window.contentRect(forFrameRect: window.frame).size)
         }
         window.setFrameAutosaveName(Self.frameAutosaveName)
         showMessage(Self.connectHint)
@@ -178,10 +179,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     private func setVideoPixels(_ pixels: CGSize) {
         let aspectChanged = !WindowGeometry.sameAspect(pixels, videoPixels)
+        let old = videoPixels
         videoPixels = pixels
         videoView.videoSize = pixels
         applyAspectLock()
-        if aspectChanged { adaptToAspect() }
+        if aspectChanged { adaptToAspect(from: old) }
     }
 
     private func updateTitle() {
@@ -221,11 +223,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         window.contentMinSize = CGSize(width: minWidth, height: (minWidth * videoPixels.height / videoPixels.width).rounded())
     }
 
-    /// Keep the width, fit the height to the new aspect (or fit the screen if that's too tall).
-    private func adaptToAspect() {
+    /// Keep the width (the long side when the phone's screen rotates), fit the other side to the
+    /// new aspect, or fit the screen if that's too large.
+    private func adaptToAspect(from old: CGSize) {
         guard let window, !window.styleMask.contains(.fullScreen) else { return }
         let current = window.contentRect(forFrameRect: window.frame).size
-        var size = WindowGeometry.keepingWidth(current, aspect: videoPixels)
+        var size = WindowGeometry.adapting(current, from: old, to: videoPixels)
         let limit = maxContentSize(fraction: 1)
         if size.width > limit.width || size.height > limit.height {
             size = limit

@@ -90,6 +90,11 @@ enum DevActions {
         case "addressWindow": app.devAddressWindow(ask: false)
         case "askScan": app.devAddressWindow(ask: true)
         case "prepareWifi": app.devPrepareWifi()
+        // D-027: Device ▸ Show Phone Screen / Show DeX Desktop.
+        case "phoneScreen", "dexDesktop":
+            let item = NSMenuItem()
+            item.tag = ScreenMode.allCases.firstIndex(of: action == "phoneScreen" ? .phone : .desktop) ?? 0
+            app.selectScreenMode(item)
         case let rate where rate.hasPrefix("wifiBitRate"):
             if let mbps = Int(rate.dropFirst("wifiBitRate".count)) {
                 let item = NSMenuItem()

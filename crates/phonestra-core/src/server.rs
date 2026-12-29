@@ -46,12 +46,28 @@ pub enum TunnelMode {
 /// First local port tried (`app/meson.build:213-214`: 27183–27199).
 pub const PORT_RANGE: std::ops::RangeInclusive<u16> = 27183..=27199;
 
+/// The display id of the phone's own screen (`Display.DEFAULT_DISPLAY`; the server's default,
+/// `S/Options.java:43`).
+pub const PHONE_DISPLAY_ID: u32 = 0;
+
+/// Which screen the server streams (D-027).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenTarget {
+    /// A new virtual display at this preset, with DeX on it (D-013): `new_display`,
+    /// `flex_display` (PROTOCOL.md §2.3).
+    NewDisplay(Preset),
+    /// The phone's own screen, display 0: scrcpy's default mirroring (`ScreenCapture`,
+    /// `S/Server.java:144-149`). Works on any Android phone, no DeX. `max_size` caps the longer
+    /// side in pixels (0: the phone's own size).
+    Phone { max_size: u32 },
+}
+
 /// Parameters that become `key=value` server arguments (PROTOCOL.md §2.3).
 #[derive(Debug, Clone)]
 pub struct ServerParams {
     /// Random 31-bit id; the socket name is `scrcpy_%08x` (PROTOCOL.md §3.1).
     pub scid: u32,
-    pub preset: Preset,
+    pub screen: ScreenTarget,
     pub codec: VideoCodec,
     pub bit_rate: u32,
     pub max_fps: Option<f32>,
@@ -70,9 +86,10 @@ impl ServerParams {
     /// The full argument vector after `adb`:
     /// `-s <serial> shell CLASSPATH=<DEVICE_SERVER_PATH> app_process / com.genymobile.scrcpy.Server 5.0.1 k=v …`.
     /// Always sets: `scid`, `log_level=info`, `video_codec`, `video_bit_rate`, `audio` (with
-    /// `audio_codec`, `audio_source` and `audio_bit_rate` when on), `control=true`, `new_display`,
-    /// `keep_active`, `clipboard_autosync`; and `max_fps`,
-    /// `tunnel_forward=true`, `vd_destroy_content=false` only when they differ from the default.
+    /// `audio_codec`, `audio_source` and `audio_bit_rate` when on), `control=true`,
+    /// `keep_active`, `clipboard_autosync`; for a new display `new_display` and `flex_display`
+    /// (and `vd_destroy_content=false` when asked), for the phone's screen `display_id=0` (and
+    /// `max_size` when capped); and `max_fps`, `tunnel_forward=true` when asked.
     pub fn adb_args(&self, serial: &str) -> Vec<String> {
         // C/server.c:218-253: adb -s SERIAL shell CLASSPATH=… app_process / CLASS VERSION
         let mut args: Vec<String> = vec![
@@ -108,13 +125,25 @@ impl ServerParams {
         if self.tunnel_forward {
             args.push("tunnel_forward=true".into()); // :414-415, default false
         }
-        args.push(format!("new_display={}", self.preset.server_arg())); // :524-525, format :642-670
-        // Flex display: the only way to really resize the virtual display later (RESIZE_DISPLAY,
-        // S/video/NewDisplayCapture.java:329-342, :356-373). `wm size` only overrides the logical
-        // size and the stream then shows a cropped, offset picture (PROTOCOL.md §7).
-        args.push("flex_display=true".into()); // :533-534
+        match self.screen {
+            ScreenTarget::NewDisplay(preset) => {
+                args.push(format!("new_display={}", preset.server_arg())); // :524-525, format :642-670
+                // Flex display: the only way to really resize the virtual display later
+                // (RESIZE_DISPLAY, S/video/NewDisplayCapture.java:329-342, :356-373). `wm size`
+                // only overrides the logical size and the stream then shows a cropped, offset
+                // picture (PROTOCOL.md §7).
+                args.push("flex_display=true".into()); // :533-534
+            }
+            ScreenTarget::Phone { max_size } => {
+                // Without new_display the server mirrors display_id (S/Server.java:144-149).
+                args.push(format!("display_id={PHONE_DISPLAY_ID}")); // :425-426, default 0 (:43)
+                if max_size > 0 {
+                    args.push(format!("max_size={max_size}")); // :392-393, default 0 = native
+                }
+            }
+        }
         args.push(format!("keep_active={}", self.keep_active)); // :544-545
-        if !self.vd_destroy_content {
+        if !self.vd_destroy_content && matches!(self.screen, ScreenTarget::NewDisplay(_)) {
             args.push("vd_destroy_content=false".into()); // :527, default true (:68)
         }
         args.push(format!("clipboard_autosync={}", self.clipboard_autosync)); // :459, default true (:62)
@@ -147,7 +176,8 @@ pub struct Connection {
     pub control: TcpStream,
     /// From the device meta (PROTOCOL.md §3.4), e.g. "SM-S928B".
     pub device_name: String,
-    /// From the `New display: … (id=N)` log line (PROTOCOL.md §2.4).
+    /// From the `New display: … (id=N)` log line (PROTOCOL.md §2.4); [`PHONE_DISPLAY_ID`] when
+    /// streaming the phone's own screen.
     pub display_id: u32,
     /// The `adb shell` process running the server (stdout/stderr are being read by a thread that
     /// keeps the last lines for error messages).
@@ -347,7 +377,12 @@ pub fn launch(adb: &Adb, resources: &Resources, serial: &str, params: &ServerPar
     params.tunnel_forward = tunnel == TunnelMode::Forward;
     let args = params.adb_args(serial);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    crate::info!("starting scrcpy-server {SERVER_VERSION} on {serial} ({} tunnel, {})", if params.tunnel_forward { "forward" } else { "reverse" }, params.preset);
+    let screen = match params.screen {
+        ScreenTarget::NewDisplay(preset) => preset.to_string(),
+        ScreenTarget::Phone { max_size: 0 } => "the phone's screen".to_string(),
+        ScreenTarget::Phone { max_size } => format!("the phone's screen, at most {max_size} px"),
+    };
+    crate::info!("starting scrcpy-server {SERVER_VERSION} on {serial} ({} tunnel, {screen})", if params.tunnel_forward { "forward" } else { "reverse" });
     let mut child = adb.spawn(&arg_refs)?;
     let (display_tx, display_rx) = mpsc::channel();
     let output = ServerOutput::start(&mut child, display_tx);
@@ -409,7 +444,11 @@ pub fn launch(adb: &Adb, resources: &Resources, serial: &str, params: &ServerPar
     let end = meta.iter().position(|&b| b == 0).unwrap_or(meta.len());
     let device_name = String::from_utf8_lossy(&meta[..end]).into_owned();
 
-    let display_id = wait_display_id(&display_rx, &mut undo, &exited)?;
+    // A new display logs its id (PROTOCOL.md §2.4); the phone's own screen is display 0.
+    let display_id = match params.screen {
+        ScreenTarget::NewDisplay(_) => wait_display_id(&display_rx, &mut undo, &exited)?,
+        ScreenTarget::Phone { .. } => PHONE_DISPLAY_ID,
+    };
     crate::info!("connected to {device_name}: display {display_id}, {:?} tunnel", tunnel);
 
     let process = undo.child.take().expect("child is running");
@@ -556,7 +595,7 @@ mod tests {
     fn params() -> ServerParams {
         ServerParams {
             scid: 0x1234abcd,
-            preset: Preset::DEFAULT,
+            screen: ScreenTarget::NewDisplay(Preset::DEFAULT),
             codec: VideoCodec::H265,
             bit_rate: 8_000_000,
             max_fps: None,
@@ -599,7 +638,7 @@ mod tests {
     fn adb_args_non_defaults() {
         let p = ServerParams {
             scid: 0x5,
-            preset: Preset { width: 1280, height: 720, dpi: 160 },
+            screen: ScreenTarget::NewDisplay(Preset { width: 1280, height: 720, dpi: 160 }),
             codec: VideoCodec::H264,
             bit_rate: 4_000_000,
             max_fps: Some(60.0),
@@ -634,6 +673,32 @@ mod tests {
         let at = args.iter().position(|a| a == "audio=true").expect("audio on");
         assert_eq!(args[at..at + 4], ["audio=true", "audio_codec=opus", "audio_source=output", "audio_bit_rate=128000"]);
         assert!(!args.iter().any(|a| a == "audio=false"));
+    }
+
+    /// D-027: the phone's own screen. No new display (so no flex_display, and
+    /// vd_destroy_content, which only concerns a new display, is never written).
+    #[test]
+    fn adb_args_phone_screen() {
+        let p = ServerParams { screen: ScreenTarget::Phone { max_size: 0 }, vd_destroy_content: false, ..params() };
+        let args = p.adb_args("R5CX00TEST01");
+        assert_eq!(
+            args[8..],
+            [
+                "scid=1234abcd",
+                "log_level=info",
+                "video_codec=h265",
+                "video_bit_rate=8000000",
+                "audio=false",
+                "control=true",
+                "display_id=0",
+                "keep_active=true",
+                "clipboard_autosync=false",
+            ]
+        );
+        let capped = ServerParams { screen: ScreenTarget::Phone { max_size: 1920 }, ..params() }.adb_args("x");
+        let at = capped.iter().position(|a| a == "display_id=0").unwrap();
+        assert_eq!(capped[at + 1], "max_size=1920");
+        assert!(!capped.iter().any(|a| a.starts_with("new_display") || a.starts_with("flex_display")));
     }
 
     #[test]

@@ -5,7 +5,8 @@
 //! phonestra-cli [-v] devices               # one line per phone: id, model, endpoints
 //! phonestra-cli [-v] stream [options]      # start a session, write the video, print stats
 //!     --device <id|serial>                 # default: the only phone attached
-//!     --preset <w>x<h>/<dpi>               # default 1920x1200/200
+//!     --preset <w>x<h>/<dpi>               # default 1920x1200/200 (the DeX desktop)
+//!     --phone-screen [--max-size <px>]     # D-027: the phone's own screen instead of DeX
 //!     --codec h265|h264                    # default h265
 //!     --bit-rate <bps>                     # default 8000000
 //!     --max-fps <n>                        # default: no cap
@@ -99,7 +100,7 @@ use phonestra_core::video::{NalFormat, VideoCodec, nal_type};
 use phonestra_core::wifi::{self, MdnsKind};
 use phonestra_core::{Error, Result};
 
-const USAGE: &str = "usage: phonestra-cli [-v] <info|devices|watch|stream|repair|mdns|pair|pair-qr|wifi-status|tcpip-on|tcpip-off> [options]
+const USAGE: &str = "usage: phonestra-cli [-v] <info|devices|watch|stream|repair|mdns|phones|pair|pair-qr|wifi-status|tcpip-on|tcpip-off|probe|connect-address|wifi-over-cable|addresses|find-phone> [options]
   watch options:  --seconds <n> (default: until interrupted)
   pair:           --code <6 digits> [--address <ip:port>]    pair-qr: [--timeout <s>]
   wifi-status, tcpip-off: [--device <ro.serialno>]          tcpip-on: [--device <usb serial>]
@@ -676,6 +677,8 @@ impl StreamArgs {
             match flag.as_str() {
                 "--device" => a.device = Some(value()?),
                 "--preset" => a.options.preset = Preset::parse(&value()?)?,
+                "--phone-screen" => a.options.screen = session::ScreenMode::Phone,
+                "--max-size" => a.options.phone_max_size = number(flag, &value()?)?,
                 "--codec" => {
                     a.options.codec = match value()?.as_str() {
                         "h265" | "hevc" => VideoCodec::H265,

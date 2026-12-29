@@ -201,3 +201,16 @@ final class WifiPhoneTests: XCTestCase {
         XCTAssertEqual(list.update([], now: t0 + 22), [])
     }
 }
+
+/// D-027: the DeX desktop or the phone's own screen.
+final class ScreenModeTests: XCTestCase {
+    func testDeXStaysTheDefaultAndStoredNamesAreStable() {
+        XCTAssertEqual(ConnectOptions().screen, .desktop)
+        XCTAssertEqual(ScreenMode.allCases, [.desktop, .phone], "menu order, and the menu tags")
+        XCTAssertEqual(ScreenMode.desktop.rawValue, "desktop")
+        XCTAssertEqual(ScreenMode.phone.rawValue, "phone", "stored in defaults as screenMode")
+        XCTAssertEqual(ScreenMode(rawValue: "tablet"), nil)
+        XCTAssertEqual(ScreenMode.phone.menuTitle, "Show Phone Screen")
+        XCTAssertEqual(ScreenMode.desktop.menuTitle, "Show DeX Desktop")
+    }
+}

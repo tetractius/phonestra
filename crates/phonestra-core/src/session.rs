@@ -1,4 +1,5 @@
-//! A session: one phone showing its desktop on one virtual display. This is the API the apps use.
+//! A session: one phone showing its desktop on one virtual display, or (D-027,
+//! [`ScreenMode::Phone`]) its own screen. This is the API the apps use.
 //!
 //! Start sequence (PROTOCOL.md §7, FINDINGS §2 and §5):
 //! 1. repair settings left over by a crashed earlier session ([`repair_settings`]);
@@ -40,6 +41,11 @@
 //!   server frozen). Both end as [`EndReason::Disconnected`]. After such an end, `stop` uses short
 //!   time limits and, if the session's endpoint is gone, another endpoint of the same phone (USB)
 //!   to restore the settings.
+//!
+//! D-027, [`ScreenMode::Phone`]: the server mirrors the phone's own screen (display 0) instead of
+//! creating a display. Step 3 is skipped (no DeX), the startup gate and window restore don't
+//! apply, presets and the window list are refused, and stop never closes windows: they are the
+//! phone's own apps.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, Write};
@@ -59,7 +65,7 @@ use crate::input::{KEYBOARD_NAME, KEYBOARD_UHID_ID, KeyEvent, Keyboard, Keyboard
 use crate::jitter::Pacer;
 use crate::preset::Preset;
 use crate::resources::Resources;
-use crate::server::{LogTail, ServerParams, TunnelMode};
+use crate::server::{LogTail, ScreenTarget, ServerParams, TunnelMode};
 use crate::tasks::{RestoreReport, WindowTask};
 use crate::video::{Demuxer, NalFormat, VideoCodec, VideoConfig, VideoEvent, VideoFrame};
 use crate::{Error, Result};
@@ -154,9 +160,35 @@ impl TransportProfile {
     }
 }
 
+/// What a session shows (D-027).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScreenMode {
+    /// A DeX desktop on a new display at [`SessionOptions::preset`] (D-013; Samsung phones).
+    #[default]
+    Desktop,
+    /// The phone's own screen, as on the phone, at the phone's resolution
+    /// ([`SessionOptions::phone_max_size`] caps it). Any Android phone. Rotates with the phone.
+    Phone,
+}
+
+impl ScreenMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ScreenMode::Desktop => "DeX desktop",
+            ScreenMode::Phone => "phone screen",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SessionOptions {
+    /// D-027: the DeX desktop (default) or the phone's own screen.
+    pub screen: ScreenMode,
+    /// The DeX desktop's size and density. Unused for [`ScreenMode::Phone`].
     pub preset: Preset,
+    /// [`ScreenMode::Phone`]: the longer side's cap in pixels (server `max_size`); 0 = the phone's
+    /// own resolution. Default 0.
+    pub phone_max_size: u32,
     /// Default H.265 (hardware encoder on the phone, FINDINGS §3).
     pub codec: VideoCodec,
     /// Bits per second. Default 8 000 000 (scrcpy's default, `S/Options.java:36`).
@@ -241,7 +273,7 @@ impl SessionOptions {
             self.bit_rate = self.wifi_bit_rate.unwrap_or(profile.bit_rate);
             self.jitter_buffer_ms = self.wifi_jitter_buffer_ms.unwrap_or(profile.jitter_buffer_ms);
             let capped = profile.cap(self.preset);
-            if capped != self.preset {
+            if capped != self.preset && self.screen == ScreenMode::Desktop {
                 crate::info!("preset {} is too large for Wi-Fi; using {capped}", self.preset);
                 self.preset = capped;
             }
@@ -254,7 +286,9 @@ impl SessionOptions {
 impl Default for SessionOptions {
     fn default() -> Self {
         SessionOptions {
+            screen: ScreenMode::Desktop,
             preset: Preset::DEFAULT,
+            phone_max_size: 0,
             codec: VideoCodec::H265,
             bit_rate: 8_000_000,
             max_fps: None,
@@ -454,6 +488,9 @@ struct Inner {
     first_frame: AtomicBool,
     /// Startup-mirror gate: GATE_OPEN, GATE_WAITING or GATE_RESET_SENT.
     gate: AtomicU8,
+    /// D-027: the DeX desktop (our own display) or the phone's own screen (display 0, whose
+    /// windows are the phone's own apps: never closed, moved or tracked).
+    screen: ScreenMode,
     /// App labels and icons by package, kept for the session (APP_INFO answers).
     apps: Mutex<HashMap<String, AppInfo>>,
     // ---- Phase 4b (D-023) ----
@@ -554,7 +591,8 @@ impl Session {
 
         // 3. Desktop mode: mirror_built_in_display=0, journalled first (D-013, PROTOCOL.md §7).
         let mut changed = Vec::new();
-        if options.desktop_mode {
+        let desktop = options.screen == ScreenMode::Desktop;
+        if options.desktop_mode && desktop {
             let previous = adb.settings_get(&serial, MIRROR_NAMESPACE, MIRROR_KEY)?;
             if previous.as_deref() != Some("0") {
                 let entry = JournalEntry {
@@ -597,7 +635,9 @@ impl Session {
         let crate::server::Connection { scid, video, audio, control, device_name, display_id, process, tunnel, .. } = conn;
         // Step 7's plan: the helper runs for the image clipboard (with the companion APK) and/or
         // for app info (without it).
-        let helper_plan: Option<(PathBuf, Option<PathBuf>)> = if options.image_clipboard || options.app_info {
+        // App info feeds the window switcher, which is for DeX windows (D-027).
+        let app_info = options.app_info && desktop;
+        let helper_plan: Option<(PathBuf, Option<PathBuf>)> = if options.image_clipboard || app_info {
             let apk = match (options.image_clipboard, &resources.apk) {
                 (true, Some(apk)) => Some(apk.clone()),
                 (true, None) => {
@@ -607,7 +647,7 @@ impl Session {
                 (false, _) => None,
             };
             match &resources.helper {
-                Some(jar) if apk.is_some() || options.app_info => Some((jar.clone(), apk)),
+                Some(jar) if apk.is_some() || app_info => Some((jar.clone(), apk)),
                 Some(_) => None,
                 None => {
                     crate::warn!("image clipboard and app icons unavailable: the phone helper jar was not found");
@@ -618,7 +658,7 @@ impl Session {
             None
         };
         let image_clipboard = helper_plan.as_ref().is_some_and(|(_, apk)| apk.is_some());
-        crate::info!("session on {device_id} ({serial}): {device_name}, display {display_id}, {:?}", demuxer.codec());
+        crate::info!("session on {device_id} ({serial}): {device_name}, {} (display {display_id}), {:?}", options.screen.as_str(), demuxer.codec());
 
         let inner = Arc::new(Inner {
             adb: adb.clone(),
@@ -661,7 +701,8 @@ impl Session {
             screen_off: AtomicBool::new(options.screen_off),
             power_off_sent: AtomicBool::new(false),
             first_frame: AtomicBool::new(false),
-            gate: AtomicU8::new(if options.hide_startup_mirror && options.desktop_mode { GATE_WAITING } else { GATE_OPEN }),
+            gate: AtomicU8::new(if options.hide_startup_mirror && options.desktop_mode && desktop { GATE_WAITING } else { GATE_OPEN }),
+            screen: options.screen,
             apps: Mutex::new(HashMap::new()),
             transport: endpoint.transport,
             preset: Mutex::new(options.preset),
@@ -734,7 +775,9 @@ impl Session {
                 crate::warn!("window tracking and the liveness check are off: {e}");
             }
         }
-        if !options.restore_tasks.is_empty() {
+        if !options.restore_tasks.is_empty() && !desktop {
+            crate::info!("{} window(s) of an earlier DeX session stay on the phone (this session shows the phone's screen)", options.restore_tasks.len());
+        } else if !options.restore_tasks.is_empty() {
             let inner = session.inner.clone();
             let ids = options.restore_tasks.clone();
             if let Err(e) = thread::Builder::new().name("phonestra-restore".into()).spawn(move || {
@@ -761,6 +804,11 @@ impl Session {
 
     pub fn display_id(&self) -> u32 {
         self.inner.display_id
+    }
+
+    /// D-027: the DeX desktop or the phone's own screen.
+    pub fn screen_mode(&self) -> ScreenMode {
+        self.inner.screen
     }
 
     /// The tunnel actually used (`Auto` resolves to `Reverse` or `Forward`).
@@ -821,6 +869,7 @@ impl Session {
     /// restore, 3 windows moved, done after 2.3 s with the earlier 1.5 s wait).
     pub fn restore_windows(&self, task_ids: &[i32]) -> Result<RestoreReport> {
         self.check_running()?;
+        self.check_desktop("bringing windows back")?;
         let report = self.inner.restore_windows(task_ids);
         *lock(&self.inner.restore_report) = Some(report.clone());
         Ok(report)
@@ -834,6 +883,7 @@ impl Session {
     /// picture (PROTOCOL.md §7). Blocks for one adb command.
     pub fn set_preset(&self, preset: Preset) -> Result<()> {
         preset.validate()?;
+        self.check_desktop("presets")?;
         let inner = &self.inner;
         let capped = TransportProfile::for_transport(inner.transport).cap(preset);
         if capped != preset {
@@ -982,6 +1032,7 @@ impl Session {
     /// aren't kept, so a later call fills them in.
     pub fn windows(&self) -> Result<Vec<WindowInfo>> {
         self.check_running()?;
+        self.check_desktop("the window list")?;
         let inner = &self.inner;
         let raw = inner.list_windows()?;
         let missing: Vec<String> = {
@@ -1026,6 +1077,7 @@ impl Session {
     /// activity. `am stack move-task` doesn't reorder DeX windows (measured, FINDINGS §12).
     pub fn activate_window(&self, window: &WindowInfo) -> Result<()> {
         self.check_running()?;
+        self.check_desktop("the window list")?;
         let result = self.inner.activate(&window.package, &window.component);
         self.inner.poke_tracker();
         result
@@ -1282,6 +1334,14 @@ impl Session {
     }
 
     /// Input messages: written in one go, not logged (they carry what the user types).
+    /// D-027: DeX-only features on a phone-screen session.
+    fn check_desktop(&self, what: &str) -> Result<()> {
+        match self.inner.screen {
+            ScreenMode::Desktop => Ok(()),
+            ScreenMode::Phone => Err(Error::InvalidArgument(format!("{what}: only on the DeX desktop, not on the phone's screen"))),
+        }
+    }
+
     fn write_control(&self, messages: &[ControlMessage]) -> Result<()> {
         if messages.is_empty() {
             return Ok(());
@@ -1353,30 +1413,31 @@ impl Session {
             }
         }
         let mut kept_window_tasks = Vec::new();
-        if !inner.ended.load(Ordering::SeqCst) {
-            match mode {
-                // Close the display's apps while it still exists. Otherwise a task that existed
-                // before the session (Android reuses e.g. the Settings task and moves it onto our
-                // display) survives the display's removal inside a DeX "Desk", and the window
-                // manager keeps an empty display object until the phone reboots (FINDINGS §9).
-                StopMode::CloseWindows => match remove_display_tasks(&inner.adb, &inner.serial, inner.display_id) {
-                    Ok(0) => {}
-                    Ok(n) => crate::debug!("removed {n} root task(s) from display {}", inner.display_id),
-                    Err(e) => crate::warn!("could not close the display's apps before stopping: {e}"),
-                },
-                // A fresh list: the windows the next session should get back.
-                StopMode::KeepWindows => {
-                    match inner.adb.shell_timeout(&inner.serial, "cmd activity stack list", CLEANUP_TIMEOUT) {
-                        Ok(out) => inner.set_window_tasks(crate::tasks::window_tasks(&out.stdout, inner.display_id)),
-                        Err(e) => crate::warn!("could not refresh the window list before stopping (using the last one): {e}"),
-                    }
-                    kept_window_tasks = lock(&inner.window_tasks).iter().map(|t| t.task_id).collect();
+        match stop_windows(inner.screen, inner.ended.load(Ordering::SeqCst), mode) {
+            // The phone's own screen (D-027): its windows are the phone's apps.
+            StopWindows::LeaveAlone => {}
+            // Close the display's apps while it still exists. Otherwise a task that existed
+            // before the session (Android reuses e.g. the Settings task and moves it onto our
+            // display) survives the display's removal inside a DeX "Desk", and the window
+            // manager keeps an empty display object until the phone reboots (FINDINGS §9).
+            StopWindows::Close => match remove_display_tasks(&inner.adb, &inner.serial, inner.display_id) {
+                Ok(0) => {}
+                Ok(n) => crate::debug!("removed {n} root task(s) from display {}", inner.display_id),
+                Err(e) => crate::warn!("could not close the display's apps before stopping: {e}"),
+            },
+            // A fresh list: the windows the next session should get back.
+            StopWindows::KeepFresh => {
+                match inner.adb.shell_timeout(&inner.serial, "cmd activity stack list", CLEANUP_TIMEOUT) {
+                    Ok(out) => inner.set_window_tasks(crate::tasks::window_tasks(&out.stdout, inner.display_id)),
+                    Err(e) => crate::warn!("could not refresh the window list before stopping (using the last one): {e}"),
                 }
+                kept_window_tasks = lock(&inner.window_tasks).iter().map(|t| t.task_id).collect();
             }
-        } else if mode == StopMode::KeepWindows {
             // The connection is gone (Wi-Fi drop): nothing closed the windows, so the last list
             // seen is the one to restore.
-            kept_window_tasks = lock(&inner.window_tasks).iter().map(|t| t.task_id).collect();
+            StopWindows::KeepLastSeen => kept_window_tasks = lock(&inner.window_tasks).iter().map(|t| t.task_id).collect(),
+            // Gone, and nothing to keep: the server's end closes them (vd_destroy_content).
+            StopWindows::Nothing => {}
         }
         // The phone helper: let its setup finish (it gives up between steps once `stopping` is
         // set), then close its socket along with the server's; it exits when it closes.
@@ -1434,7 +1495,10 @@ impl Session {
                 serial = other;
             }
         }
-        let display_removed = display_removed(&inner.adb, &serial, server_gone + DISPLAY_GONE_WAIT, timeout);
+        let display_removed = match inner.screen {
+            ScreenMode::Desktop => display_removed(&inner.adb, &serial, server_gone + DISPLAY_GONE_WAIT, timeout),
+            ScreenMode::Phone => None, // no display of ours
+        };
         let report = StopReport { server_exited_cleanly, display_removed, settings_restored, helper_exited_cleanly, kept_window_tasks };
         crate::info!("session stopped: {report:?}");
         *slot = Some(report.clone());
@@ -1446,7 +1510,10 @@ impl Session {
 fn connect(adb: &Adb, resources: &Resources, serial: &str, options: &SessionOptions, codec: VideoCodec) -> Result<(crate::server::Connection, Demuxer<BufReader<TcpStream>>)> {
     let params = ServerParams {
         scid: crate::server::random_scid(),
-        preset: options.preset,
+        screen: match options.screen {
+            ScreenMode::Desktop => ScreenTarget::NewDisplay(options.preset),
+            ScreenMode::Phone => ScreenTarget::Phone { max_size: options.phone_max_size },
+        },
         codec,
         bit_rate: options.bit_rate,
         max_fps: options.max_fps,
@@ -2015,7 +2082,7 @@ fn tracker_thread(inner: Arc<Inner>) {
                     crate::info!("the phone answers again (after {failures} failed probe(s))");
                 }
                 failures = 0;
-                if !inner.stopping.load(Ordering::SeqCst) {
+                if !inner.stopping.load(Ordering::SeqCst) && inner.screen == ScreenMode::Desktop {
                     inner.set_window_tasks(crate::tasks::window_tasks(&out.stdout, inner.display_id));
                 }
                 next = Instant::now() + TRACK_INTERVAL;
@@ -2515,6 +2582,32 @@ mod tests {
     }
 }
 
+/// What [`Session::stop_with`] does with the display's windows (unit-tested: on the phone's own
+/// screen it must never close anything, D-027).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StopWindows {
+    /// The phone's own screen: its windows are the phone's apps.
+    LeaveAlone,
+    /// `am stack remove` the display's apps (a normal stop).
+    Close,
+    /// List them now and keep them for the next session.
+    KeepFresh,
+    /// The connection is gone: keep the last list seen.
+    KeepLastSeen,
+    /// The connection is gone and nothing is kept.
+    Nothing,
+}
+
+pub(crate) fn stop_windows(screen: ScreenMode, ended: bool, mode: StopMode) -> StopWindows {
+    match (screen, ended, mode) {
+        (ScreenMode::Phone, ..) => StopWindows::LeaveAlone,
+        (ScreenMode::Desktop, false, StopMode::CloseWindows) => StopWindows::Close,
+        (ScreenMode::Desktop, false, StopMode::KeepWindows) => StopWindows::KeepFresh,
+        (ScreenMode::Desktop, true, StopMode::KeepWindows) => StopWindows::KeepLastSeen,
+        (ScreenMode::Desktop, true, StopMode::CloseWindows) => StopWindows::Nothing,
+    }
+}
+
 /// `am stack remove` every non-home root task on `display_id` (one `am stack list`, one batched
 /// remove). Returns how many were removed.
 fn remove_display_tasks(adb: &Adb, serial: &str, display_id: u32) -> Result<usize> {
@@ -2567,6 +2660,23 @@ RootTask id=931 bounds=[0,0][1920,1200] displayId=310 userId=0\n configuration={
         assert_eq!(root_tasks_on_display(list, 31), vec![920, 921]);
         assert_eq!(root_tasks_on_display(list, 0), vec![802]);
         assert!(root_tasks_on_display(list, 5).is_empty());
+    }
+
+    /// D-027: on the phone's own screen (display 0, where the list above has the phone's app
+    /// 802) a stop never closes, lists or keeps windows, however it ends.
+    #[test]
+    fn stop_leaves_the_phones_own_windows_alone() {
+        use super::{ScreenMode, StopMode, StopWindows, stop_windows};
+        for ended in [false, true] {
+            for mode in [StopMode::CloseWindows, StopMode::KeepWindows] {
+                assert_eq!(stop_windows(ScreenMode::Phone, ended, mode), StopWindows::LeaveAlone, "ended {ended}, {mode:?}");
+            }
+        }
+        assert_eq!(stop_windows(ScreenMode::Desktop, false, StopMode::CloseWindows), StopWindows::Close);
+        assert_eq!(stop_windows(ScreenMode::Desktop, false, StopMode::KeepWindows), StopWindows::KeepFresh);
+        assert_eq!(stop_windows(ScreenMode::Desktop, true, StopMode::KeepWindows), StopWindows::KeepLastSeen);
+        assert_eq!(stop_windows(ScreenMode::Desktop, true, StopMode::CloseWindows), StopWindows::Nothing);
+        assert_eq!(ScreenMode::default(), ScreenMode::Desktop, "DeX stays the default");
     }
 }
 

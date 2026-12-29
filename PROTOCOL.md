@@ -75,13 +75,31 @@ adb -s <serial> shell CLASSPATH=/data/local/tmp/phonestra/scrcpy-server.jar \
 | `audio_source` | `output` (written explicitly) | `output` | `:34`, `:382-387`; `S/audio/AudioSource.java:8` |
 | `audio_bit_rate` | `128000` (written explicitly) | `128000` | `:37`, `:405-406` |
 | `control` | `true` (needed for keep-active) | `true` | `:42`, `:422` |
-| `new_display` | `<w>x<h>/<dpi>` | none (mirror display 0) | `:524-525`, format `:642-670` |
+| `new_display` | `<w>x<h>/<dpi>` (DeX desktop); absent for the phone's screen (D-027, below) | none (mirror display 0) | `:524-525`, format `:642-670` |
+| `display_id` | `0`, only for the phone's screen (D-027) | `0` | `:43`, `:425-426`; used without `new_display`, `S/Server.java:144-149` |
+| `max_size` | only for the phone's screen, when capped (the app doesn't cap) | `0` (native) | `:29`, `:392-393` |
 | `keep_active` | `true` | `false` | `:544-545`; effect `S/control/Controller.java:78`, `:251-257` |
 | `clipboard_autosync` | `false` in Phase 1 (Phase 2 owns clipboard) | `true` | `:62`, `:459` |
 | `tunnel_forward` | `true` only for the forward tunnel (§3) | `false` | `:414-415` |
 | `flex_display` | `true`: the only way to really resize the display later (§7) | `false` | `:70`, `:533-534`; effect `S/video/NewDisplayCapture.java:99-115`, `:329-342`, `:356-373` |
 | `vd_destroy_content` | `false` since Phase 4b, so a lost display keeps its windows (§7); a normal stop still closes them | `true` | `:68`, `:527`; effect `S/video/NewDisplayCapture.java:218-219` |
 | `cleanup` | leave default `true` | `true` | `:64`, `:465` |
+
+**The phone's own screen (D-027).** Without `new_display`, the server mirrors `display_id`
+(`ScreenCapture`, `S/Server.java:144-149`) instead of creating a display: the phone's own screen
+at its own resolution, on any Android phone. Then `flex_display` and `vd_destroy_content` aren't
+sent (they concern a new display), no `New display` line is logged (§2.4, the id is 0), and:
+- **Rotation** resets the capture (`S/video/ScreenCapture.java:68`): a new config with the swapped
+  size follows (measured on the emulator: 1080x2400 → 2400x1080 → 1080x2400).
+- **Screen off** stays off after a power key sent from the computer: the server re-applies it
+  when mirroring a real display (`keepDisplayPowerOff`, `S/control/Controller.java:444-446`,
+  `:680-683`, `:863`). A press of the phone's own button isn't caught.
+- **The keyboard** (UHID) belongs to the main display: no display unique id is passed for 0
+  (`S/control/Controller.java:182-209`).
+- **Encoder limits**: if the encoder fails before the first frame, the server applies the
+  encoder's size limits (`S/video/SurfaceEncoder.java:206-213`) or downsizes. The emulator's
+  H.265 encoder took 1080x2400 down to 230x512; H.264 kept the full size (FINDINGS §19). So the
+  app uses H.264 for the phone's screen.
 
 With `flex_display=true` the `new_display` size and dpi are still the initial ones
 (`S/video/NewDisplayCapture.java:94-115`). They are only constrained by `max_size`, not aligned

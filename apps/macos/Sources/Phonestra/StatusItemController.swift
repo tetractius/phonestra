@@ -45,6 +45,9 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         add(menu, "Phones on Wi-Fi…", #selector(AppDelegate.showWifiPhones(_:)), target)
         add(menu, "Connect by Address…", #selector(AppDelegate.connectByAddress(_:)), target)
         menu.addItem(.separator())
+        for (index, mode) in ScreenMode.allCases.enumerated() {
+            add(menu, mode.menuTitle, #selector(AppDelegate.selectScreenMode(_:)), target).tag = index
+        }
         let presets = NSMenu(title: "Preset")
         for (index, preset) in Preset.builtin.enumerated() {
             add(presets, preset.menuTitle, #selector(AppDelegate.selectPreset(_:)), target).tag = index
