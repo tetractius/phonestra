@@ -800,6 +800,16 @@ the two ways offered, "ok create a new PR for Option A".
     `tar.exe` that ships with Windows 10 and later. Google builds Linux adb for x86-64 only;
     other Linux machines use the system's adb.
   - **MAC addresses** (D-026) are also read from Windows' `arp -a`.
+- **Step 5a, a test on your laptop** (asked: "let's do the testing on windows... tell me what I
+  need to install"): the `core-windows` job also builds a **Windows test zip** (CI artifact
+  `phonestra-cli-windows`). It holds `phonestra-cli.exe` (static C runtime, so no Visual C++
+  runtime needed), the server, the helper jar, the APK, the licences and the steps
+  (`docs/checklists/windows-cli.md`). Nothing to install:
+  - the CLI looks for the phone-side files next to itself first, and for adb also in the state
+    folder;
+  - a new `get-adb [--yes]` downloads the pinned Platform-Tools with curl (Windows 10 and later
+    ship `curl.exe`) and installs it like the Mac app's download button (D-024, every SHA-256
+    checked).
 - **Next steps**, each its own change:
   1. the `phonestra-gtk` shell: window, GStreamer video, keyboard and mouse, developed on the
      Mac first (new dependencies: gtk4-rs, gstreamer-rs; I'll list them when they come);
