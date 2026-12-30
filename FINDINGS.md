@@ -742,8 +742,11 @@ exited cleanly, display removed, settings restored.
   `a_cloned_socket_keeps_its_own_read_timeout_only_on_windows`, which checks the platform fact
   itself in the Windows CI job.
 
-Still to run there: the 20-second stream to its end with the fix, i.e. a normal stop on
-Windows.
+**Third run, with the fix** (same phone and command): the full 20 s, then a **normal stop in
+0.8 s** (server exited cleanly, display removed, settings restored). Session up in 1.9 s; 299
+frames; 1,020 Opus packets with no gap over 100 ms. The longest pause between frames was 1.8 s,
+so this run didn't reach the old 5 s trigger itself; the CI tests above cover that. A normal
+stop doesn't hang on Windows because the server closes its sockets when it exits.
 
 ## 21. DeX on Android 16: Galaxy S21 FE, One UI 8 (D-029, 2026-12-29)
 
