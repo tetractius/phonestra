@@ -22,6 +22,18 @@ pub enum Platform {
     MacOs,
     /// Linux evdev key codes (`KEY_*`), for the GTK app (Phase 5).
     Linux,
+    /// Windows keyboard scan codes (set 1), extended keys as `0xE0xx`, as
+    /// `MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX)` returns them ([`windows_scan_code`]). By physical
+    /// position, like the others (D-028).
+    Windows,
+}
+
+/// Windows: the scan code of the key that gives virtual-key code `vk` in the current keyboard
+/// layout, the positional code [`Platform::Windows`] expects. GTK reports virtual-key codes on
+/// Windows (`gdk/win32/gdkevents-win32.c:1750`), and those follow the layout (on AZERTY the key
+/// in Q's place is `VK_A`). `None` off Windows, and for keys without a scan code.
+pub fn windows_scan_code(vk: u32) -> Option<u16> {
+    crate::sys::scan_code_from_vk(vk)
 }
 
 /// Physical keyboard shape on the host (`KBGetLayoutType` on macOS). ISO keyboards have the
@@ -80,7 +92,8 @@ impl ModifierMap {
     pub fn default_for(platform: Platform) -> Self {
         match platform {
             Platform::MacOs => ModifierMap { command: PhoneModifier::Ctrl, control: PhoneModifier::Ctrl, option: PhoneModifier::Alt },
-            Platform::Linux => ModifierMap { command: PhoneModifier::Meta, control: PhoneModifier::Ctrl, option: PhoneModifier::Alt },
+            // The Windows key plays ⌘'s part on Linux and Windows.
+            Platform::Linux | Platform::Windows => ModifierMap { command: PhoneModifier::Meta, control: PhoneModifier::Ctrl, option: PhoneModifier::Alt },
         }
     }
 }
@@ -152,6 +165,7 @@ pub mod keymap {
         let usage = match platform {
             Platform::MacOs => mac_to_hid(shape, code),
             Platform::Linux => linux_to_hid(shape, code),
+            Platform::Windows => linux_to_hid(shape, windows_to_evdev(code)?),
         }?;
         (usage <= USAGE_MAX_KEY || is_modifier(usage)).then_some(usage)
     }
@@ -326,6 +340,43 @@ pub mod keymap {
             return Some(USAGE_FIRST_MODIFIER + i as u8);
         }
         LINUX_HID_TO_EVDEV.iter().position(|&c| c == code).map(|u| u as u8)
+    }
+
+    /// Windows scan codes (set 1) → Linux evdev codes. Linux numbered its keys after these scan
+    /// codes, so a plain (one-byte) scan code *is* the evdev code: A = 0x1E = `KEY_A` 30, F12 =
+    /// 0x58 = `KEY_F12` 88, the key left of Z = 0x56 = `KEY_102ND` 86. The extended (`0xE0xx`)
+    /// keys have their own evdev codes: the pairs below are Microsoft's scan codes ("Keyboard Scan
+    /// Code Specification", scan code set 1) with `input-event-codes.h`'s names. Pause sends
+    /// `E1 1D 45`; `MapVirtualKeyW` reports it as `0xE11D`.
+    const WINDOWS_EXTENDED_TO_EVDEV: [(u16, u16); 20] = [
+        (0xE01C, 96),  // keypad Enter: KEY_KPENTER
+        (0xE01D, 97),  // right Ctrl: KEY_RIGHTCTRL
+        (0xE035, 98),  // keypad /: KEY_KPSLASH
+        (0xE037, 99),  // Print Screen: KEY_SYSRQ
+        (0xE038, 100), // right Alt (AltGr): KEY_RIGHTALT
+        (0xE045, 69),  // Num Lock (reported extended): KEY_NUMLOCK
+        (0xE047, 102), // Home: KEY_HOME
+        (0xE048, 103), // Up: KEY_UP
+        (0xE049, 104), // Page Up: KEY_PAGEUP
+        (0xE04B, 105), // Left: KEY_LEFT
+        (0xE04D, 106), // Right: KEY_RIGHT
+        (0xE04F, 107), // End: KEY_END
+        (0xE050, 108), // Down: KEY_DOWN
+        (0xE051, 109), // Page Down: KEY_PAGEDOWN
+        (0xE052, 110), // Insert: KEY_INSERT
+        (0xE053, 111), // Delete: KEY_DELETE
+        (0xE05B, 125), // left Windows: KEY_LEFTMETA
+        (0xE05C, 126), // right Windows: KEY_RIGHTMETA
+        (0xE05D, 127), // Menu: KEY_COMPOSE
+        (0xE11D, 119), // Pause: KEY_PAUSE
+    ];
+
+    fn windows_to_evdev(code: u16) -> Option<u16> {
+        match code {
+            0 => None,
+            1..=0x7F => Some(code),
+            _ => WINDOWS_EXTENDED_TO_EVDEV.iter().find(|&&(sc, _)| sc == code).map(|&(_, evdev)| evdev),
+        }
     }
 
     // ---- phone-side layouts ----------------------------------------------------------------
@@ -1287,6 +1338,56 @@ mod tests {
         for (i, &code) in LINUX_MODIFIERS_TO_EVDEV.iter().enumerate() {
             assert_eq!(hid(Ansi, code), Some(0xE0 + i as u8));
         }
+    }
+
+    #[test]
+    fn windows_scan_codes() {
+        use KeyboardShape::*;
+        let hid = |shape, code| to_hid(Platform::Windows, shape, code);
+        // Plain scan codes: Esc 0x01, A 0x1E, Z 0x2C, ` 0x29, \ 0x2B, the key left of Z 0x56,
+        // Enter 0x1C, left Ctrl 0x1D, left Shift 0x2A, left Alt 0x38, Space 0x39, F1 0x3B,
+        // F12 0x58, keypad 7 0x47.
+        assert_eq!(hid(Ansi, 0x01), Some(0x29));
+        assert_eq!(hid(Ansi, 0x1E), Some(0x04));
+        assert_eq!(hid(Ansi, 0x2C), Some(0x1D));
+        assert_eq!(hid(Ansi, 0x29), Some(0x35));
+        assert_eq!(hid(Ansi, 0x2B), Some(0x31));
+        assert_eq!(hid(Iso, 0x2B), Some(0x32));
+        assert_eq!(hid(Ansi, 0x56), Some(0x64));
+        assert_eq!(hid(Ansi, 0x1C), Some(0x28));
+        assert_eq!(hid(Ansi, 0x1D), Some(0xE0));
+        assert_eq!(hid(Ansi, 0x2A), Some(0xE1));
+        assert_eq!(hid(Ansi, 0x38), Some(0xE2));
+        assert_eq!(hid(Ansi, 0x39), Some(0x2C));
+        assert_eq!(hid(Ansi, 0x3B), Some(0x3A));
+        assert_eq!(hid(Ansi, 0x58), Some(0x45));
+        assert_eq!(hid(Ansi, 0x47), Some(0x5F));
+        // Extended: arrows, the navigation block, right-hand modifiers, Windows and Menu keys.
+        assert_eq!(hid(Ansi, 0xE04B), Some(0x50));
+        assert_eq!(hid(Ansi, 0xE04D), Some(0x4F));
+        assert_eq!(hid(Ansi, 0xE048), Some(0x52));
+        assert_eq!(hid(Ansi, 0xE050), Some(0x51));
+        assert_eq!(hid(Ansi, 0xE053), Some(0x4C));
+        assert_eq!(hid(Ansi, 0xE047), Some(0x4A));
+        assert_eq!(hid(Ansi, 0xE01D), Some(0xE4));
+        assert_eq!(hid(Ansi, 0xE038), Some(0xE6));
+        assert_eq!(hid(Ansi, 0xE05B), Some(0xE3));
+        assert_eq!(hid(Ansi, 0xE05C), Some(0xE7));
+        assert_eq!(hid(Ansi, 0xE05D), Some(0x65));
+        assert_eq!(hid(Ansi, 0xE01C), Some(0x58));
+        assert_eq!(hid(Ansi, 0xE035), Some(0x54));
+        assert_eq!(hid(Ansi, 0xE11D), Some(0x48));
+        assert_eq!(hid(Ansi, 0), None);
+        assert_eq!(hid(Ansi, 0xE020), None, "an extended code we don't know (media keys)");
+        // The plain scan codes reach every descriptor usage the Linux table does.
+        for u in 0x04..=0x65u8 {
+            let code = LINUX_HID_TO_EVDEV[u as usize];
+            if (1..=0x7F).contains(&code) {
+                let shape = if u == 0x32 { Iso } else { Ansi };
+                assert_eq!(hid(shape, code), Some(u), "usage {u:#x} (scan code {code:#x})");
+            }
+        }
+        assert_eq!(ModifierMap::default_for(Platform::Windows), ModifierMap::default_for(Platform::Linux));
     }
 
     // ---- phone layouts ---------------------------------------------------------------------

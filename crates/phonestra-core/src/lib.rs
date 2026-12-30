@@ -50,6 +50,7 @@ pub mod wifi;
 
 mod helper;
 mod process;
+mod stoppable;
 mod sys;
 mod sha256;
 
