@@ -34,7 +34,7 @@ run() {
 
 echo "==> Linux: clippy + tests"
 run 'uname -m; rustc --version; rustup component add clippy >/dev/null 2>&1;
-     cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace'
+     cargo clippy --workspace --exclude phonestra-gtk --all-targets -- -D warnings && cargo test --workspace --exclude phonestra-gtk'
 
 [ "$DEVICE" = 1 ] || exit 0
 

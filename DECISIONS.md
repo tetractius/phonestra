@@ -810,9 +810,37 @@ the two ways offered, "ok create a new PR for Option A".
   - a new `get-adb [--yes]` downloads the pinned Platform-Tools with curl (Windows 10 and later
     ship `curl.exe`) and installs it like the Mac app's download button (D-024, every SHA-256
     checked).
+- **Step 1, the GTK app** (`crates/phonestra-gtk`, started 2026-12-30; asked: "ok merge and
+  start the real app then"):
+  - **Dependencies**, the approved GTK 4 and GStreamer bindings only: `gtk4` 0.11 (feature
+    `v4_12`, so GTK 4.12 or later), `gstreamer` and `gstreamer-app` 0.25, sharing one GLib
+    (0.22). The video widget, `gtk4paintablesink`, is a plugin of the system's GStreamer
+    (Homebrew's has it), so the `gst-plugin-gtk4` crate isn't needed. Windows packaging may still
+    bundle it (step 3).
+  - **What it does**:
+    - It finds the phone adb sees (`device::discover`, USB first) and starts a DeX session. When
+      the session ends it looks again.
+    - Closing the window stops the session, so the phone's settings come back. A session killed
+      instead is repaired at the next connection, from the journal.
+    - Video: `appsrc` with the core's Annex-B frames (each config packet put in front of the next
+      frame) → `decodebin` → `videoconvert` → `gtk4paintablesink` with `sync=false`. decodebin
+      picks VideoToolbox (`vtdec_hw`) on the Mac, D3D11 on Windows, VA-API or software on Linux.
+    - Keyboard: GDK's hardware keycode is the core's platform code (macOS virtual key codes on
+      macOS, evdev + 8 on Linux). ⌘ is GDK's Meta on macOS; Linux uses Super. Windows codes come
+      in step 3.
+    - Mouse: positions as fractions of the letterboxed picture, buttons 1–3, 8 and 9, and scroll
+      (wheel notches; 20 trackpad pixels per notch).
+  - **Workspace**: it is a member. The core, Windows and Mac CI jobs, the release build and
+    `scripts/test-linux.sh` pass `--exclude phonestra-gtk`, so they never need GTK. A `gtk-linux`
+    job builds and tests it against Ubuntu's GTK 4 and GStreamer. The Mac app doesn't use it.
+  - **State folder**: `resources::default_state_dir()`, moved from the CLI, so the CLI, this app
+    and (on macOS) the Mac app share one journal.
+  - **Development options**: `PHONESTRA_SNAPSHOT=<file.png>` saves the window's content 3 s
+    after the first picture; `PHONESTRA_CLOSE_AFTER=<seconds>` closes the window as the user
+    would; `PHONESTRA_DEBUG=1` turns on debug logging.
 - **Next steps**, each its own change:
-  1. the `phonestra-gtk` shell: window, GStreamer video, keyboard and mouse, developed on the
-     Mac first (new dependencies: gtk4-rs, gstreamer-rs; I'll list them when they come);
+  1. the `phonestra-gtk` shell (step 1 above): window, GStreamer video, keyboard and mouse,
+     developed on the Mac first;
   2. clipboard, sound, files, Wi-Fi windows, as on the Mac;
   3. Windows specifics: Windows-key and Alt+Tab capture (a low-level keyboard hook), a tray
      icon (GTK4 has none), packaging GTK and GStreamer with the app, the Samsung USB driver note,

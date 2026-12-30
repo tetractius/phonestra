@@ -23,7 +23,7 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.event.inputs.tag || github.ref }}
       - run: rustup update stable && rustup default stable
-      - run: cargo test --workspace
+      - run: cargo test --workspace --exclude phonestra-gtk
       - run: apps/macos/build-app.sh --release --zip
       - name: Check the version matches the tag
         run: |
