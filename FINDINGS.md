@@ -715,6 +715,20 @@ still to come (checklist 0.8).
   `repository2-3.xml`, and `source.properties` says `Pkg.Revision=37.0.3`. The Windows zip has
   `adb.exe` (8.7 MB) and the two DLLs it loads, `AdbWinApi.dll` and `AdbWinUsbApi.dll`.
 
+**First run on your Windows laptop** (2026-12-29, the test zip of
+`docs/checklists/windows-cli.md`, a Galaxy SM-S9110 over Wi-Fi):
+| What | Result |
+|---|---|
+| The zip's `phonestra-cli.exe` | Ran as is; it imports only Windows system DLLs (static C runtime) |
+| Server push | From the folder next to the exe (a `\\?\C:\…` path) to the phone's cache |
+| Session | `scrcpy-server` up and connected 2.2 s after the push, reverse tunnel over Wi-Fi; "session up in 3272 ms" |
+| Video | DeX desktop 1920x1200, H.265; first frame 4.0 s after the session start; up to 64 fps, 0 fps while the desktop was idle |
+| Sound | Opus, 48 kHz stereo, configured |
+| Ctrl+C at ~10 s | The tool ended. Leftover adb and `repair`: not yet reported |
+
+Still to run there: the 20-second stream to its end, i.e. a normal stop on Windows, where the
+shutdown finding above could make it wait.
+
 ## 21. DeX on Android 16: Galaxy S21 FE, One UI 8 (D-029, 2026-12-29)
 
 Phone: Galaxy S21 FE (SM-G990B2), Android 16 (SDK 36), One UI 8.0, build
