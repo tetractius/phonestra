@@ -10,6 +10,9 @@
 //! life); the core's own threads, whose events feed GStreamer directly and the window through a
 //! channel polled every 50 ms.
 
+// A packaged Windows app has no console window; it logs to a file (`phonestra-gtk.log`).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod input;
 mod video;
 
@@ -32,6 +35,7 @@ use phonestra_core::input::KeyboardConfig;
 use phonestra_core::log::{self, Level, LogSink};
 use phonestra_core::resources::{self, ResourceLocator, Resources};
 use phonestra_core::session::{self, EndReason, Session, SessionEvent, SessionListener, SessionOptions};
+use phonestra_core::video::VideoCodec;
 
 const APP_ID: &str = "io.filtri.phonestra.gtk";
 /// How often to look for a phone while none is ready.
@@ -97,22 +101,101 @@ impl SessionListener for Listener {
     }
 }
 
-struct StderrSink(Instant);
+/// Log lines to stderr and to `phonestra-gtk.log` in the state folder (restarted when it
+/// passes [`LOG_MAX_BYTES`]), as the Mac app keeps `phonestra.log`.
+struct Sink {
+    start: Instant,
+    file: Option<Mutex<std::fs::File>>,
+}
 
-impl LogSink for StderrSink {
-    fn log(&self, level: Level, message: &str) {
-        eprintln!("[{:7.3}] {}: {message}", self.0.elapsed().as_secs_f64(), level.as_str());
+const LOG_FILE: &str = "phonestra-gtk.log";
+const LOG_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+impl Sink {
+    fn new() -> Sink {
+        let file = resources::default_state_dir().and_then(|dir| {
+            std::fs::create_dir_all(&dir).ok()?;
+            let path = dir.join(LOG_FILE);
+            let big = std::fs::metadata(&path).is_ok_and(|m| m.len() > LOG_MAX_BYTES);
+            std::fs::OpenOptions::new().create(true).append(!big).write(true).truncate(big).open(path).ok()
+        });
+        Sink { start: Instant::now(), file: file.map(Mutex::new) }
     }
 }
 
+impl LogSink for Sink {
+    fn log(&self, level: Level, message: &str) {
+        let line = format!("[{:8.3}] {}: {message}", self.start.elapsed().as_secs_f64(), level.as_str());
+        eprintln!("{line}");
+        if let Some(file) = &self.file {
+            use std::io::Write;
+            let _ = writeln!(lock(file), "{line}");
+        }
+    }
+}
+
+/// Packaged (Windows): GStreamer sits beside the app as an installation prefix, `bin/` with the
+/// app and the DLLs, `lib/gstreamer-1.0/` with the plugins (`scripts/package-windows.sh`).
+/// Point GStreamer there, with its plugin registry in Phonestra's state folder,
+/// so another GStreamer on the computer is never mixed in. Nothing to do in development, where
+/// there's no such folder.
+fn use_bundled_gstreamer() {
+    let Some(prefix) = std::env::current_exe().ok().and_then(|exe| exe.parent()?.parent().map(PathBuf::from)) else { return };
+    let plugins = prefix.join("lib").join("gstreamer-1.0");
+    if !plugins.is_dir() {
+        return;
+    }
+    let registry = resources::default_state_dir().map(|d| d.join("gstreamer-registry.bin"));
+    // SAFETY: the first thing main does, before any other thread exists.
+    unsafe {
+        std::env::set_var("GST_PLUGIN_SYSTEM_PATH", &plugins);
+        std::env::remove_var("GST_PLUGIN_PATH");
+        // The scanner would sit in libexec\, away from the DLLs in bin\: load plugins in-process.
+        std::env::set_var("GST_REGISTRY_FORK", "no");
+        if let Some(registry) = registry {
+            std::env::set_var("GST_REGISTRY", registry);
+        }
+    }
+}
+
+/// `PHONESTRA_SELFTEST=1`: check GStreamer, the elements the app needs, the decoders and the
+/// app's files, print what was found, and exit (0 when all is there). For the Windows package's
+/// CI run and for trying a new installation.
+fn self_test() -> glib::ExitCode {
+    let mut ok = true;
+    println!("Phonestra (GTK) {}: GTK {}.{}.{}, {}", phonestra_core::VERSION, gtk::major_version(), gtk::minor_version(), gtk::micro_version(), gst::version_string());
+    for name in ["appsrc", "decodebin", "videoconvert", "gtk4paintablesink", "h264parse", "h265parse"] {
+        let found = gst::ElementFactory::find(name).is_some();
+        ok &= found;
+        println!("element {name}: {}", if found { "ok" } else { "MISSING" });
+    }
+    for codec in [VideoCodec::H265, VideoCodec::H264] {
+        println!("{codec:?} decoders: {}", video::decoders_for(codec).join(", "));
+    }
+    let h264 = !video::decoders_for(VideoCodec::H264).is_empty();
+    ok &= h264 || !video::decoders_for(VideoCodec::H265).is_empty();
+    println!("codec the app would ask for: {:?}", video::best_codec());
+    match ResourceLocator::new(bundle_dir()).with_state_dir(resources::default_state_dir()).locate() {
+        Ok(r) => println!("files: adb {}, server {}, helper {}", r.adb.display(), r.server.display(), r.helper.as_ref().map_or("none".into(), |p| p.display().to_string())),
+        // adb may be missing on a fresh computer (the app can't download it yet): a note, not a failure.
+        Err(e) => println!("files: {e}"),
+    }
+    println!("{}", if ok { "self-test: ok" } else { "self-test: FAILED" });
+    if ok { glib::ExitCode::SUCCESS } else { glib::ExitCode::FAILURE }
+}
+
 fn main() -> glib::ExitCode {
-    log::set_sink(Box::new(StderrSink(Instant::now())));
+    use_bundled_gstreamer();
+    log::set_sink(Box::new(Sink::new()));
     log::set_level(if std::env::var_os("PHONESTRA_DEBUG").is_some() { Level::Debug } else { Level::Info });
     if let Err(e) = gst::init() {
-        eprintln!("error: GStreamer did not start: {e}");
+        phonestra_core::error!("GStreamer did not start: {e}");
         return glib::ExitCode::FAILURE;
     }
     video::avoid_frame_holding_decoders();
+    if std::env::var_os("PHONESTRA_SELFTEST").is_some() {
+        return self_test();
+    }
     phonestra_core::info!("Phonestra (GTK) {}: GTK {}.{}.{}, {}", phonestra_core::VERSION, gtk::major_version(), gtk::minor_version(), gtk::micro_version(), gst::version_string());
     let app = gtk::Application::builder().application_id(APP_ID).flags(gio::ApplicationFlags::NON_UNIQUE).build();
     app.connect_activate(build_window);
@@ -169,8 +252,18 @@ fn build_window(app: &gtk::Application) {
     // Messages from the other threads, every 50 ms.
     let (ui_tx, ui_rx) = mpsc::channel::<Ui>();
     // Development: PHONESTRA_SNAPSHOT=<file.png> saves the window's content 3 s after the first
-    // picture (checking the video without a screenshot of the whole screen).
+    // picture, or 4 s after the start when no picture comes (no phone, as on CI): the video, or
+    // GTK's own drawing, checked without a screenshot of the whole screen.
     let mut snapshot_to = std::env::var_os("PHONESTRA_SNAPSHOT").map(PathBuf::from);
+    if let Some(path) = snapshot_to.clone() {
+        let overlay = overlay.clone();
+        let video_seen = shared.clone();
+        glib::timeout_add_local_once(Duration::from_secs(4), move || {
+            if lock(&video_seen.video_size).is_none() {
+                save_snapshot(&overlay, &path);
+            }
+        });
+    }
     {
         let window = window.clone();
         let status = status.clone();
@@ -208,10 +301,11 @@ fn build_window(app: &gtk::Application) {
     }
 
     let connection: Rc<RefCell<Option<JoinHandle<()>>>> = Rc::default();
+    let codec = video::best_codec();
     match std::thread::Builder::new().name("phonestra-connect".into()).spawn({
         let shared = shared.clone();
         let video = video.clone();
-        move || connection_thread(shared, video, ui_tx)
+        move || connection_thread(shared, video, ui_tx, codec)
     }) {
         Ok(handle) => *connection.borrow_mut() = Some(handle),
         Err(e) => status.set_text(&format!("Phonestra could not start: {e}")),
@@ -277,7 +371,7 @@ fn pause(shared: &Shared, d: Duration) -> bool {
     shared.quit.load(Ordering::SeqCst)
 }
 
-fn connection_thread(shared: Arc<Shared>, video: Arc<video::Video>, ui: Sender<Ui>) {
+fn connection_thread(shared: Arc<Shared>, video: Arc<video::Video>, ui: Sender<Ui>, codec: VideoCodec) {
     let status = |text: String| {
         let _ = ui.send(Ui::Status(text));
     };
@@ -333,6 +427,7 @@ fn connection_thread(shared: Arc<Shared>, video: Arc<video::Video>, ui: Sender<U
             // later serves the window list.
             screen_off: true,
             app_info: true,
+            codec,
             ..SessionOptions::default()
         };
         let session = match Session::start_on_device(&adb, &resources, &phone, options, listener.clone()) {

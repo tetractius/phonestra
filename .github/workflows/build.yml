@@ -31,6 +31,70 @@ jobs:
       - run: cargo clippy -p phonestra-gtk --all-targets -- -D warnings
       - run: cargo test -p phonestra-gtk
 
+  # D-028 step 3: the Windows app, packaged. GTK 4, GStreamer and Rust come from MSYS2's UCRT64
+  # environment (preinstalled on GitHub's Windows machines), so one C runtime serves them all;
+  # scripts/package-windows.sh keeps only what the app uses. The packaged app's self-test then
+  # runs from a copy outside MSYS2, with a bare PATH: the folder must need nothing else.
+  gtk-windows:
+    runs-on: windows-latest
+    env:
+      MSYSTEM: UCRT64
+      CHERE_INVOKING: '1'
+    defaults:
+      run:
+        shell: C:\msys64\usr\bin\bash.exe -leo pipefail {0}
+    steps:
+      - shell: pwsh
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - name: MSYS2 packages
+        run: |
+          pacman -Syu --noconfirm || true
+          pacman -Syu --noconfirm
+          pacman -S --noconfirm --needed mingw-w64-ucrt-x86_64-rust mingw-w64-ucrt-x86_64-pkgconf \
+            mingw-w64-ucrt-x86_64-gtk4 mingw-w64-ucrt-x86_64-gstreamer mingw-w64-ucrt-x86_64-gst-plugins-base \
+            mingw-w64-ucrt-x86_64-gst-plugins-good mingw-w64-ucrt-x86_64-gst-plugins-bad mingw-w64-ucrt-x86_64-gst-plugins-rs
+          rustc --version
+      - run: cargo build --release -p phonestra-gtk
+      - run: cargo test -p phonestra-gtk
+      - run: bash scripts/package-windows.sh
+      - name: Self-test outside MSYS2
+        shell: pwsh
+        run: |
+          Copy-Item -Recurse build/phonestra-windows "$env:RUNNER_TEMP/pw"
+          $env:PATH = "C:\Windows\System32;C:\Windows"
+          $env:PHONESTRA_SELFTEST = "1"
+          $env:PHONESTRA_STATE_DIR = "$env:RUNNER_TEMP/pw-state"
+          $p = Start-Process -FilePath "$env:RUNNER_TEMP/pw/bin/phonestra.exe" -NoNewWindow -PassThru -Wait `
+            -RedirectStandardOutput selftest.txt -RedirectStandardError selftest-err.txt
+          Get-Content selftest.txt
+          if ($p.ExitCode -ne 0) { Get-Content selftest-err.txt; exit 1 }
+      - name: Window snapshot outside MSYS2
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $env:PATH = "C:\Windows\System32;C:\Windows"
+          $env:PHONESTRA_STATE_DIR = "$env:RUNNER_TEMP/pw-state"
+          $env:PHONESTRA_SNAPSHOT = "$env:GITHUB_WORKSPACE/build/window.png"
+          $env:PHONESTRA_CLOSE_AFTER = "7"
+          $p = Start-Process -FilePath "$env:RUNNER_TEMP/pw/bin/phonestra.exe" -PassThru
+          if (-not $p.WaitForExit(60000)) { $p.Kill(); Write-Output "still running after 60 s" }
+          Copy-Item "$env:RUNNER_TEMP/pw-state/phonestra-gtk.log" build/ -ErrorAction SilentlyContinue
+          Get-Content build/phonestra-gtk.log -ErrorAction SilentlyContinue
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phonestra-windows
+          path: build/phonestra-windows
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-app-checks
+          path: |
+            build/window.png
+            build/phonestra-gtk.log
+            selftest*.txt
+          if-no-files-found: ignore
+
   # D-028: option A's groundwork. The whole workspace (core, CLI, FFI) builds, lints and passes
   # its tests on Windows; the Windows-only tests (the adb job object) run only here.
   core-windows:
