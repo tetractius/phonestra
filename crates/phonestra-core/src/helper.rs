@@ -437,6 +437,12 @@ impl Link {
 }
 
 fn reader_thread(stream: TcpStream, shared: Arc<Shared>, on_image: ImageSink) {
+    // Ends once the link is closing, also on Windows, where the shutdown doesn't wake it
+    // (FINDINGS §20).
+    let stream = {
+        let shared = shared.clone();
+        crate::stoppable::StoppableReader::new(stream, move || shared.closing.load(Ordering::SeqCst))
+    };
     let mut reader = BufReader::with_capacity(64 * 1024, stream);
     loop {
         match read_frame(&mut reader) {

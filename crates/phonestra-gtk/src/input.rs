@@ -1,10 +1,14 @@
 //! Keyboard and mouse from the GTK window to the phone (D-028 step 1).
 //!
-//! Keys go to the core as the platform's own key codes, which the core maps to HID (D-020):
-//! GDK's hardware keycode is the macOS virtual key code on macOS and the evdev code + 8 on Linux
-//! (X11 and Wayland). Windows' codes get their own table with the Windows specifics (D-028 step
-//! 3); until then the keyboard is off there. Mouse positions are fractions of the picture as
-//! shown (letterboxed, `ContentFit::Contain`).
+//! Keys go to the core as the platform's own key codes, which the core maps to HID (D-020).
+//! GDK's hardware keycode is:
+//! - macOS: the virtual key code (`kVK_*`), positional;
+//! - Linux (X11 and Wayland): the evdev code + 8;
+//! - Windows: the virtual-key code (`gdk/win32/gdkevents-win32.c:1750`, right Ctrl/Shift/Alt as
+//!   their own `VK_R*`), which follows the layout, so it becomes the key's scan code first
+//!   ([`phonestra_core::input::windows_scan_code`]).
+//!
+//! Mouse positions are fractions of the picture as shown (letterboxed, `ContentFit::Contain`).
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -26,6 +30,8 @@ pub fn platform() -> Option<Platform> {
         Some(Platform::MacOs)
     } else if cfg!(target_os = "linux") {
         Some(Platform::Linux)
+    } else if cfg!(windows) {
+        Some(Platform::Windows)
     } else {
         None
     }
@@ -37,15 +43,22 @@ pub fn platform_code(platform: Platform, gdk_keycode: u32) -> Option<u16> {
         Platform::MacOs => u16::try_from(gdk_keycode).ok(),
         // X11 and Wayland keycodes are evdev codes + 8.
         Platform::Linux => gdk_keycode.checked_sub(8).and_then(|c| u16::try_from(c).ok()),
+        // A virtual-key code: its scan code in the current layout.
+        Platform::Windows => phonestra_core::input::windows_scan_code(gdk_keycode),
     }
 }
 
-/// GDK's modifier state as the core's [`Modifiers`]. ⌘ is GDK's Meta on macOS; on Linux the
-/// Super (Windows) key plays that part.
-pub fn modifiers(state: gdk::ModifierType, platform: Platform) -> Modifiers {
+/// The left and right Windows keys' scan codes ([`Platform::Windows`]).
+pub const WINDOWS_KEYS: [u16; 2] = [0xE05B, 0xE05C];
+
+/// GDK's modifier state as the core's [`Modifiers`]. ⌘ is GDK's Meta on macOS and Super on
+/// Linux. GDK on Windows reports only Shift, Ctrl and Alt (`gdk/win32/gdkkeys-win32.c:560-571`),
+/// so there `windows_key_held` (from the key events seen) says whether a Windows key is down.
+pub fn modifiers(state: gdk::ModifierType, platform: Platform, windows_key_held: bool) -> Modifiers {
     let command = match platform {
         Platform::MacOs => state.contains(gdk::ModifierType::META_MASK),
         Platform::Linux => state.contains(gdk::ModifierType::SUPER_MASK),
+        Platform::Windows => windows_key_held,
     };
     Modifiers {
         shift: state.contains(gdk::ModifierType::SHIFT_MASK),
@@ -54,6 +67,17 @@ pub fn modifiers(state: gdk::ModifierType, platform: Platform) -> Modifiers {
         command,
         caps_lock: state.contains(gdk::ModifierType::LOCK_MASK),
     }
+}
+
+/// Windows types AltGr characters (`@`, `#`, `€` on many layouts) with Ctrl and Alt held. The core
+/// treats a character typed with Ctrl as a shortcut, so on Windows Ctrl+Alt with a printable
+/// character counts as AltGr: neither modifier, and the character is sent.
+pub fn altgr(platform: Platform, mut modifiers: Modifiers, ch: Option<char>) -> Modifiers {
+    if platform == Platform::Windows && modifiers.control && modifiers.option && ch.is_some_and(|c| !c.is_control()) {
+        modifiers.control = false;
+        modifiers.option = false;
+    }
+    modifiers
 }
 
 /// The text a key down typed, for printable characters without ⌘/⌃ (the core's rule, D-020).
@@ -128,7 +152,8 @@ pub fn attach(window: &gtk::ApplicationWindow, picture: &gtk::Picture, target: R
         move |keyval: gdk::Key, keycode: u32, state: gdk::ModifierType, pressed: bool| -> glib::Propagation {
             let (Some(platform), Some(session)) = (platform, target.session()) else { return glib::Propagation::Proceed };
             let Some(code) = platform_code(platform, keycode) else { return glib::Propagation::Proceed };
-            let modifiers = modifiers(state, platform);
+            let windows_key_held = WINDOWS_KEYS.iter().any(|k| down.borrow().contains(k)) || (pressed && WINDOWS_KEYS.contains(&code));
+            let modifiers = altgr(platform, modifiers(state, platform, windows_key_held), keyval.to_unicode());
             // GTK repeats key-pressed for a held key without saying so: a second press is a repeat.
             let repeat = if pressed {
                 !down.borrow_mut().insert(code)
@@ -235,13 +260,34 @@ mod tests {
     }
 
     #[test]
-    fn command_is_meta_on_macos_and_super_on_linux() {
+    fn command_is_meta_on_macos_super_on_linux_and_the_windows_key_on_windows() {
         let state = gdk::ModifierType::META_MASK | gdk::ModifierType::SHIFT_MASK;
-        let m = modifiers(state, Platform::MacOs);
+        let m = modifiers(state, Platform::MacOs, false);
         assert!(m.command && m.shift && !m.control && !m.option);
-        assert!(!modifiers(state, Platform::Linux).command);
-        assert!(modifiers(gdk::ModifierType::SUPER_MASK, Platform::Linux).command);
-        assert!(modifiers(gdk::ModifierType::ALT_MASK | gdk::ModifierType::LOCK_MASK, Platform::Linux).option);
+        assert!(!modifiers(state, Platform::Linux, false).command);
+        assert!(modifiers(gdk::ModifierType::SUPER_MASK, Platform::Linux, false).command);
+        assert!(modifiers(gdk::ModifierType::ALT_MASK | gdk::ModifierType::LOCK_MASK, Platform::Linux, false).option);
+        // GDK on Windows never sets Super: the held Windows key decides.
+        assert!(!modifiers(gdk::ModifierType::SUPER_MASK, Platform::Windows, false).command);
+        assert!(modifiers(gdk::ModifierType::empty(), Platform::Windows, true).command);
+    }
+
+    #[test]
+    fn altgr_on_windows_types_the_character() {
+        let ctrl_alt = Modifiers { shift: false, control: true, option: true, command: false, caps_lock: false };
+        let m = altgr(Platform::Windows, ctrl_alt, Some('@'));
+        assert!(!m.control && !m.option);
+        assert_eq!(typed_text(Some('@'), &m), "@");
+        // A real Ctrl+Alt shortcut (no character), and other systems, keep their modifiers.
+        assert!(altgr(Platform::Windows, ctrl_alt, None).control);
+        assert!(altgr(Platform::Linux, ctrl_alt, Some('@')).control);
+        assert!(altgr(Platform::Windows, Modifiers { option: false, ..ctrl_alt }, Some('c')).control, "Ctrl alone");
+    }
+
+    #[test]
+    fn windows_virtual_keys_become_scan_codes_only_on_windows() {
+        // VK_A: scan code 0x1E on a US layout; off Windows there is no layout to ask.
+        assert_eq!(platform_code(Platform::Windows, 0x41), if cfg!(windows) { Some(0x1E) } else { None });
     }
 
     #[test]

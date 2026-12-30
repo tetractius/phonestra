@@ -66,6 +66,7 @@ use crate::jitter::Pacer;
 use crate::preset::Preset;
 use crate::resources::Resources;
 use crate::server::{LogTail, ScreenTarget, ServerParams, TunnelMode};
+use crate::stoppable::StoppableReader;
 use crate::tasks::{RestoreReport, WindowTask};
 use crate::video::{Demuxer, NalFormat, VideoCodec, VideoConfig, VideoEvent, VideoFrame};
 use crate::{Error, Result};
@@ -441,6 +442,9 @@ struct Inner {
     process: Mutex<Option<Child>>,
     log_tail: LogTail,
     stopping: AtomicBool,
+    /// Set with `stopping` and by [`Inner::declare_lost`]: the sockets' readers
+    /// ([`StoppableReader`]) give up. A shutdown alone doesn't wake them on Windows (FINDINGS §20).
+    halt: Arc<AtomicBool>,
     /// Phonestra's ⌥Tab app switcher: `Some(n)` while ⌥ is held after n Tab presses. One UI has
     /// no Alt+Tab switcher on this display, and its window overview can't be closed there
     /// (FINDINGS §12), so the session switches windows itself when ⌥ is released.
@@ -624,8 +628,10 @@ impl Session {
 
         // 4. Server. H.265 falls back to H.264 when the phone has no HEVC encoder (PROTOCOL.md §2.3).
         let mut codec = options.codec;
+        // Set by a stop or a lost connection: the readers give up on it (D-028).
+        let halt = Arc::new(AtomicBool::new(false));
         let (conn, demuxer) = loop {
-            match connect(adb, resources, &serial, &options, codec) {
+            match connect(adb, resources, &serial, &options, codec, &halt) {
                 Ok(pair) => break pair,
                 Err(Error::ServerExited { log_tail }) if codec == VideoCodec::H265 && no_encoder(&log_tail, "h265") => {
                     crate::warn!("the phone has no usable H.265 encoder; retrying with H.264");
@@ -683,6 +689,7 @@ impl Session {
             process: Mutex::new(Some(process)),
             log_tail,
             stopping: AtomicBool::new(false),
+            halt: halt.clone(),
             switcher: Mutex::new(None),
             overview_open: AtomicBool::new(false),
             ended: AtomicBool::new(false),
@@ -727,7 +734,7 @@ impl Session {
 
         // 5. Threads: video -> pacer -> listener; control -> log.
         let spawned = (|| -> Result<()> {
-            let control_reader = BufReader::new(inner.control.try_clone()?);
+            let control_reader = BufReader::new(stoppable(&inner.control, &inner.halt)?);
             let reader = thread::Builder::new().name("phonestra-video".into()).spawn({
                 let inner = inner.clone();
                 let jitter = options.jitter_buffer_ms;
@@ -1404,6 +1411,7 @@ impl Session {
         };
         crate::info!("stopping the session on {}{}", inner.device_id, if mode == StopMode::KeepWindows { ", keeping its windows" } else { "" });
         inner.stopping.store(true, Ordering::SeqCst);
+        inner.halt.store(true, Ordering::SeqCst);
         inner.track_wake.notify_all();
         // Release held keys and remove the keyboard while the socket is up. The server would
         // close it anyway when it exits (S/control/Controller.java:286-288).
@@ -1514,7 +1522,7 @@ impl Session {
 }
 
 /// Launch the server with `codec` and read the codec id from the video socket.
-fn connect(adb: &Adb, resources: &Resources, serial: &str, options: &SessionOptions, codec: VideoCodec) -> Result<(crate::server::Connection, Demuxer<BufReader<TcpStream>>)> {
+fn connect(adb: &Adb, resources: &Resources, serial: &str, options: &SessionOptions, codec: VideoCodec, halt: &Arc<AtomicBool>) -> Result<(crate::server::Connection, Demuxer<BufReader<StoppableReader>>)> {
     let params = ServerParams {
         scid: crate::server::random_scid(),
         screen: match options.screen {
@@ -1531,7 +1539,7 @@ fn connect(adb: &Adb, resources: &Resources, serial: &str, options: &SessionOpti
         audio_bit_rate: options.audio.then_some(crate::audio::DEFAULT_BIT_RATE),
     };
     let mut conn = crate::server::launch(adb, resources, serial, &params, options.tunnel, options.tunnel_host.as_deref())?;
-    match open_video(&conn.video, options.nal_format, CODEC_ID_TIMEOUT) {
+    match open_video(&conn.video, options.nal_format, CODEC_ID_TIMEOUT, halt.clone()) {
         Ok(d) => Ok((conn, d)),
         Err(e) => {
             let exited = matches!(conn.process.try_wait(), Ok(Some(_)));
@@ -1558,19 +1566,24 @@ fn connect(adb: &Adb, resources: &Resources, serial: &str, options: &SessionOpti
     }
 }
 
-/// The video stream's demuxer, on its own descriptor of `video`, once it has read the codec id:
-/// the first thing on the stream after the device name. Reading the id may take up to `limit`.
-/// The limit goes on, and comes off, the descriptor the demuxer reads: on Windows a
-/// `try_clone`d socket keeps its own read timeout (`SO_RCVTIMEO`), so clearing it on `video`
-/// left the reader's limit in place, and the first `limit` without a frame (an idle desktop,
-/// 5 s) ended the session with WSAETIMEDOUT, os error 10060 (FINDINGS §20). On macOS and Linux
-/// the descriptors share the setting, so either way works there.
-fn open_video(video: &TcpStream, nal_format: NalFormat, limit: Duration) -> Result<Demuxer<BufReader<TcpStream>>> {
-    let socket = video.try_clone()?;
-    socket.set_read_timeout(Some(limit))?;
-    let demuxer = Demuxer::with_epoch(BufReader::with_capacity(256 * 1024, socket), nal_format, Instant::now())?;
-    demuxer.get_ref().get_ref().set_read_timeout(None)?;
+/// The video stream's demuxer, on its own descriptor of `video` ([`StoppableReader`], which
+/// `halt` stops), once it has read the codec id: the first thing on the stream after the device
+/// name. Reading the id may take up to `limit`. The limit is the reader's own and is lifted on
+/// that same reader: on Windows a `try_clone`d socket keeps its own read timeout, so clearing it
+/// on `video` once left the reader's limit in place, and the first `limit` without a frame (an
+/// idle desktop, 5 s) ended the session with WSAETIMEDOUT, os error 10060 (FINDINGS §20).
+fn open_video(video: &TcpStream, nal_format: NalFormat, limit: Duration, halt: Arc<AtomicBool>) -> Result<Demuxer<BufReader<StoppableReader>>> {
+    let reader = StoppableReader::new(video.try_clone()?, move || halt.load(Ordering::SeqCst));
+    reader.set_deadline(Some(Instant::now() + limit))?;
+    let demuxer = Demuxer::with_epoch(BufReader::with_capacity(256 * 1024, reader), nal_format, Instant::now())?;
+    demuxer.get_ref().get_ref().set_deadline(None)?;
     Ok(demuxer)
+}
+
+/// A reader of `socket` (its own descriptor) that ends once `halt` is set (D-028).
+fn stoppable(socket: &TcpStream, halt: &Arc<AtomicBool>) -> Result<StoppableReader> {
+    let halt = halt.clone();
+    Ok(StoppableReader::new(socket.try_clone()?, move || halt.load(Ordering::SeqCst)))
 }
 
 /// The server's "Could not create default video encoder for <codec>" (`S/video/SurfaceEncoder.java:305`).
@@ -1696,6 +1709,7 @@ impl Inner {
         if self.lost.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.halt.store(true, Ordering::SeqCst);
         let silent_ms = match self.last_video.load(Ordering::SeqCst) {
             0 => self.epoch.elapsed().as_millis() as u64,
             v => (self.epoch.elapsed().as_millis() as u64).saturating_sub(v - 1),
@@ -1971,7 +1985,7 @@ impl ClipboardSync {
     }
 }
 
-fn video_thread(inner: Arc<Inner>, mut demuxer: Demuxer<BufReader<TcpStream>>, jitter_ms: u32) {
+fn video_thread(inner: Arc<Inner>, mut demuxer: Demuxer<BufReader<StoppableReader>>, jitter_ms: u32) {
     inner.listener.on_event(SessionEvent::Connected { device_name: inner.device_name.clone(), display_id: inner.display_id });
     let listener = inner.listener.clone();
     let pacer = Pacer::new(
@@ -2061,6 +2075,8 @@ fn audio_thread(inner: Arc<Inner>, stream: TcpStream) {
         crate::warn!("no sound this session: {why}");
         emit(SessionEvent::AudioUnavailable(why));
     };
+    let halt = inner.halt.clone();
+    let stream = StoppableReader::new(stream, move || halt.load(Ordering::SeqCst));
     let mut demuxer = match crate::audio::AudioDemuxer::new(BufReader::with_capacity(16 * 1024, stream), inner.epoch) {
         Ok(Some(d)) => d,
         Ok(None) => return unavailable("the phone turned sound off for this session (it could not capture it)".into()),
@@ -2237,7 +2253,7 @@ fn unique_push_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
     (1..).map(numbered).find(|c| !taken(c)).expect("some number is free")
 }
 
-fn control_thread(inner: Arc<Inner>, mut control: BufReader<TcpStream>) {
+fn control_thread(inner: Arc<Inner>, mut control: BufReader<StoppableReader>) {
     loop {
         match read_device_message(&mut control) {
             Ok(Some(DeviceMessage::Clipboard(text))) => {
@@ -2516,7 +2532,7 @@ mod tests {
             drop(s);
         });
         let t = Instant::now();
-        let err = open_video(&video, NalFormat::AnnexB, Duration::from_millis(200)).err().expect("no codec id: an error");
+        let err = open_video(&video, NalFormat::AnnexB, Duration::from_millis(200), Arc::new(AtomicBool::new(false))).err().expect("no codec id: an error");
         assert!(matches!(&err, Error::Io(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)), "{err}");
         assert!(t.elapsed() < Duration::from_millis(700), "gave up after {:?}", t.elapsed());
         drop(video);
@@ -2532,7 +2548,7 @@ mod tests {
             thread::sleep(Duration::from_millis(600)); // longer than the limit below
             drop(s); // a clean end between packets
         });
-        let mut demuxer = open_video(&video, NalFormat::AnnexB, Duration::from_millis(200)).expect("codec id read");
+        let mut demuxer = open_video(&video, NalFormat::AnnexB, Duration::from_millis(200), Arc::new(AtomicBool::new(false))).expect("codec id read");
         assert_eq!(demuxer.codec(), VideoCodec::H265);
         assert!(matches!(demuxer.next(), Ok(None)), "the quiet 600 ms must not time out");
         peer.join().expect("peer");

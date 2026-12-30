@@ -709,8 +709,11 @@ still to come (checklist 0.8).
   ended the read. In real use the peer closes (the phone helper, or adb's tunnel once the server
   exits), which does wake the reader, so the tests now close their end as the real helper does.
   **For the Windows app**: after a silent drop (Wi-Fi gone, nobody closes), a stop that joins
-  its reader threads could wait up to 120 s. The session's readers need another way out there
-  (a read timeout with the stop flag, or not joining after a drop).
+  its reader threads could wait up to 120 s. The liveness check, which ends a lost session the
+  same way, would never end it. **Fixed** (D-028): the readers wait with `WSAPoll` and check a
+  stop flag every 250 ms (`stoppable::StoppableReader`). Not a read timeout: after a timed-out
+  receive Microsoft calls the socket's state "indeterminate", with "a potential for data
+  loss". `a_stop_ends_a_read_on_a_silent_connection` checks it on every OS, in under 1.5 s.
 - Platform-Tools 37.0.3 for Windows and Linux: each zip's SHA-1 and size match Google's
   `repository2-3.xml`, and `source.properties` says `Pkg.Revision=37.0.3`. The Windows zip has
   `adb.exe` (8.7 MB) and the two DLLs it loads, `AdbWinApi.dll` and `AdbWinUsbApi.dll`.

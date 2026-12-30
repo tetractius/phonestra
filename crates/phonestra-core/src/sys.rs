@@ -101,9 +101,69 @@ impl Drop for KillOnCloseJob {
     }
 }
 
+/// Windows: the scan code of the key giving virtual-key code `vk` in the active keyboard layout,
+/// extended keys as `0xE0xx` (`MapVirtualKeyW` with `MAPVK_VK_TO_VSC_EX`). `None` when there is
+/// none, and on every other OS.
+pub(crate) fn scan_code_from_vk(vk: u32) -> Option<u16> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC_EX, MapVirtualKeyW};
+        // SAFETY: a pure lookup in the thread's keyboard layout.
+        let code = unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX) };
+        u16::try_from(code).ok().filter(|&c| c != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = vk;
+        None
+    }
+}
+
+/// Windows: wait up to `timeout` for `socket` to have data (or an error, or the peer's close) to
+/// read, with `WSAPoll`. True when a read won't block ([`crate::stoppable`]).
+#[cfg(windows)]
+pub(crate) fn wait_readable(socket: &std::net::TcpStream, timeout: std::time::Duration) -> io::Result<bool> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{POLLRDNORM, SOCKET_ERROR, WSAGetLastError, WSAPOLLFD, WSAPoll};
+    let mut fd = WSAPOLLFD { fd: socket.as_raw_socket() as usize, events: POLLRDNORM, revents: 0 };
+    let ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+    // SAFETY: one valid WSAPOLLFD for a socket this process owns.
+    let n = unsafe { WSAPoll(&mut fd, 1, ms) };
+    if n == SOCKET_ERROR {
+        // SAFETY: no arguments; reads this thread's last Winsock error.
+        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+    }
+    Ok(n > 0)
+}
+
+/// Off Windows a blocking read is woken by a shutdown: no waiting needed.
+#[cfg(not(windows))]
+pub(crate) fn wait_readable(_socket: &std::net::TcpStream, _timeout: std::time::Duration) -> io::Result<bool> {
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On GitHub's Windows machine (US layout): letters and the left Shift through the layout.
+    /// (`MapVirtualKeyW` gives `VK_LEFT` the keypad's 0x4B, not 0xE04B: the extended keys use
+    /// `input::windows_fixed_scan_code` instead.)
+    #[cfg(windows)]
+    #[test]
+    fn scan_codes_from_virtual_keys_on_windows() {
+        assert_eq!(scan_code_from_vk(0x41), Some(0x1E), "VK_A");
+        assert_eq!(scan_code_from_vk(0x5A), Some(0x2C), "VK_Z");
+        assert_eq!(scan_code_from_vk(0x10), Some(0x2A), "VK_SHIFT: the left one");
+        assert_eq!(scan_code_from_vk(0x0D), Some(0x1C), "VK_RETURN");
+        assert_eq!(scan_code_from_vk(0x25), Some(0x4B), "VK_LEFT, as measured: the keypad's code");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn no_scan_codes_elsewhere() {
+        assert_eq!(scan_code_from_vk(0x41), None);
+    }
 
     #[test]
     fn random_bytes_are_random() {

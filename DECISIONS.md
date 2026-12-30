@@ -842,6 +842,28 @@ the two ways offered, "ok create a new PR for Option A".
   - **Development options**: `PHONESTRA_SNAPSHOT=<file.png>` saves the window's content 3 s
     after the first picture; `PHONESTRA_CLOSE_AFTER=<seconds>` closes the window as the user
     would; `PHONESTRA_DEBUG=1` turns on debug logging.
+- **Windows keyboard and stoppable readers** (2026-12-30, while you were away; no phone needed):
+  - **Keys.** GTK on Windows reports the virtual-key code (`gdk/win32/gdkevents-win32.c:1750`),
+    which follows the layout. The app turns it into the key's scan code with
+    `MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX)` (`input::windows_scan_code`), so positions are
+    right on any layout. The navigation and other extended keys come from a fixed table
+    (`windows_fixed_scan_code`) instead: they don't depend on the layout, and `MapVirtualKeyW`
+    can't tell them from the keypad. Windows CI measured `VK_LEFT` → 0x4B, keypad 4's code. A new `Platform::Windows` table maps scan codes to HID: an ordinary scan
+    code equals its Linux evdev code, so it goes through the Linux table, and 20 extended keys
+    (arrows, the navigation block, right Ctrl and Alt, the Windows and Menu keys, keypad Enter
+    and /, Pause) get their evdev codes first. The Windows key is ⌘ (the phone's Meta), as on
+    Linux. GDK on Windows never reports it in the modifier state
+    (`gdk/win32/gdkkeys-win32.c:560-571`), so the app tracks it from key events. AltGr arrives
+    as Ctrl+Alt: with a printable character it counts as neither, and the character is sent.
+  - **Readers that always stop.** A session's video, control and sound readers and the
+    helper's reader are `stoppable::StoppableReader`s. They end once the session's `halt` flag
+    is set, by a stop or by the liveness check declaring the phone lost. On Windows they wait
+    for data with `WSAPoll`, 250 ms at a time, and read only once it's there. That is not a
+    socket read timeout, after which Microsoft calls a TCP socket "indeterminate". On macOS and
+    Linux a shutdown already wakes a reader, so reads pass straight through. Before, after a
+    silent drop a Windows stop could wait 120 s, and a lost session never ended.
+  - `windows-sys` gets two more feature flags (`Win32_UI_Input_KeyboardAndMouse`,
+    `Win32_Networking_WinSock`), still used only in `sys.rs`.
 - **Next steps**, each its own change:
   1. the `phonestra-gtk` shell (step 1 above): window, GStreamer video, keyboard and mouse,
      developed on the Mac first;
