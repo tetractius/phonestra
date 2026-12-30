@@ -1531,15 +1531,7 @@ fn connect(adb: &Adb, resources: &Resources, serial: &str, options: &SessionOpti
         audio_bit_rate: options.audio.then_some(crate::audio::DEFAULT_BIT_RATE),
     };
     let mut conn = crate::server::launch(adb, resources, serial, &params, options.tunnel, options.tunnel_host.as_deref())?;
-    // The codec id is the first thing on the video stream after the device name.
-    let demuxer = (|| -> Result<Demuxer<BufReader<TcpStream>>> {
-        conn.video.set_read_timeout(Some(CODEC_ID_TIMEOUT))?;
-        let reader = BufReader::with_capacity(256 * 1024, conn.video.try_clone()?);
-        let demuxer = Demuxer::with_epoch(reader, options.nal_format, Instant::now());
-        conn.video.set_read_timeout(None)?;
-        demuxer
-    })();
-    match demuxer {
+    match open_video(&conn.video, options.nal_format, CODEC_ID_TIMEOUT) {
         Ok(d) => Ok((conn, d)),
         Err(e) => {
             let exited = matches!(conn.process.try_wait(), Ok(Some(_)));
@@ -1564,6 +1556,21 @@ fn connect(adb: &Adb, resources: &Resources, serial: &str, options: &SessionOpti
             })
         }
     }
+}
+
+/// The video stream's demuxer, on its own descriptor of `video`, once it has read the codec id:
+/// the first thing on the stream after the device name. Reading the id may take up to `limit`.
+/// The limit goes on, and comes off, the descriptor the demuxer reads: on Windows a
+/// `try_clone`d socket keeps its own read timeout (`SO_RCVTIMEO`), so clearing it on `video`
+/// left the reader's limit in place, and the first `limit` without a frame (an idle desktop,
+/// 5 s) ended the session with WSAETIMEDOUT, os error 10060 (FINDINGS §20). On macOS and Linux
+/// the descriptors share the setting, so either way works there.
+fn open_video(video: &TcpStream, nal_format: NalFormat, limit: Duration) -> Result<Demuxer<BufReader<TcpStream>>> {
+    let socket = video.try_clone()?;
+    socket.set_read_timeout(Some(limit))?;
+    let demuxer = Demuxer::with_epoch(BufReader::with_capacity(256 * 1024, socket), nal_format, Instant::now())?;
+    demuxer.get_ref().get_ref().set_read_timeout(None)?;
+    Ok(demuxer)
 }
 
 /// The server's "Could not create default video encoder for <codec>" (`S/video/SurfaceEncoder.java:305`).
@@ -2492,6 +2499,67 @@ pub fn pending_repairs(state_dir: &Path) -> Result<Vec<JournalEntry>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fake server end: accepts one connection, then runs `script` on it.
+    fn video_pair(script: impl FnOnce(TcpStream) + Send + 'static) -> (TcpStream, thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let peer = thread::spawn(move || script(listener.accept().expect("accept").0));
+        (TcpStream::connect(addr).expect("connect"), peer)
+    }
+
+    #[test]
+    fn open_video_limits_the_wait_for_the_codec_id() {
+        // The server says nothing: the codec-id read gives up after the limit.
+        let (video, peer) = video_pair(|s| {
+            thread::sleep(Duration::from_millis(800));
+            drop(s);
+        });
+        let t = Instant::now();
+        let err = open_video(&video, NalFormat::AnnexB, Duration::from_millis(200)).err().expect("no codec id: an error");
+        assert!(matches!(&err, Error::Io(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)), "{err}");
+        assert!(t.elapsed() < Duration::from_millis(700), "gave up after {:?}", t.elapsed());
+        drop(video);
+        peer.join().expect("peer");
+    }
+
+    /// The Windows bug (FINDINGS §20): the limit stayed on the reader's own descriptor, so a
+    /// quiet stream longer than it (an idle desktop) ended the session with WSAETIMEDOUT.
+    #[test]
+    fn open_video_leaves_no_time_limit_on_the_stream() {
+        let (video, peer) = video_pair(|mut s| {
+            s.write_all(&VideoCodec::H265.wire_id().to_be_bytes()).expect("codec id");
+            thread::sleep(Duration::from_millis(600)); // longer than the limit below
+            drop(s); // a clean end between packets
+        });
+        let mut demuxer = open_video(&video, NalFormat::AnnexB, Duration::from_millis(200)).expect("codec id read");
+        assert_eq!(demuxer.codec(), VideoCodec::H265);
+        assert!(matches!(demuxer.next(), Ok(None)), "the quiet 600 ms must not time out");
+        peer.join().expect("peer");
+    }
+
+    /// The platform fact behind it: a read timeout set before `try_clone` and cleared on the
+    /// original afterwards is still on the clone on Windows; macOS and Linux share it.
+    #[test]
+    fn a_cloned_socket_keeps_its_own_read_timeout_only_on_windows() {
+        use std::io::Read;
+        let (video, peer) = video_pair(|mut s| {
+            thread::sleep(Duration::from_millis(600));
+            let _ = s.write_all(b"x");
+            thread::sleep(Duration::from_millis(100));
+        });
+        video.set_read_timeout(Some(Duration::from_millis(200))).expect("timeout");
+        let mut clone = video.try_clone().expect("clone");
+        video.set_read_timeout(None).expect("clear");
+        let mut byte = [0u8; 1];
+        let read = clone.read(&mut byte);
+        if cfg!(windows) {
+            assert!(matches!(&read, Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)), "{read:?}");
+        } else {
+            assert_eq!(read.ok(), Some(1), "the clone shares the cleared timeout");
+        }
+        peer.join().expect("peer");
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("phonestra-test-{name}-{}", std::process::id()));

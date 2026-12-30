@@ -125,6 +125,11 @@ impl<R: Read> Demuxer<R> {
         Self::with_epoch(reader, nal_format, Instant::now())
     }
 
+    /// The reader it reads from (to change the socket's options on the very descriptor read).
+    pub fn get_ref(&self) -> &R {
+        &self.reader
+    }
+
     /// Like [`Demuxer::new`], with `received_us` counted from `epoch` (the session's clock).
     pub fn with_epoch(mut reader: R, nal_format: NalFormat, epoch: Instant) -> Result<Self> {
         let mut id = [0u8; 4];

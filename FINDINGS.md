@@ -726,8 +726,24 @@ still to come (checklist 0.8).
 | Sound | Opus, 48 kHz stereo, configured |
 | Ctrl+C at ~10 s | The tool ended. Leftover adb and `repair`: not yet reported |
 
-Still to run there: the 20-second stream to its end, i.e. a normal stop on Windows, where the
-shutdown finding above could make it wait.
+**Second run** (the S24 Ultra, over Wi-Fi, `stream --seconds 20 --stats --audio`): session up in
+2.4 s, H.265 1920x1200 and Opus, then **the session ended at 15.0 s** with `I/O error … (os
+error 10060)`, WSAETIMEDOUT. The desktop had sent no frame for about 5 s before that (0 fps
+from t=10 s), which is normal for an idle desktop. Then the stop itself took 0.45 s: server
+exited cleanly, display removed, settings restored.
+- **Cause**: the codec-id read (`CODEC_ID_TIMEOUT`, 5 s) set the read timeout on the video
+  socket, cloned it for the demuxer's reader, then cleared the timeout on the original only. On
+  macOS and Linux the clone shares the setting, so it came off both; on Windows the clone kept
+  its own 5 s limit. The first 5 s without a frame then timed out the read. The first run never
+  had a 5 s gap.
+- **Fix**: `session::open_video` sets the limit on the reader's own descriptor and clears it
+  there (`Demuxer::get_ref`). Tests: `open_video_limits_the_wait_for_the_codec_id`,
+  `open_video_leaves_no_time_limit_on_the_stream`, and
+  `a_cloned_socket_keeps_its_own_read_timeout_only_on_windows`, which checks the platform fact
+  itself in the Windows CI job.
+
+Still to run there: the 20-second stream to its end with the fix, i.e. a normal stop on
+Windows.
 
 ## 21. DeX on Android 16: Galaxy S21 FE, One UI 8 (D-029, 2026-12-29)
 
