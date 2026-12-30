@@ -72,7 +72,9 @@ jobs:
           $p = Start-Process -FilePath "$env:RUNNER_TEMP/pw/bin/phonestra.exe" -NoNewWindow -PassThru -Wait `
             -RedirectStandardOutput selftest.txt -RedirectStandardError selftest-err.txt
           Get-Content selftest.txt
-          if ($p.ExitCode -ne 0) { Get-Content selftest-err.txt; exit 1 }
+          # 2 = everything there but no video decoder: GitHub's Windows Server machines have no
+          # graphics card and no Media Foundation, unlike a Windows 10/11 PC.
+          if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 2) { Get-Content selftest-err.txt; exit 1 }
       - name: Window snapshot outside MSYS2
         shell: pwsh
         continue-on-error: true

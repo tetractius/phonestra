@@ -84,16 +84,20 @@ find "$OUT/bin" "$OUT/lib" -name '*.dll' | while read -r f; do
   pacman -Qqo "$PREFIX/$rel" 2>/dev/null || pacman -Qqo "$PREFIX/bin/$(basename "$f")" 2>/dev/null || true
 done | sort -u | while read -r pkg; do
   version="$(pacman -Q "$pkg" | awk '{print $2}')"
-  base="$(pacman -Qi "$pkg" | awk -F': ' '/^Base/ {print $2}')"
+  # The source package ("base") is in pacman's local database; pacman -Qi doesn't show it.
+  base="$(sed -n '/^%BASE%$/{n;p;q}' "/var/lib/pacman/local/$pkg-$version/desc" 2>/dev/null)"
+  realname="${pkg#"${MINGW_PACKAGE_PREFIX:-mingw-w64-ucrt-x86_64}"-}"
+  base="${base:-mingw-w64-$realname}"
   licence="$(pacman -Qi "$pkg" | awk -F': ' '/^Licenses/ {print $2}')"
   url="$(pacman -Qi "$pkg" | awk -F': ' '/^URL/ {print $2}')"
   printf '%-48s %-14s %s\n    source: https://repo.msys2.org/mingw/sources/%s-%s.src.tar.zst  upstream: %s\n' \
     "$pkg" "$version" "$licence" "$base" "$version" "$url" >> "$OUT/SOURCES.txt"
-  if [ -d "$PREFIX/share/licenses/$pkg" ]; then
-    cp -r "$PREFIX/share/licenses/$pkg" "$OUT/share/licenses/"
-  elif [ -d "$PREFIX/share/licenses/${base#mingw-w64-}" ]; then
-    cp -r "$PREFIX/share/licenses/${base#mingw-w64-}" "$OUT/share/licenses/$pkg"
-  fi
+  for dir in "$PREFIX/share/licenses/$realname" "$PREFIX/share/licenses/${base#mingw-w64-}"; do
+    if [ -n "$realname" ] && [ -d "$dir" ] && [ "$dir" != "$PREFIX/share/licenses/" ]; then
+      cp -r "$dir" "$OUT/share/licenses/$realname"
+      break
+    fi
+  done
 done
 
 mkdir -p "$OUT/share/licenses/phonestra" "$OUT/share/licenses/scrcpy"
@@ -102,3 +106,5 @@ cp "$ROOT/third_party/scrcpy/LICENSE" "$ROOT/third_party/scrcpy/NOTICE.md" "$OUT
 cp "$ROOT/docs/checklists/windows-app.md" "$OUT/HOW-TO-TEST.txt"
 
 echo "package-windows: $(find "$OUT" -type f | wc -l) files, $(du -sh "$OUT" | cut -f1) in $OUT"
+du -sh "$OUT"/bin "$OUT"/lib/* "$OUT"/share/* 2>/dev/null
+echo "largest files:"; find "$OUT" -type f -printf '%s %P\n' | sort -rn | head -15

@@ -172,16 +172,22 @@ fn self_test() -> glib::ExitCode {
     for codec in [VideoCodec::H265, VideoCodec::H264] {
         println!("{codec:?} decoders: {}", video::decoders_for(codec).join(", "));
     }
-    let h264 = !video::decoders_for(VideoCodec::H264).is_empty();
-    ok &= h264 || !video::decoders_for(VideoCodec::H265).is_empty();
+    let decoder = !video::decoders_for(VideoCodec::H264).is_empty() || !video::decoders_for(VideoCodec::H265).is_empty();
     println!("codec the app would ask for: {:?}", video::best_codec());
     match ResourceLocator::new(bundle_dir()).with_state_dir(resources::default_state_dir()).locate() {
         Ok(r) => println!("files: adb {}, server {}, helper {}", r.adb.display(), r.server.display(), r.helper.as_ref().map_or("none".into(), |p| p.display().to_string())),
         // adb may be missing on a fresh computer (the app can't download it yet): a note, not a failure.
         Err(e) => println!("files: {e}"),
     }
-    println!("{}", if ok { "self-test: ok" } else { "self-test: FAILED" });
-    if ok { glib::ExitCode::SUCCESS } else { glib::ExitCode::FAILURE }
+    // No decoder is its own result (exit code 2): a Windows Server without a graphics card or
+    // Media Foundation, like GitHub's CI machines, has none, while a Windows 10/11 PC does.
+    let (text, code) = match (ok, decoder) {
+        (false, _) => ("self-test: FAILED", glib::ExitCode::FAILURE),
+        (true, false) => ("self-test: ok, but no H.264/H.265 decoder on this computer (no graphics card, or no Media Foundation)", glib::ExitCode::from(2)),
+        (true, true) => ("self-test: ok", glib::ExitCode::SUCCESS),
+    };
+    println!("{text}");
+    code
 }
 
 fn main() -> glib::ExitCode {
