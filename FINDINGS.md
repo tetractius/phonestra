@@ -815,4 +815,28 @@ against the Android 16 emulator, so no personal data was involved.
   idle, `timeout_add_seconds_local_once` (3 s, 12 s) never ran; the main thread sat in
   NSApplication's event loop (`sample`). Millisecond timers (`timeout_add_local`, 50 ms and
   3 s) do run. The app uses only those.
-- Not yet tried: the real phone (1920x1200 at 60 fps, keyboard, mouse, scroll).
+
+**On the S24 Ultra** (One UI 9, USB, 1920x1200), tested by you:
+- Mouse, clicks, right-click, dragging windows, scrolling and resizing worked from the start.
+- **Typing was slow ("he" at once, "llo" about 7 s later) and sometimes came out doubled.**
+  - Not the keyboard path. The app's log and the phone's own kernel log (`getevent -lt` on
+    Phonestra's UHID keyboard) agree to the millisecond: one press and one release per key,
+    on time. The core handles a key in under 0.1 ms, and the GTK main thread was never busy.
+  - **It was the video decoder.** A probe on the sink's pad measured each frame's time from
+    `push_buffer` to the sink: 0.3 s at the start, then 1–1.6 s, then 10 s for the last frames,
+    which only came out when the window closed. GStreamer's VideoToolbox decoder (`vtdec_hw`)
+    keeps a reorder queue the size of the stream's picture buffer and has no setting to turn
+    it off. An idle desktop sends one or two frames per keystroke, so the last letters waited
+    for frames that came much later. The mouse looked instant only because the Mac draws its
+    own pointer. The Mac app uses VideoToolbox directly, without such a queue.
+  - **Fix**: on start the app takes `vtdec_hw` and `vtdec` out of decodebin's choice
+    (`video::avoid_frame_holding_decoders`, when `avdec_h265` and `avdec_h264` exist), so
+    decodebin picks `avdec_h265`. Delay through GStreamer: a median of 3 ms (max 42–75 ms) at
+    startup, 6 ms (max 12 ms) while typing and scrolling. Typing: "much better"; 17 key presses
+    sent, 17 received, none doubled. The GTK app on a Mac is a development build, so software
+    decoding is fine there.
+  - The doubled letters (two runs before the fix, every character twice in Termux) haven't
+    come back since and weren't caught by the phone's key log, which only ran after the fix.
+    The usual Mac app typed into Termux fine at the same time.
+- The app now logs that delay every 10 s ("video: N frames in 10 s, delay through GStreamer
+  median … max …"), so the same problem with Windows' or Linux' decoder shows in the first log.

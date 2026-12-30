@@ -112,6 +112,7 @@ fn main() -> glib::ExitCode {
         eprintln!("error: GStreamer did not start: {e}");
         return glib::ExitCode::FAILURE;
     }
+    video::avoid_frame_holding_decoders();
     phonestra_core::info!("Phonestra (GTK) {}: GTK {}.{}.{}, {}", phonestra_core::VERSION, gtk::major_version(), gtk::minor_version(), gtk::micro_version(), gst::version_string());
     let app = gtk::Application::builder().application_id(APP_ID).flags(gio::ApplicationFlags::NON_UNIQUE).build();
     app.connect_activate(build_window);
@@ -174,7 +175,14 @@ fn build_window(app: &gtk::Application) {
         let window = window.clone();
         let status = status.clone();
         let overlay = overlay.clone();
+        let mut last_tick = Instant::now();
         glib::timeout_add_local(Duration::from_millis(50), move || {
+            // A late tick means the main thread was busy (input waits for it too).
+            let late = last_tick.elapsed().saturating_sub(Duration::from_millis(50));
+            if late > Duration::from_millis(100) {
+                phonestra_core::debug!("ui: the main thread was busy for {} ms", late.as_millis());
+            }
+            last_tick = Instant::now();
             while let Ok(message) = ui_rx.try_recv() {
                 match message {
                     Ui::Status(text) => {
@@ -317,7 +325,16 @@ fn connection_thread(shared: Arc<Shared>, video: Arc<video::Video>, ui: Sender<U
         status(format!("Connecting to {}…", phone.model));
         video.reset();
         while ended_rx.try_recv().is_ok() {} // an earlier session's end
-        let options = SessionOptions { state_dir: state_dir.clone(), keyboard: input::platform().map(KeyboardConfig::default_for), ..SessionOptions::default() };
+        let options = SessionOptions {
+            state_dir: state_dir.clone(),
+            keyboard: input::platform().map(KeyboardConfig::default_for),
+            // As the Mac app: the phone's own screen off while connected, and the phone helper
+            // running, which sets the keyboard's layout on the phone (SET_KEYBOARD_LAYOUT) and
+            // later serves the window list.
+            screen_off: true,
+            app_info: true,
+            ..SessionOptions::default()
+        };
         let session = match Session::start_on_device(&adb, &resources, &phone, options, listener.clone()) {
             Ok(s) => Arc::new(s),
             Err(e) => {
