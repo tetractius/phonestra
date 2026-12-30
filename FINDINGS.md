@@ -843,3 +843,21 @@ against the Android 16 emulator, so no personal data was involved.
     The usual Mac app typed into Termux fine at the same time.
 - The app now logs that delay every 10 s ("video: N frames in 10 s, delay through GStreamer
   median … max …"), so the same problem with Windows' or Linux' decoder shows in the first log.
+
+## 23. The Windows package on GitHub's Windows machine (D-028, 2026-12-30)
+
+`windows-latest` is a Windows Server 2025 image with MSYS2 preinstalled. Four CI rounds:
+
+| Round | Result |
+|---|---|
+| 1 | MSYS2's core update ends its own shell ("all MSYS2 processes ... will be closed"), failing the step. It now has a step of its own, allowed to end that way |
+| 2 | Built and tested with MSYS2's Rust 1.101. The packaged app ran outside MSYS2 with a bare PATH: GTK 4.24.2, GStreamer 1.28.10, every element including `gtk4paintablesink`, the bundled server and helper. **No video decoder**: the machine has no graphics card (no Direct3D decoders) and no Media Foundation, an optional Server feature. Package: **288 MB, 11,804 files**. `pacman -Qi` has no "Base" field, so an empty name made the licence copy take the whole licences folder, once per package |
+| 3 | Licences fixed: 241 files, 127 MB, 49 MB zipped. The self-test passes, and accepts "no decoder" (exit 2). The window snapshot shows GTK drawing the status text in Windows' font. **But** gdk-pixbuf's HEIF loader had brought `libx265` (23 MB) and `libx264`, both **GPL**, plus four AV1 codecs |
+| 4 | No image loaders, and a guard that stops the build on GPL packages. It stopped the build: freetype (GPL OR FTL) and zstd (BSD OR GPL) are dual-licensed and fine, but **jbigkit** (libtiff's) and **lzo2** (cairo's) are GPL-only hard dependencies of MSYS2's GTK |
+| 5 | The guard passes dual licences on their non-GPL option, and lets only jbigkit and lzo2 through, by name and with a note in `SOURCES.txt` (D-028: a decision for a release). **Every step passes. Package: 189 files, 53 MB, 22.7 MB zipped**; the biggest file is GTK itself (12.6 MB). The self-test passes (no decoder on CI, as above); the log has no icon or GTK warnings without the image loaders |
+
+- The Direct3D and Media Foundation decoders can't be tried on CI. Your laptop's first run
+  shows which decoder it picked ("video: H.265 (decoders: …)").
+- `adb` on CI came from the machine's Android SDK (`C:\Android\android-sdk`), found by the
+  core's usual search.
+

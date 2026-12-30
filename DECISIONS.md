@@ -864,6 +864,32 @@ the two ways offered, "ok create a new PR for Option A".
     silent drop a Windows stop could wait 120 s, and a lost session never ended.
   - `windows-sys` gets two more feature flags (`Win32_UI_Input_KeyboardAndMouse`,
     `Win32_Networking_WinSock`), still used only in `sys.rs`.
+- **The Windows package** (2026-12-30; the zip you can run on your laptop):
+  - **Built with MSYS2 UCRT64** (preinstalled on GitHub's Windows machines): its Rust (1.101),
+    GTK 4.24.2 and GStreamer 1.28.10, the same versions as Homebrew's on the Mac. UCRT64 because
+    GStreamer's GTK 4 sink (`gst-plugins-rs`) is built only there and for clang64; MSYS2's own
+    Rust keeps one C runtime for everything. CI job `gtk-windows`, artifact `phonestra-windows`.
+  - **Layout** (`scripts/package-windows.sh`): `bin/` has the app, the phone-side files and every
+    DLL the app and its plugins load, found with `ldd`. `lib/gstreamer-1.0/` has only the 16
+    plugins the app uses. The app points GStreamer there, with its registry in Phonestra's state
+    folder and plugins loaded in-process (`GST_REGISTRY_FORK=no`).
+  - **Licences**: GTK and GStreamer are LGPL and stay separate, replaceable DLLs. Every bundled
+    package's licence is in `share/licenses/`, and `SOURCES.txt` lists each package's exact
+    version and source. No FFmpeg, and no image loaders: GTK 4.24 draws its own icons, and the
+    HEIF loader would have brought GPL encoders (x264, x265). The script stops the build if a
+    bundled package is GPL-only, unless it's one of two **hard dependencies of MSYS2's GTK**:
+    `jbigkit` (libjbig, GPL-2.0, linked by libtiff) and `lzo2` (GPL-2.0-or-later, linked by
+    cairo). Windows loads them with GTK, so leaving them out would mean rebuilding libtiff and
+    cairo. **Open, your decision for a release**: accept them (the package then contains two
+    GPL libraries, with their sources listed; Phonestra's own code stays MIT), or rebuild those
+    two libraries without them. The test build includes them, named in `SOURCES.txt`. Dual
+    licences pass on their non-GPL option (freetype's FTL, zstd's BSD).
+  - **Codec**: H.265 when a decoder exists (Direct3D 11/12 on the graphics card), else H.264,
+    which Windows' Media Foundation decodes on every Windows 10/11 PC.
+  - **Checks**: `PHONESTRA_SELFTEST=1` runs the packaged app's self-test from a copy outside
+    MSYS2 with a bare PATH: elements, decoders, files; exit 2 = no decoder on this computer. A
+    window snapshot follows. The app logs to `phonestra-gtk.log` in the state folder; the
+    release build has no console window.
 - **Next steps**, each its own change:
   1. the `phonestra-gtk` shell (step 1 above): window, GStreamer video, keyboard and mouse,
      developed on the Mac first;

@@ -82,6 +82,33 @@ pub fn caps_for(codec: VideoCodec) -> gst::Caps {
     gst::Caps::builder(media).field("stream-format", "byte-stream").field("alignment", "au").build()
 }
 
+/// The decoders decodebin may choose for `codec` here (rank marginal or higher), best first.
+pub fn decoders_for(codec: VideoCodec) -> Vec<String> {
+    let caps = caps_for(codec);
+    gst::ElementFactory::factories_with_type(gst::ElementFactoryType::DECODER | gst::ElementFactoryType::MEDIA_VIDEO, gst::Rank::MARGINAL)
+        .into_iter()
+        .filter(|f| f.can_sink_any_caps(&caps))
+        .map(|f| f.name().to_string())
+        .collect()
+}
+
+/// H.265 when this system can decode it, else H.264: a Windows PC without H.265 hardware still
+/// has Windows' own H.264 decoder (Media Foundation), and the package has no FFmpeg (D-028).
+pub fn best_codec() -> VideoCodec {
+    let h265 = decoders_for(VideoCodec::H265);
+    if !h265.is_empty() {
+        phonestra_core::info!("video: H.265 (decoders: {})", h265.join(", "));
+        return VideoCodec::H265;
+    }
+    let h264 = decoders_for(VideoCodec::H264);
+    if h264.is_empty() {
+        phonestra_core::warn!("video: no H.265 or H.264 decoder found; the picture will stay black");
+        return VideoCodec::H265;
+    }
+    phonestra_core::info!("video: no H.265 decoder here; H.264 (decoders: {})", h264.join(", "));
+    VideoCodec::H264
+}
+
 impl Video {
     /// Builds the pipeline and starts it. Call on the GTK main thread (the sink makes its
     /// paintable there). Returns the paintable for a `gtk::Picture`.
