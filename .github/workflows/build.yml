@@ -15,8 +15,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup update stable && rustup default stable && rustup component add clippy
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo clippy --workspace --exclude phonestra-gtk --all-targets -- -D warnings
+      - run: cargo test --workspace --exclude phonestra-gtk
+
+  # D-028 step 1: the GTK app (crates/phonestra-gtk) against Ubuntu's GTK 4 and GStreamer. The
+  # other jobs leave it out (--exclude), so they never need GTK; the Mac app never uses it.
+  gtk-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+      - run: rustup update stable && rustup default stable && rustup component add clippy
+      - run: cargo clippy -p phonestra-gtk --all-targets -- -D warnings
+      - run: cargo test -p phonestra-gtk
 
   # D-028: option A's groundwork. The whole workspace (core, CLI, FFI) builds, lints and passes
   # its tests on Windows; the Windows-only tests (the adb job object) run only here.
@@ -27,8 +40,8 @@ jobs:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       - run: rustup update stable && rustup default stable && rustup component add clippy
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo clippy --workspace --exclude phonestra-gtk --all-targets -- -D warnings
+      - run: cargo test --workspace --exclude phonestra-gtk
       # The Windows test zip (docs/checklists/windows-cli.md): the CLI with the phone-side files
       # next to it, where it looks first. Static C runtime: no Visual C++ runtime needed.
       - name: Windows test zip
@@ -57,8 +70,8 @@ jobs:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }   # CFBundleVersion = commit count
       - run: rustup update stable && rustup default stable && rustup component add clippy
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo clippy --workspace --exclude phonestra-gtk --all-targets -- -D warnings
+      - run: cargo test --workspace --exclude phonestra-gtk
       - run: apps/macos/build-app.sh --release --zip
       - uses: actions/upload-artifact@v4
         with:

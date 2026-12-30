@@ -126,6 +126,7 @@ A `.dmg` with Developer ID signing and a Linux AppImage come later (Phase 6).
 | `crates/phonestra-core` | The portable core (Rust, std only): devices, server launch, stream demux, sessions |
 | `crates/phonestra-cli` | Headless client for tests: `devices`, `stream --out file.h265 --switch …` |
 | `crates/phonestra-ffi` | Swift bindings of the core (UniFFI) |
+| `crates/phonestra-gtk` | The Windows and Linux app in progress (GTK 4 + GStreamer, [D-028](DECISIONS.md)); the Mac keeps its Swift app |
 | `apps/macos` | The Mac app (Swift package) and `build-app.sh`, which assembles `Phonestra.app` |
 | [`PROTOCOL.md`](PROTOCOL.md) | The scrcpy 5.0.1 protocol as Phonestra uses it, with source references |
 | `docs/checklists/` | The test checklist for each phase |
@@ -141,10 +142,12 @@ A `.dmg` with Developer ID signing and a Linux AppImage come later (Phase 6).
 
 ```bash
 apps/macos/build-app.sh --release --zip   # Rust core + Swift app → build/Phonestra.app and a zip
-cargo test --workspace                    # core, CLI, bindings
+cargo test --workspace --exclude phonestra-gtk   # core, CLI, bindings
 cargo run -p phonestra-cli -- devices     # needs adb and a phone with USB debugging
+cargo run -p phonestra-gtk                # the Windows/Linux app, in progress (needs GTK 4 and GStreamer)
 ```
-Needs Rust (stable), Xcode, and adb.
+Needs Rust (stable), Xcode, and adb. The GTK app also needs GTK 4.12+ and GStreamer with its
+base, good and bad plugins and the GTK 4 plugin (`brew install gtk4 gstreamer` on a Mac).
 
 ## Licence
 

@@ -116,6 +116,25 @@ pub fn platform_tools_offer() -> Option<PlatformToolsOffer> {
     }
 }
 
+/// Phonestra's state folder on this computer (the settings journal, remembered Wi-Fi addresses,
+/// a downloaded adb): `$PHONESTRA_STATE_DIR` if set; else `%LOCALAPPDATA%\Phonestra` on Windows
+/// (per user, not roamed, D-028), `~/Library/Application Support/Phonestra` on macOS (the Mac
+/// app's own), `$XDG_STATE_HOME/phonestra` or `~/.local/state/phonestra` elsewhere. `None` when
+/// the variables it needs are missing.
+pub fn default_state_dir() -> Option<PathBuf> {
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(dir) = var("PHONESTRA_STATE_DIR") {
+        return Some(dir);
+    }
+    if cfg!(windows) {
+        return var("LOCALAPPDATA").map(|d| d.join("Phonestra"));
+    }
+    if cfg!(target_os = "macos") {
+        return var("HOME").map(|h| h.join("Library/Application Support/Phonestra"));
+    }
+    var("XDG_STATE_HOME").map(|x| x.join("phonestra")).or_else(|| var("HOME").map(|h| h.join(".local/state/phonestra")))
+}
+
 /// Where [`install_platform_tools`] puts adb: `<state_dir>/platform-tools/adb`.
 pub fn downloaded_adb_path(state_dir: &Path) -> PathBuf {
     state_dir.join("platform-tools").join(ADB_NAME)

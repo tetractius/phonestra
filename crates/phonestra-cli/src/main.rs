@@ -193,21 +193,7 @@ fn no_options(rest: &[String]) -> Result<()> {
 }
 
 fn state_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("PHONESTRA_STATE_DIR").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(dir));
-    }
-    if cfg!(windows) {
-        // D-028: %LOCALAPPDATA%\Phonestra (per user, not roamed).
-        return std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(|d| PathBuf::from(d).join("Phonestra"));
-    }
-    let home = std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
-    if cfg!(target_os = "macos") {
-        return home.map(|h| h.join("Library/Application Support/Phonestra"));
-    }
-    match std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-        Some(x) => Some(PathBuf::from(x).join("phonestra")),
-        None => home.map(|h| h.join(".local/state/phonestra")),
-    }
+    resources::default_state_dir()
 }
 
 /// Where the CLI finds its files. `scrcpy-server`, the helper jar and the APK are next to

@@ -1,0 +1,25 @@
+[package]
+name = "phonestra-gtk"
+description = "Phonestra for Windows and Linux: the phone's desktop in a GTK 4 window, video through GStreamer (D-028)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "phonestra"
+path = "src/main.rs"
+
+# D-028: the app's only third-party crates, approved by you ("ok merge and start the real app
+# then"): the GTK 4 and GStreamer bindings. GTK and GStreamer themselves come from the system
+# (Homebrew on the Mac for development, the distribution on Linux, bundled on Windows later).
+# gtk4paintablesink, the video widget, is a GStreamer plugin found at run time.
+[dependencies]
+phonestra-core = { path = "../phonestra-core" }
+# GTK 4.12 or later (ContentFit, ScrollUnit 4.8; CssProvider::load_from_string 4.12): Ubuntu 24.04
+# has 4.14, Homebrew 4.24.
+gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
+gst = { package = "gstreamer", version = "0.25" }
+gst-app = { package = "gstreamer-app", version = "0.25" }

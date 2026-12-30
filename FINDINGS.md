@@ -795,3 +795,24 @@ shows Samsung's USB restriction event (`usb_notify … TYPE=usbrestrict WORDS=se
 `USB_STATE=DISCONNECTED`. The session ended ("Disconnected") and Phonestra reconnected over USB
 14 s later. Neither `system_server` nor `adbd` restarted. "securerelease" looks like the phone
 being unlocked; that it was is not confirmed.
+
+## 22. The GTK app on the Mac (D-028 step 1, 2026-12-30)
+
+Homebrew's GTK 4.24.2 and GStreamer 1.28.10, which has every element the app uses: `appsrc`,
+`h265parse`, `vtdec_hw`, `avdec_h265`, `videoconvert`, `opusdec`, `gtk4paintablesink`. Tested
+against the Android 16 emulator, so no personal data was involved.
+
+| What | Result |
+|---|---|
+| Start | Resources found (the repository's server, helper and APK); session on the emulator's display |
+| Decoder | decodebin chose `h265parse` and **`vtdec_hw`** (VideoToolbox, hardware) |
+| Picture | 512x512 (the emulator's H.265 limit, as in §19), centred with black bars in the 1280x800 window; checked with `PHONESTRA_SNAPSHOT`. First picture 0.42–0.44 s after the stream started |
+| Close | `PHONESTRA_CLOSE_AFTER`: the session stopped in 0.3–0.8 s; server exited cleanly, display removed, `mirror_built_in_display` back to `null` |
+| Killed instead (first try) | The setting stayed `0`; `repair` put it back from the journal. The app now repairs at the next connection |
+| Freeform switch (D-029) | Refused by the emulator (no freeform windows): a warning, as expected for a phone without DeX |
+
+- **GLib's whole-second timers don't fire under GTK on macOS.** While the window was open and
+  idle, `timeout_add_seconds_local_once` (3 s, 12 s) never ran; the main thread sat in
+  NSApplication's event loop (`sample`). Millisecond timers (`timeout_add_local`, 50 ms and
+  3 s) do run. The app uses only those.
+- Not yet tried: the real phone (1920x1200 at 60 fps, keyboard, mouse, scroll).
