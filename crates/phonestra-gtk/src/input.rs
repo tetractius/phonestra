@@ -119,6 +119,7 @@ pub fn attach(window: &gtk::ApplicationWindow, picture: &gtk::Picture, target: R
 
     // ---- keyboard ----
     let down: Rc<RefCell<HashSet<u16>>> = Rc::default();
+    let last_key: Rc<std::cell::Cell<Option<std::time::Instant>>> = Rc::default();
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let key = {
@@ -137,8 +138,13 @@ pub fn attach(window: &gtk::ApplicationWindow, picture: &gtk::Picture, target: R
             };
             let text = if pressed { typed_text(keyval.to_unicode(), &modifiers) } else { String::new() };
             let event = KeyEvent { code, down: pressed, repeat, text, modifiers };
+            let t = std::time::Instant::now();
             if let Err(e) = session.key(&event) {
                 phonestra_core::debug!("keyboard: {e}");
+            }
+            if phonestra_core::log::enabled(phonestra_core::log::Level::Debug) {
+                let since = last_key.replace(Some(t)).map(|p| t.duration_since(p).as_millis());
+                phonestra_core::debug!("key {code} {} (repeat={repeat}): core {} µs, {since:?} ms after the previous key event", if pressed { "down" } else { "up" }, t.elapsed().as_micros());
             }
             glib::Propagation::Stop
         }

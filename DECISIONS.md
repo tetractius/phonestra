@@ -824,7 +824,11 @@ the two ways offered, "ok create a new PR for Option A".
       instead is repaired at the next connection, from the journal.
     - Video: `appsrc` with the core's Annex-B frames (each config packet put in front of the next
       frame) → `decodebin` → `videoconvert` → `gtk4paintablesink` with `sync=false`. decodebin
-      picks VideoToolbox (`vtdec_hw`) on the Mac, D3D11 on Windows, VA-API or software on Linux.
+      picks D3D11 on Windows and VA-API or software on Linux. On the Mac, GStreamer's
+      VideoToolbox decoder holds frames back for seconds on an idle desktop, so the app takes it
+      out of decodebin's choice and decodes in software (`avdec_h265`, FINDINGS §22). A log line
+      every 10 s gives the frames' delay through GStreamer, to catch a decoder like that on the
+      other systems.
     - Keyboard: GDK's hardware keycode is the core's platform code (macOS virtual key codes on
       macOS, evdev + 8 on Linux). ⌘ is GDK's Meta on macOS; Linux uses Super. Windows codes come
       in step 3.

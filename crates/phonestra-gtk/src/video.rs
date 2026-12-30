@@ -8,6 +8,7 @@
 //! (`sync=false`); the core already paces nothing (`jitter_buffer_ms` 0 over USB).
 
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use gst::prelude::*;
 use gtk::gdk;
@@ -19,6 +20,7 @@ pub struct Video {
     pipeline: gst::Pipeline,
     src: gst_app::AppSrc,
     state: Mutex<State>,
+    timing: std::sync::Arc<Mutex<Timing>>,
 }
 
 #[derive(Default)]
@@ -30,6 +32,45 @@ struct State {
     pending_config: Option<Vec<u8>>,
     /// The first frame's pts, so buffers start near 0.
     first_pts_us: Option<u64>,
+}
+
+/// When each buffer (by pts) went into the pipeline, to measure how long it takes to reach the
+/// sink: a decoder that holds frames back shows here first (FINDINGS §22). Bounded.
+struct Timing {
+    pushed: std::collections::VecDeque<(u64, Instant)>,
+    /// Delays (ms) since the last report.
+    delays: Vec<u32>,
+    since: Instant,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Timing { pushed: Default::default(), delays: Vec::new(), since: Instant::now() }
+    }
+}
+
+/// How often the delay summary is logged.
+const TIMING_REPORT: Duration = Duration::from_secs(10);
+
+/// Decoders that hold frames back: GStreamer's VideoToolbox wrapper keeps a reorder queue the
+/// size of the stream's picture buffer, so an idle desktop's last frames wait seconds for the
+/// next ones (FINDINGS §22). Taken out of decodebin's choice while a software decoder exists.
+/// (The GTK app on a Mac is a development build; the Mac app decodes with VideoToolbox itself.)
+const FRAME_HOLDING_DECODERS: &[&str] = &["vtdec_hw", "vtdec"];
+
+/// Lower the rank of [`FRAME_HOLDING_DECODERS`] so decodebin passes them over, if `avdec_h265`
+/// and `avdec_h264` can stand in.
+pub fn avoid_frame_holding_decoders() {
+    let registry = gst::Registry::get();
+    if registry.lookup_feature("avdec_h265").is_none() || registry.lookup_feature("avdec_h264").is_none() {
+        return;
+    }
+    for name in FRAME_HOLDING_DECODERS {
+        if let Some(feature) = registry.lookup_feature(name) {
+            feature.set_rank(gst::Rank::NONE);
+            phonestra_core::info!("video: not using {name} (it holds frames back); software decoding instead");
+        }
+    }
 }
 
 /// The source's caps for `codec` (Annex-B byte stream, one access unit per buffer).
@@ -86,8 +127,40 @@ impl Video {
                 phonestra_core::warn!("video: could not link the decoder: {e:?}");
             }
         });
+        // Each buffer's time from push to the sink: per frame at debug level, and a summary
+        // every TIMING_REPORT.
+        let timing: std::sync::Arc<Mutex<Timing>> = Default::default();
+        if let Some(pad) = sink.static_pad("sink") {
+            let timing = timing.clone();
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if let Some(pts) = info.buffer().and_then(|b| b.pts()) {
+                    let pts_us = pts.useconds();
+                    let mut t = timing.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(i) = t.pushed.iter().position(|&(p, _)| p == pts_us) {
+                        let (_, at) = t.pushed[i];
+                        t.pushed.drain(..=i);
+                        let ms = u32::try_from(at.elapsed().as_millis()).unwrap_or(u32::MAX);
+                        phonestra_core::debug!("video: frame pts {} ms reached the sink {ms} ms after the push", pts_us / 1000);
+                        t.delays.push(ms);
+                    }
+                    if t.since.elapsed() >= TIMING_REPORT && !t.delays.is_empty() {
+                        let mut d = std::mem::take(&mut t.delays);
+                        d.sort_unstable();
+                        phonestra_core::info!(
+                            "video: {} frames in {} s, delay through GStreamer median {} ms, max {} ms",
+                            d.len(),
+                            t.since.elapsed().as_secs(),
+                            d[d.len() / 2],
+                            d[d.len() - 1]
+                        );
+                        t.since = Instant::now();
+                    }
+                }
+                gst::PadProbeReturn::Ok
+            });
+        }
         pipeline.set_state(gst::State::Playing).map_err(|e| format!("the video pipeline did not start: {e}"))?;
-        Ok((Video { pipeline, src, state: Mutex::new(State::default()) }, paintable))
+        Ok((Video { pipeline, src, state: Mutex::new(State::default()), timing }, paintable))
     }
 
     pub fn pipeline(&self) -> &gst::Pipeline {
@@ -120,6 +193,13 @@ impl Video {
             };
             (data, frame.pts_us.saturating_sub(first))
         };
+        {
+            let mut t = self.timing.lock().unwrap_or_else(|p| p.into_inner());
+            t.pushed.push_back((pts_us, Instant::now()));
+            if t.pushed.len() > 600 {
+                t.pushed.pop_front();
+            }
+        }
         let mut buffer = gst::Buffer::from_mut_slice(data);
         {
             let buffer = buffer.get_mut().expect("a new buffer is writable");
