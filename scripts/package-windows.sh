@@ -6,7 +6,6 @@
 #     bin/        phonestra.exe, every DLL it and the plugins load (from MSYS2), the phone-side
 #                 files (scrcpy-server, the helper jar, the clipboard APK)
 #     lib/gstreamer-1.0/   only the GStreamer plugins Phonestra uses; no FFmpeg
-#     lib/gdk-pixbuf-2.0/  GTK's image loaders (window-control icons are SVG)
 #     share/glib-2.0/schemas/  GTK's settings schemas, compiled
 #     share/licenses/      the licence of every bundled package, plus Phonestra's and scrcpy's
 #     SOURCES.txt          every bundled MSYS2 package, its version and where its source is (LGPL)
@@ -49,14 +48,9 @@ for p in "${PLUGINS[@]}"; do
   cp "$PREFIX/lib/gstreamer-1.0/libgst$p.dll" "$OUT/lib/gstreamer-1.0/" || die "plugin $p is missing"
 done
 
-# GTK's image loaders and their cache, with the cache's paths made relative to the prefix.
-PIXBUF="lib/gdk-pixbuf-2.0/2.10.0"
-if [ -d "$PREFIX/$PIXBUF" ]; then
-  mkdir -p "$OUT/$PIXBUF/loaders"
-  cp "$PREFIX/$PIXBUF/loaders/"*.dll "$OUT/$PIXBUF/loaders/" 2>/dev/null || true
-  win_prefix="$(cygpath -m "$PREFIX")"
-  sed -e "s|$win_prefix/||g" -e "s|$PREFIX/||g" "$PREFIX/$PIXBUF/loaders.cache" > "$OUT/$PIXBUF/loaders.cache"
-fi
+# No gdk-pixbuf image loaders: GTK 4.24 draws its own icons and decodes PNG/JPEG itself (MSYS2's
+# gtk4 doesn't depend on librsvg), and the optional loaders pull in video encoders (the HEIF
+# loader brought libx265 and libx264, which are GPL, plus four AV1 codecs: 50 MB).
 cp "$PREFIX/share/glib-2.0/schemas/"*.xml "$OUT/share/glib-2.0/schemas/" 2>/dev/null || true
 glib-compile-schemas "$OUT/share/glib-2.0/schemas"
 
@@ -99,6 +93,12 @@ done | sort -u | while read -r pkg; do
     fi
   done
 done
+
+# No GPL code in the package: a GPL licence is fine only with the GCC runtime exception (the
+# C/C++ runtime libraries); anything else stops the build.
+gpl="$(awk '/^mingw-w64/ {pkg=$1; $1=""; $2=""; print pkg ":" $0}' "$OUT/SOURCES.txt" | grep -E 'GPL' | grep -vE 'LGPL|exception' || true)"
+[ -z "$gpl" ] || die "GPL packages would be bundled:
+$gpl"
 
 mkdir -p "$OUT/share/licenses/phonestra" "$OUT/share/licenses/scrcpy"
 cp "$ROOT/LICENSE" "$OUT/share/licenses/phonestra/LICENSE.txt"
