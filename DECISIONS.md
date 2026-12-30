@@ -846,7 +846,9 @@ the two ways offered, "ok create a new PR for Option A".
   - **Keys.** GTK on Windows reports the virtual-key code (`gdk/win32/gdkevents-win32.c:1750`),
     which follows the layout. The app turns it into the key's scan code with
     `MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX)` (`input::windows_scan_code`), so positions are
-    right on any layout. A new `Platform::Windows` table maps scan codes to HID: an ordinary scan
+    right on any layout. The navigation and other extended keys come from a fixed table
+    (`windows_fixed_scan_code`) instead: they don't depend on the layout, and `MapVirtualKeyW`
+    can't tell them from the keypad. Windows CI measured `VK_LEFT` → 0x4B, keypad 4's code. A new `Platform::Windows` table maps scan codes to HID: an ordinary scan
     code equals its Linux evdev code, so it goes through the Linux table, and 20 extended keys
     (arrows, the navigation block, right Ctrl and Alt, the Windows and Menu keys, keypad Enter
     and /, Pause) get their evdev codes first. The Windows key is ⌘ (the phone's Meta), as on

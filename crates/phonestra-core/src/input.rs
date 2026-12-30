@@ -28,12 +28,44 @@ pub enum Platform {
     Windows,
 }
 
-/// Windows: the scan code of the key that gives virtual-key code `vk` in the current keyboard
-/// layout, the positional code [`Platform::Windows`] expects. GTK reports virtual-key codes on
-/// Windows (`gdk/win32/gdkevents-win32.c:1750`), and those follow the layout (on AZERTY the key
-/// in Q's place is `VK_A`). `None` off Windows, and for keys without a scan code.
+/// Windows: the scan code of the key that gives virtual-key code `vk`, the positional code
+/// [`Platform::Windows`] expects. GTK reports virtual-key codes on Windows
+/// (`gdk/win32/gdkevents-win32.c:1750`), and those follow the layout (on AZERTY the key in Q's
+/// place is `VK_A`), so most go through the current layout (`MapVirtualKeyW`). The navigation
+/// and other extended keys don't depend on the layout, and `MapVirtualKeyW` can't tell them from
+/// the keypad (it returns 0x4B, keypad 4's code, for `VK_LEFT`; measured on Windows CI): those
+/// come from [`windows_fixed_scan_code`]. `None` off Windows for the others, and for keys
+/// without a scan code.
 pub fn windows_scan_code(vk: u32) -> Option<u16> {
-    crate::sys::scan_code_from_vk(vk)
+    windows_fixed_scan_code(vk).or_else(|| crate::sys::scan_code_from_vk(vk))
+}
+
+/// The extended keys' scan codes by virtual-key code (`WinUser.h` `VK_*` values; scan codes as
+/// in [`keymap`]'s extended table). GDK already gives right Ctrl and Alt as `VK_RCONTROL` and
+/// `VK_RMENU` (`gdk/win32/gdkevents-win32.c:1782-1799`).
+pub fn windows_fixed_scan_code(vk: u32) -> Option<u16> {
+    Some(match vk {
+        0x13 => 0xE11D, // VK_PAUSE
+        0x21 => 0xE049, // VK_PRIOR (Page Up)
+        0x22 => 0xE051, // VK_NEXT (Page Down)
+        0x23 => 0xE04F, // VK_END
+        0x24 => 0xE047, // VK_HOME
+        0x25 => 0xE04B, // VK_LEFT
+        0x26 => 0xE048, // VK_UP
+        0x27 => 0xE04D, // VK_RIGHT
+        0x28 => 0xE050, // VK_DOWN
+        0x2C => 0xE037, // VK_SNAPSHOT (Print Screen)
+        0x2D => 0xE052, // VK_INSERT
+        0x2E => 0xE053, // VK_DELETE
+        0x5B => 0xE05B, // VK_LWIN
+        0x5C => 0xE05C, // VK_RWIN
+        0x5D => 0xE05D, // VK_APPS (Menu)
+        0x6F => 0xE035, // VK_DIVIDE (keypad /)
+        0x90 => 0x0045, // VK_NUMLOCK
+        0xA3 => 0xE01D, // VK_RCONTROL
+        0xA5 => 0xE038, // VK_RMENU (right Alt, AltGr)
+        _ => return None,
+    })
 }
 
 /// Physical keyboard shape on the host (`KBGetLayoutType` on macOS). ISO keyboards have the
@@ -1388,6 +1420,24 @@ mod tests {
             }
         }
         assert_eq!(ModifierMap::default_for(Platform::Windows), ModifierMap::default_for(Platform::Linux));
+    }
+
+    #[test]
+    fn windows_extended_keys_by_virtual_key_on_any_os() {
+        use KeyboardShape::*;
+        // The arrows are arrows (HID 0x50 Left), never the keypad's 4 (0x5C).
+        let via_vk = |vk| windows_scan_code(vk).and_then(|sc| to_hid(Platform::Windows, Ansi, sc));
+        assert_eq!(via_vk(0x25), Some(0x50), "VK_LEFT");
+        assert_eq!(via_vk(0x26), Some(0x52), "VK_UP");
+        assert_eq!(via_vk(0x2E), Some(0x4C), "VK_DELETE");
+        assert_eq!(via_vk(0x24), Some(0x4A), "VK_HOME");
+        assert_eq!(via_vk(0xA3), Some(0xE4), "VK_RCONTROL");
+        assert_eq!(via_vk(0xA5), Some(0xE6), "VK_RMENU");
+        assert_eq!(via_vk(0x5B), Some(0xE3), "VK_LWIN");
+        assert_eq!(via_vk(0x6F), Some(0x54), "VK_DIVIDE");
+        assert_eq!(via_vk(0x13), Some(0x48), "VK_PAUSE");
+        assert_eq!(via_vk(0x90), Some(0x53), "VK_NUMLOCK");
+        assert_eq!(windows_fixed_scan_code(0x41), None, "VK_A depends on the layout");
     }
 
     // ---- phone layouts ---------------------------------------------------------------------

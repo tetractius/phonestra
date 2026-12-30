@@ -146,15 +146,17 @@ pub(crate) fn wait_readable(_socket: &std::net::TcpStream, _timeout: std::time::
 mod tests {
     use super::*;
 
-    /// On GitHub's Windows machine (US layout): 'A', Left, right Ctrl, the left Windows key.
+    /// On GitHub's Windows machine (US layout): letters and the left Shift through the layout.
+    /// (`MapVirtualKeyW` gives `VK_LEFT` the keypad's 0x4B, not 0xE04B: the extended keys use
+    /// `input::windows_fixed_scan_code` instead.)
     #[cfg(windows)]
     #[test]
     fn scan_codes_from_virtual_keys_on_windows() {
         assert_eq!(scan_code_from_vk(0x41), Some(0x1E), "VK_A");
-        assert_eq!(scan_code_from_vk(0x25), Some(0xE04B), "VK_LEFT");
-        assert_eq!(scan_code_from_vk(0xA3), Some(0xE01D), "VK_RCONTROL");
-        assert_eq!(scan_code_from_vk(0x5B), Some(0xE05B), "VK_LWIN");
+        assert_eq!(scan_code_from_vk(0x5A), Some(0x2C), "VK_Z");
         assert_eq!(scan_code_from_vk(0x10), Some(0x2A), "VK_SHIFT: the left one");
+        assert_eq!(scan_code_from_vk(0x0D), Some(0x1C), "VK_RETURN");
+        assert_eq!(scan_code_from_vk(0x25), Some(0x4B), "VK_LEFT, as measured: the keypad's code");
     }
 
     #[cfg(not(windows))]
