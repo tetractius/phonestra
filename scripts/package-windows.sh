@@ -94,11 +94,39 @@ done | sort -u | while read -r pkg; do
   done
 done
 
-# No GPL code in the package: a GPL licence is fine only with the GCC runtime exception (the
-# C/C++ runtime libraries); anything else stops the build.
-gpl="$(awk '/^mingw-w64/ {pkg=$1; $1=""; $2=""; print pkg ":" $0}' "$OUT/SOURCES.txt" | grep -E 'GPL' | grep -vE 'LGPL|exception' || true)"
-[ -z "$gpl" ] || die "GPL packages would be bundled:
-$gpl"
+# GPL in the package. A licence passes when one of its alternatives ("A OR B") isn't GPL
+# (freetype's FTL, zstd's BSD), or is LGPL, or carries the GCC runtime exception. GPL-only
+# packages stop the build, except the ones in ALLOWED_GPL: hard dependencies of MSYS2's GTK
+# itself, which can't be left out without rebuilding those libraries (your decision for a
+# release; see SOURCES.txt and D-028).
+ALLOWED_GPL=(
+  jbigkit   # libjbig, GPL-2.0: libtiff links it (GTK reads TIFF through libtiff)
+  lzo2      # liblzo2, GPL-2.0-or-later: cairo links it (GTK draws with cairo)
+)
+gpl_only() {  # the licence text: true when every alternative is GPL-only
+  local alt
+  while IFS= read -r alt; do
+    if ! grep -qE 'GPL' <<<"$alt" || grep -qE 'LGPL|exception' <<<"$alt"; then
+      return 1
+    fi
+  done < <(sed 's/ OR /\n/g' <<<"$1")
+  return 0
+}
+blocked=""
+while IFS= read -r line; do
+  pkg="${line%% *}"
+  licence="$(awk '{$1=""; $2=""; print}' <<<"$line")"
+  gpl_only "$licence" || continue
+  name="${pkg#"${MINGW_PACKAGE_PREFIX:-mingw-w64-ucrt-x86_64}"-}"
+  if printf '%s\n' "${ALLOWED_GPL[@]}" | grep -qx "$name"; then
+    echo "package-windows: note: $pkg is GPL ($licence), bundled as a dependency of GTK"
+    printf '\nNote: %s is GPL-only (%s). It is bundled because MSYS2'"'"'s GTK libraries load it.\n' "$pkg" "$licence" >> "$OUT/SOURCES.txt"
+  else
+    blocked+="$pkg:$licence"$'\n'
+  fi
+done < <(grep -E '^mingw-w64' "$OUT/SOURCES.txt")
+[ -z "$blocked" ] || die "GPL packages would be bundled:
+$blocked"
 
 mkdir -p "$OUT/share/licenses/phonestra" "$OUT/share/licenses/scrcpy"
 cp "$ROOT/LICENSE" "$OUT/share/licenses/phonestra/LICENSE.txt"
